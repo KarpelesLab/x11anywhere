@@ -188,8 +188,9 @@ extern "C" {
 
     fn macos_backend_flush(handle: BackendHandle) -> i32;
 
-    // Draws `text` with ImageText semantics: background box (font ascent +
-    // descent high, text advance wide) then glyphs, baseline at (x, y).
+    // Draws `text` with its baseline origin at (x, y). `image` != 0:
+    // ImageText (background box font ascent + descent high and text advance
+    // wide, then glyphs); 0: PolyText (glyphs only, through the fill style).
     // `font_id` 0 (or unknown) selects the default `fixed` equivalent.
     fn macos_backend_draw_text(
         handle: BackendHandle,
@@ -199,6 +200,7 @@ extern "C" {
         y: i32,
         text: *const c_char,
         font_id: u32,
+        image: i32,
     ) -> i32;
 
     // Core Text font for X11 font `font_id`: `family` (UTF-8, "" = none)
@@ -214,6 +216,20 @@ extern "C" {
         pixel_size: i32,
     ) -> i32;
     fn macos_backend_close_font(handle: BackendHandle, font_id: u32) -> i32;
+    // Per-character metrics (5 ints each: lsb, rsb, advance, ascent,
+    // descent) of `count` characters from U+`first` of the font the same
+    // arguments as macos_backend_open_font would open
+    fn macos_backend_font_char_metrics(
+        handle: BackendHandle,
+        family: *const c_char,
+        generic: i32,
+        weight: i32,
+        italic: i32,
+        pixel_size: i32,
+        first: u32,
+        count: i32,
+        out: *mut i32,
+    ) -> i32;
     // Integer metrics of the font the same arguments would open
     fn macos_backend_font_metrics(
         handle: BackendHandle,
@@ -1185,28 +1201,18 @@ impl Backend for MacOSBackend {
         y: i16,
         text: &str,
     ) -> BackendResult<()> {
-        if text.is_empty() {
-            return Ok(());
-        }
-        let t = self.set_gc(drawable, gc)?;
-        let text_cstr = CString::new(text.replace('\0', "")).unwrap_or_default();
-        // Fonts closed by the client stay usable by GCs (FontTable)
-        let font_id = gc
-            .font
-            .filter(|&id| self.fonts.get(id).is_some())
-            .unwrap_or(0);
-        unsafe {
-            macos_backend_draw_text(
-                self.handle,
-                t.is_window,
-                t.id,
-                x as i32 + t.x_off,
-                y as i32 + t.y_off,
-                text_cstr.as_ptr(),
-                font_id,
-            );
-        }
-        Ok(())
+        self.draw_text_with(drawable, gc, (x, y), text, true)
+    }
+
+    fn draw_poly_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.draw_text_with(drawable, gc, (x, y), text, false)
     }
 
     fn draw_arcs(
@@ -1868,6 +1874,79 @@ impl Backend for MacOSBackend {
         self.clip_get_text()
     }
 
+    /// Per-character metrics of the Core Text font `font_name` maps to
+    /// (what draw_text renders), for U+0000..U+04FF (Latin, Greek,
+    /// Cyrillic) as a matrix font: rows 0..=4, columns 0..=255
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        const COUNT: usize = 0x500;
+        let Some(info) = self.query_font_metrics(font_name)? else {
+            return Ok(None);
+        };
+        let req = parse_font_name(font_name);
+        let family = font_family_cstring(&req);
+        let mut raw = vec![0i32; COUNT * 5];
+        let result = unsafe {
+            macos_backend_font_char_metrics(
+                self.handle,
+                family.as_ptr(),
+                req.generic.code(),
+                req.weight as i32,
+                req.italic as i32,
+                req.pixel_size as i32,
+                0,
+                COUNT as i32,
+                raw.as_mut_ptr(),
+            )
+        };
+        if result != 0 {
+            return Ok(None);
+        }
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let infos: Vec<CharInfo> = raw
+            .chunks(5)
+            .map(|c| {
+                CharInfo::new(
+                    clamp(c[0]),
+                    clamp(c[1]),
+                    clamp(c[2]),
+                    clamp(c[3]),
+                    clamp(c[4]),
+                )
+            })
+            .collect();
+        let monospace = infos[0x20..0x7f]
+            .iter()
+            .all(|c| c.character_width == infos[0x20].character_width);
+        let average_width = (infos[0x20..0x7f]
+            .iter()
+            .map(|c| c.character_width.max(0) as u32)
+            .sum::<u32>()
+            / 0x5f)
+            .max(1);
+        let props = crate::backend::fontmetrics::FontDescription {
+            foundry: "apple",
+            family: &info.family,
+            weight: &info.weight,
+            slant: &info.slant,
+            pixel_size: req.pixel_size as u32,
+            resolution: 72,
+            spacing: if monospace { 'm' } else { 'p' },
+            average_width,
+            registry: "iso10646",
+            encoding: "1",
+        }
+        .properties(info.ascent, info.descent);
+        Ok(Some(FontMetrics::from_char_infos(
+            (0, 4),
+            (0, 255),
+            u16::from(b' '),
+            info.ascent,
+            info.descent,
+            props,
+            infos,
+        )))
+    }
+
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
         if self.handle.is_null() {
             return Err("Backend not initialized".into());
@@ -1888,6 +1967,40 @@ impl Backend for MacOSBackend {
 }
 
 impl MacOSBackend {
+    /// Draw text with ImageText (`image`) or PolyText semantics
+    fn draw_text_with(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        (x, y): (i16, i16),
+        text: &str,
+        image: bool,
+    ) -> BackendResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let t = self.set_gc(drawable, gc)?;
+        let text_cstr = CString::new(text.replace('\0', "")).unwrap_or_default();
+        // Fonts closed by the client stay usable by GCs (FontTable)
+        let font_id = gc
+            .font
+            .filter(|&id| self.fonts.get(id).is_some())
+            .unwrap_or(0);
+        unsafe {
+            macos_backend_draw_text(
+                self.handle,
+                t.is_window,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
+                text_cstr.as_ptr(),
+                font_id,
+                image as i32,
+            );
+        }
+        Ok(())
+    }
+
     /// Convert Swift event data to BackendEvent
     #[allow(clippy::too_many_arguments)]
     fn convert_event(

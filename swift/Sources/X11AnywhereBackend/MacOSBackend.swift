@@ -1881,6 +1881,54 @@ public func macos_backend_close_font(_ handle: BackendHandle, fontId: UInt32) ->
     return BackendResult.success.rawValue
 }
 
+/// Per-character X11 metrics of the font the arguments would open, for
+/// the `count` characters from U+`first`: five integers per character in
+/// `out` (left bearing, right bearing, advance, ascent, descent; ink box
+/// rounded outwards, advance rounded as x11TextGlyphs draws it).
+/// Characters the font lacks get the metrics of its missing glyph.
+@_cdecl("macos_backend_font_char_metrics")
+public func macos_backend_font_char_metrics(_ handle: BackendHandle,
+                                            family: UnsafePointer<CChar>, generic: Int32,
+                                            weight: Int32, italic: Int32, pixelSize: Int32,
+                                            first: UInt32, count: Int32,
+                                            out: UnsafeMutablePointer<Int32>) -> Int32 {
+    let font = x11CreateFont(family: String(cString: family), generic: generic,
+                             weight: weight, italic: italic != 0, pixelSize: pixelSize)
+    let n = Int(max(count, 0))
+    if n == 0 {
+        return BackendResult.success.rawValue
+    }
+    var chars = [UniChar](repeating: 0, count: n)
+    for i in 0..<n {
+        chars[i] = UniChar(truncatingIfNeeded: first &+ UInt32(i))
+    }
+    var glyphs = [CGGlyph](repeating: 0, count: n)
+    _ = CTFontGetGlyphsForCharacters(font, chars, &glyphs, n)
+    var advances = [CGSize](repeating: .zero, count: n)
+    _ = CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, n)
+    var rects = [CGRect](repeating: .zero, count: n)
+    _ = CTFontGetBoundingRectsForGlyphs(font, .horizontal, glyphs, &rects, n)
+    for i in 0..<n {
+        let r = rects[i]
+        var lsb: Int32 = 0
+        var rsb: Int32 = 0
+        var ascent: Int32 = 0
+        var descent: Int32 = 0
+        if !r.isNull && r.width > 0 && r.height > 0 {
+            lsb = Int32(r.minX.rounded(.down))
+            rsb = Int32(r.maxX.rounded(.up))
+            ascent = Int32(r.maxY.rounded(.up))
+            descent = Int32((-r.minY).rounded(.up))
+        }
+        out[i * 5] = lsb
+        out[i * 5 + 1] = rsb
+        out[i * 5 + 2] = Int32(advances[i].width.rounded())
+        out[i * 5 + 3] = ascent
+        out[i * 5 + 4] = descent
+    }
+    return BackendResult.success.rawValue
+}
+
 @_cdecl("macos_backend_font_metrics")
 public func macos_backend_font_metrics(_ handle: BackendHandle,
                                        family: UnsafePointer<CChar>, generic: Int32,
@@ -1897,15 +1945,38 @@ public func macos_backend_font_metrics(_ handle: BackendHandle,
     return BackendResult.success.rawValue
 }
 
-/// Draw text with X11 ImageText semantics: fill the box from the baseline
-/// origin up by the font ascent, down by its descent and as wide as the
-/// text advance with the GC background, then draw the glyphs (aliased, like
-/// X bitmap fonts) in the foreground. Both go through the GC function, plane
-/// mask and clip in one pass; the fill style is ignored, as in X11.
+/// Glyphs of `text` in `font` and their X11 advances (rounded to whole
+/// pixels, as reported per character by macos_backend_font_char_metrics).
+/// Characters the font lacks use its missing glyph (glyph 0), like the
+/// metrics; the low half of a surrogate pair adds nothing.
+func x11TextGlyphs(_ font: CTFont, _ text: String) -> ([CGGlyph], [CGFloat]) {
+    let units = Array(text.utf16)
+    if units.isEmpty {
+        return ([], [])
+    }
+    var glyphs = [CGGlyph](repeating: 0, count: units.count)
+    _ = CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count)
+    var outGlyphs: [CGGlyph] = []
+    for (i, unit) in units.enumerated() where !(unit >= 0xDC00 && unit <= 0xDFFF) {
+        outGlyphs.append(glyphs[i])
+    }
+    var advances = [CGSize](repeating: .zero, count: outGlyphs.count)
+    _ = CTFontGetAdvancesForGlyphs(font, .horizontal, outGlyphs, &advances, outGlyphs.count)
+    return (outGlyphs, advances.map { $0.width.rounded() })
+}
+
+/// Draw text with X11 text semantics, baseline origin at (x, y), glyphs
+/// aliased (like X bitmap fonts) at whole-pixel advances.
+/// `image` != 0 (ImageText): first fill the box from the baseline up by the
+/// font ascent, down by its descent and as wide as the text advance with
+/// the GC background; the fill style is ignored. `image` == 0 (PolyText):
+/// only the glyphs, through the GC fill style. Both go through the GC
+/// function, plane mask and clip in one pass.
 @_cdecl("macos_backend_draw_text")
 public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                     x: Int32, y: Int32,
-                                    text: UnsafePointer<CChar>, fontId: UInt32) -> Int32 {
+                                    text: UnsafePointer<CChar>, fontId: UInt32,
+                                    image: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
     let textStr = String(cString: text)
 
@@ -1915,37 +1986,44 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
     }
 
     let font = backend.textFont(fontId)
-    let attributes: [NSAttributedString.Key: Any] = [
-        .font: font,
-        NSAttributedString.Key(kCTForegroundColorAttributeName as String): x11Color(backend.gc.foreground)
-    ]
-    let attributedString = NSAttributedString(string: textStr, attributes: attributes)
-    let line = CTLineCreateWithAttributedString(attributedString)
-
-    var ascent: CGFloat = 0
-    var descent: CGFloat = 0
-    var leading: CGFloat = 0
-    let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+    let (glyphs, advances) = x11TextGlyphs(font, textStr)
+    var positions: [CGPoint] = []
+    var pen: CGFloat = 0
+    for advance in advances {
+        positions.append(CGPoint(x: pen, y: 0))
+        pen += advance
+    }
+    let textWidth = pen
     let (fontAscent, fontDescent) = x11FontAscentDescent(font)
     let box = CGRect(x: CGFloat(x), y: CGFloat(y - fontAscent),
-                     width: textWidth.rounded(), height: CGFloat(fontAscent + fontDescent))
-    let glyphBounds = CGRect(x: CGFloat(x), y: CGFloat(y) - ascent, width: textWidth, height: ascent + descent)
+                     width: textWidth, height: CGFloat(fontAscent + fontDescent))
+    // Ink can reach past the cell box (bearings, tall glyphs)
+    let ink = CTFontGetBoundingBox(font)
+    let glyphBounds = CGRect(x: CGFloat(x) + min(ink.minX, 0), y: CGFloat(y) - ink.maxY,
+                             width: textWidth + max(ink.width, 0), height: ink.height)
     let bounds = box.union(glyphBounds)
+    let foreground = x11Color(backend.gc.foreground)
     let background = x11Color(backend.gc.background)
+    let isImage = image != 0
 
-    backend.renderOp(ctx, bounds: bounds, usesFillStyle: false) { c in
-        if box.width > 0 && box.height > 0 {
+    backend.renderOp(ctx, bounds: bounds, usesFillStyle: !isImage) { c in
+        if isImage && box.width > 0 && box.height > 0 {
             c.setFillColor(background)
             c.fill(box)
+        }
+        if glyphs.isEmpty {
+            return
         }
         // Core Text draws Y-up; flip locally around the baseline origin so
         // glyphs are upright in the X11 (Y-down) user space
         c.saveGState()
         c.setShouldAntialias(false)
+        c.setShouldSmoothFonts(false)
+        c.setFillColor(foreground)
         c.translateBy(x: CGFloat(x), y: CGFloat(y))
         c.scaleBy(x: 1.0, y: -1.0)
-        c.textPosition = CGPoint(x: 0, y: 0)
-        CTLineDraw(line, c)
+        c.textMatrix = .identity
+        CTFontDrawGlyphs(font, glyphs, positions, glyphs.count, c)
         c.restoreGState()
     }
 
