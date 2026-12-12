@@ -2267,7 +2267,37 @@ impl Backend for WaylandBackend {
         y: i16,
         text: &str,
     ) -> BackendResult<()> {
+        // ImageText: the cell box in the background, then the glyphs (the
+        // server passes a Copy / Solid GC)
+        let width = text.chars().count() as i32 * softraster::FONT_ADVANCE;
+        let bg_gc = BackendGC {
+            foreground: gc.background,
+            fill_style: crate::protocol::FillStyle::Solid,
+            ..gc.clone()
+        };
+        let ascent = softraster::FONT_ASCENT as i32;
+        let height = ascent + softraster::FONT_DESCENT as i32;
+        self.draw_spans(drawable, &bg_gc, |s| {
+            s.rect(x as i32, y as i32 - ascent, width, height)
+        })?;
         self.draw_spans(drawable, gc, |s| s.text(x as i32, y as i32, text))
+    }
+
+    fn draw_poly_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        // PolyText: glyphs only, through the GC fill style and function
+        self.draw_spans(drawable, gc, |s| s.text(x as i32, y as i32, text))
+    }
+
+    /// Every font is drawn with the built-in bitmap font
+    fn query_font(&mut self, _font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        Ok(Some(softraster::builtin_font_metrics()))
     }
 
     fn draw_arcs(

@@ -3192,7 +3192,7 @@ impl X11Backend {
     fn resolve_font_properties(
         &mut self,
         raw_props: Vec<(u32, u32)>,
-    ) -> BackendResult<Vec<FontProp>> {
+    ) -> BackendResult<Vec<fontmetrics::FontProp>> {
         let mut props = Vec::with_capacity(raw_props.len());
         for (name_atom, value) in raw_props {
             let Some(name) = self.upstream_atom_name(name_atom)? else {
@@ -3206,7 +3206,7 @@ impl X11Backend {
             } else {
                 FontPropValue::Card(value)
             };
-            props.push(FontProp { name, value });
+            props.push(fontmetrics::FontProp { name, value });
         }
         Ok(props)
     }

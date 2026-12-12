@@ -15,6 +15,7 @@
 //!   (unless the cap style is `NotLast`);
 //! - wide lines are stroked around the path through the pixel centers.
 
+use super::fontmetrics::{CharInfo, FontDescription, FontMetrics};
 use crate::protocol::{Arc, ArcMode, CapStyle, FillStyle, GCFunction, JoinStyle, LineStyle};
 
 /// A horizontal run of pixels: `(y, x_start, x_end)` with `x_end` exclusive.
@@ -1381,6 +1382,60 @@ pub const FONT_ASCENT: i16 = 12;
 /// Descent of the built-in font cell.
 pub const FONT_DESCENT: i16 = 4;
 
+/// X11 metrics of the built-in font: characters 0..=255, each
+/// [`FONT_ADVANCE`] wide in a [`FONT_ASCENT`] + [`FONT_DESCENT`] cell, with
+/// the ink extents of its glyph (characters beyond 0x7e draw as '?', which
+/// is also the default character for codes past 0xff).
+pub fn builtin_font_metrics() -> FontMetrics {
+    let infos = (0u32..=255)
+        .map(|code| {
+            let width = FONT_ADVANCE as i16;
+            let Some(cols) = char::from_u32(code).and_then(glyph) else {
+                return CharInfo::new(0, 0, width, 0, 0);
+            };
+            let (mut c0, mut c1, mut r0, mut r1) = (i16::MAX, i16::MIN, i16::MAX, i16::MIN);
+            for (ci, col) in cols.iter().enumerate() {
+                for row in 0..7i16 {
+                    if col & (1 << row) != 0 {
+                        c0 = c0.min(ci as i16);
+                        c1 = c1.max(ci as i16);
+                        r0 = r0.min(row);
+                        r1 = r1.max(row);
+                    }
+                }
+            }
+            if c0 > c1 {
+                return CharInfo::new(0, 0, width, 0, 0); // blank (space)
+            }
+            // Column ci is drawn at x + 1 + ci, row r at baseline - 7 + r
+            CharInfo::new(1 + c0, 2 + c1, width, 7 - r0, r1 - 6)
+        })
+        .collect();
+    let mut m = FontMetrics::from_char_infos(
+        (0, 0),
+        (0, 255),
+        u16::from(b'?'),
+        FONT_ASCENT,
+        FONT_DESCENT,
+        Vec::new(),
+        infos,
+    );
+    m.properties = FontDescription {
+        foundry: "misc",
+        family: "fixed",
+        weight: "medium",
+        slant: "r",
+        pixel_size: (FONT_ASCENT + FONT_DESCENT) as u32,
+        resolution: 75,
+        spacing: 'c',
+        average_width: FONT_ADVANCE as u32,
+        registry: "iso8859",
+        encoding: "1",
+    }
+    .properties(FONT_ASCENT, FONT_DESCENT);
+    m
+}
+
 /// Column-major 5x7 glyph (bit 0 = top row) for printable ASCII.
 fn glyph(ch: char) -> Option<&'static [u8; 5]> {
     let c = ch as u32;
@@ -1774,6 +1829,26 @@ mod tests {
             .spans()
             .iter()
             .all(|&(y, x0, x1)| (13..20).contains(&y) && x0 >= 10 && x1 <= 10 + 2 * FONT_ADVANCE));
+    }
+
+    #[test]
+    fn builtin_metrics_match_glyphs() {
+        let m = builtin_font_metrics();
+        assert_eq!(m.range_len(), 256);
+        assert_eq!((m.font_ascent, m.font_descent), (FONT_ASCENT, FONT_DESCENT));
+        // Every character advances FONT_ADVANCE, as SpanBuf::text draws
+        assert_eq!(m.text_width(&[0x48, 0x69, 0x20, 0x1f5]), 4 * FONT_ADVANCE);
+        // 'H' is the full 5x7 cell: columns 1..=5, rows baseline-7..=baseline-1
+        assert_eq!(m.char_info(0x48), Some(CharInfo::new(1, 6, 8, 7, 0)));
+        // The ink extents agree with the rasterized glyph
+        let mut s = SpanBuf::new(100, 100);
+        s.text(10, 20, "H");
+        s.normalize();
+        let top = s.spans().iter().map(|&(y, _, _)| y).min().unwrap();
+        assert_eq!(20 - top, 7);
+        // Space has no ink; codes past 0xff use the '?' default
+        assert_eq!(m.char_info(0x20), Some(CharInfo::new(0, 0, 8, 0, 0)));
+        assert_eq!(m.char_info(0x263a), m.char_info(0x3f));
     }
 
     #[test]

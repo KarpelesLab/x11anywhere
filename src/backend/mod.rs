@@ -28,7 +28,7 @@ pub mod softraster;
 
 // X11 font metrics (QueryFont data) shared by the server and backends
 pub mod fontmetrics;
-pub use fontmetrics::{CharInfo, FontMetrics, FontProp, FontPropValue};
+pub use fontmetrics::{CharInfo, FontMetrics, FontPropValue};
 
 // X11 font name (XLFD/alias) parsing for backends with native fonts
 pub mod xlfd;
