@@ -15,7 +15,7 @@
 //!   (unless the cap style is `NotLast`);
 //! - wide lines are stroked around the path through the pixel centers.
 
-use crate::protocol::{Arc, CapStyle, GCFunction, JoinStyle};
+use crate::protocol::{Arc, ArcMode, CapStyle, FillStyle, GCFunction, JoinStyle, LineStyle};
 
 /// A horizontal run of pixels: `(y, x_start, x_end)` with `x_end` exclusive.
 pub type Span = (i32, i32, i32);
@@ -39,6 +39,115 @@ pub fn apply_function(function: GCFunction, src: u32, dst: u32) -> u32 {
         GCFunction::OrInverted => !src | dst,
         GCFunction::Nand => !(src & dst),
         GCFunction::Set => 0xffff_ffff,
+    }
+}
+
+/// Clip region of a [`RasterGc`].
+#[derive(Debug, Clone, Default)]
+pub enum Clip<'a> {
+    /// No clipping.
+    #[default]
+    None,
+    /// Union of rectangles `(x, y, width, height)` in drawable coordinates.
+    /// An empty list clips everything away.
+    Rects(Vec<(i32, i32, i32, i32)>),
+    /// Bitmap clip: only pixels where `mask` (placed with its origin at
+    /// `(x, y)`) is nonzero are drawn; pixels outside the mask are clipped.
+    Mask { mask: &'a Canvas, x: i32, y: i32 },
+}
+
+impl Clip<'_> {
+    /// Whether the pixel at drawable coordinates `(x, y)` may be drawn.
+    pub fn allows(&self, x: i32, y: i32) -> bool {
+        match self {
+            Clip::None => true,
+            Clip::Rects(rects) => rects
+                .iter()
+                .any(|&(rx, ry, rw, rh)| x >= rx && y >= ry && x < rx + rw && y < ry + rh),
+            Clip::Mask { mask, x: ox, y: oy } => {
+                mask.get_pixel(x - ox, y - oy).is_some_and(|v| v != 0)
+            }
+        }
+    }
+}
+
+/// The GC state used by the rasterizer, with tile / stipple / clip-mask
+/// pixmaps already resolved to canvases.
+#[derive(Debug, Clone)]
+pub struct RasterGc<'a> {
+    pub function: GCFunction,
+    pub plane_mask: u32,
+    pub foreground: u32,
+    pub background: u32,
+    pub fill_style: FillStyle,
+    pub tile: Option<&'a Canvas>,
+    pub stipple: Option<&'a Canvas>,
+    /// Tile / stipple origin.
+    pub ts_origin: (i32, i32),
+    pub clip: Clip<'a>,
+}
+
+impl Default for RasterGc<'_> {
+    fn default() -> Self {
+        RasterGc {
+            function: GCFunction::Copy,
+            plane_mask: !0,
+            foreground: 0,
+            background: 0xff_ffff,
+            fill_style: FillStyle::Solid,
+            tile: None,
+            stipple: None,
+            ts_origin: (0, 0),
+            clip: Clip::None,
+        }
+    }
+}
+
+impl RasterGc<'_> {
+    /// A GC with the given raster function and every other value default.
+    pub fn with_function(function: GCFunction) -> Self {
+        RasterGc {
+            function,
+            ..Default::default()
+        }
+    }
+
+    /// Whether the stipple bit for drawable pixel `(x, y)` is set.
+    fn stipple_bit(stipple: &Canvas, x: i32, y: i32, origin: (i32, i32)) -> bool {
+        let sx = (x - origin.0).rem_euclid(stipple.width());
+        let sy = (y - origin.1).rem_euclid(stipple.height());
+        stipple.get_pixel(sx, sy).is_some_and(|v| v != 0)
+    }
+
+    /// Source pixel for drawable pixel `(x, y)` according to the fill style,
+    /// or `None` if the pixel is not touched (stipple bit clear in
+    /// `Stippled` mode). `odd` selects the odd-dash colours of `DoubleDash`
+    /// lines.
+    pub fn source(&self, x: i32, y: i32, odd: bool) -> Option<u32> {
+        let fg = if odd {
+            self.background
+        } else {
+            self.foreground
+        };
+        match (self.fill_style, self.tile, self.stipple) {
+            (FillStyle::Tiled, Some(tile), _) => {
+                let tx = (x - self.ts_origin.0).rem_euclid(tile.width());
+                let ty = (y - self.ts_origin.1).rem_euclid(tile.height());
+                tile.get_pixel(tx, ty)
+            }
+            (FillStyle::Stippled, _, Some(st)) => {
+                Self::stipple_bit(st, x, y, self.ts_origin).then_some(fg)
+            }
+            (FillStyle::OpaqueStippled, _, Some(st)) => {
+                // Odd dashes of DoubleDash lines are drawn like even ones.
+                Some(if Self::stipple_bit(st, x, y, self.ts_origin) {
+                    self.foreground
+                } else {
+                    self.background
+                })
+            }
+            _ => Some(fg),
+        }
     }
 }
 
@@ -134,12 +243,56 @@ impl Canvas {
         self.depth != 24 || self.data[(y * self.width + x) as usize] & 0xff00_0000 != 0
     }
 
+    /// Combine `src` into the pixel at `idx` with raster `function`; only
+    /// the bits set in `plane_mask` are modified.
     #[inline]
-    fn combine(&mut self, idx: usize, function: GCFunction, src: u32) {
+    fn combine(&mut self, idx: usize, function: GCFunction, src: u32, plane_mask: u32) {
         let mask = self.value_mask();
         let dst = self.data[idx] & mask;
         let value = apply_function(function, src & mask, dst);
+        let value = (dst & !plane_mask) | (value & plane_mask);
         self.data[idx] = self.store(value);
+    }
+
+    /// Paint spans using the full GC state of `gc`: clip region, fill style
+    /// (solid / tiled / stippled / opaque-stippled), raster function and
+    /// plane mask. `odd` selects the colours used for the odd dashes of a
+    /// `DoubleDash` line (background instead of foreground).
+    pub fn paint_gc(&mut self, spans: &mut SpanBuf, gc: &RasterGc, odd: bool) {
+        if let Clip::Rects(rects) = &gc.clip {
+            spans.clip_to_rects(rects);
+        }
+        let mask = self.value_mask();
+        let mask_clip = matches!(gc.clip, Clip::Mask { .. });
+        if gc.fill_style == FillStyle::Solid && gc.plane_mask & mask == mask && !mask_clip {
+            let pixel = if odd { gc.background } else { gc.foreground };
+            self.paint(spans, gc.function, pixel);
+            return;
+        }
+        spans.normalize();
+        for &(y, x0, x1) in &spans.spans {
+            if y < 0 || y >= self.height {
+                continue;
+            }
+            let row = (y * self.width) as usize;
+            for x in x0.max(0)..x1.min(self.width) {
+                if mask_clip && !gc.clip.allows(x, y) {
+                    continue;
+                }
+                if let Some(src) = gc.source(x, y, odd) {
+                    self.combine(row + x as usize, gc.function, src, gc.plane_mask);
+                }
+            }
+        }
+    }
+
+    /// Paint a stroke (see [`Stroke`]): for `DoubleDash` lines the odd
+    /// dashes are painted first, then the even dashes.
+    pub fn paint_stroke(&mut self, stroke: &mut Stroke, gc: &RasterGc, style: LineStyle) {
+        if style == LineStyle::DoubleDash {
+            self.paint_gc(&mut stroke.off, gc, true);
+        }
+        self.paint_gc(&mut stroke.on, gc, false);
     }
 
     /// Paint all spans of `spans` with `pixel` using raster `function`.
@@ -159,7 +312,7 @@ impl Canvas {
                 }
             } else {
                 for x in x0..x1 {
-                    self.combine(row + x as usize, function, pixel);
+                    self.combine(row + x as usize, function, pixel, !0);
                 }
             }
         }
@@ -269,6 +422,22 @@ impl Canvas {
         pixels: &[u32],
         function: GCFunction,
     ) {
+        self.write_region_gc(x, y, w, h, pixels, &RasterGc::with_function(function));
+    }
+
+    /// Write a region of pixels honouring the raster function, plane mask
+    /// and clip region of `gc` (fill style does not apply, as for X11
+    /// CopyArea / PutImage).
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_region_gc(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        pixels: &[u32],
+        gc: &RasterGc,
+    ) {
         for row in 0..h {
             let dy = y + row;
             if dy < 0 || dy >= self.height {
@@ -279,8 +448,16 @@ impl Canvas {
                 if dx < 0 || dx >= self.width {
                     continue;
                 }
+                if !gc.clip.allows(dx, dy) {
+                    continue;
+                }
                 if let Some(&p) = pixels.get((row * w + col) as usize) {
-                    self.combine((dy * self.width + dx) as usize, function, p);
+                    self.combine(
+                        (dy * self.width + dx) as usize,
+                        gc.function,
+                        p,
+                        gc.plane_mask,
+                    );
                 }
             }
         }
@@ -346,6 +523,25 @@ impl Canvas {
         bg: Option<u32>,
         function: GCFunction,
     ) {
+        let gc = RasterGc::with_function(function);
+        self.put_bitmap_gc(x, y, w, h, data, pad_bits, fg, bg, &gc);
+    }
+
+    /// [`Canvas::put_bitmap`] honouring the raster function, plane mask and
+    /// clip region of `gc`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_bitmap_gc(
+        &mut self,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        data: &[u8],
+        pad_bits: usize,
+        fg: u32,
+        bg: Option<u32>,
+        gc: &RasterGc,
+    ) {
         let stride = (w as usize).div_ceil(pad_bits) * pad_bits / 8;
         for row in 0..h {
             let dy = y + row;
@@ -364,7 +560,14 @@ impl Canvas {
                 let set = byte & (1 << (col & 7)) != 0;
                 let value = if set { Some(fg) } else { bg };
                 if let Some(v) = value {
-                    self.combine((dy * self.width + dx) as usize, function, v);
+                    if gc.clip.allows(dx, dy) {
+                        self.combine(
+                            (dy * self.width + dx) as usize,
+                            gc.function,
+                            v,
+                            gc.plane_mask,
+                        );
+                    }
                 }
             }
         }
@@ -453,6 +656,23 @@ impl SpanBuf {
         self.spans = merged;
     }
 
+    /// Intersect the spans with a union of rectangles `(x, y, w, h)`.
+    pub fn clip_to_rects(&mut self, rects: &[(i32, i32, i32, i32)]) {
+        let mut out = Vec::with_capacity(self.spans.len());
+        for &(y, x0, x1) in &self.spans {
+            for &(rx, ry, rw, rh) in rects {
+                if y >= ry && y < ry + rh {
+                    let a = x0.max(rx);
+                    let b = x1.min(rx + rw);
+                    if b > a {
+                        out.push((y, a, b));
+                    }
+                }
+            }
+        }
+        self.spans = out;
+    }
+
     /// Number of pixels covered (after normalization).
     pub fn pixel_count(&mut self) -> usize {
         self.normalize();
@@ -539,30 +759,11 @@ impl SpanBuf {
 
     /// Thin (Bresenham) line, both end points included unless `skip_last`.
     pub fn thin_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, skip_last: bool) {
-        let dx = (x1 - x0).abs();
-        let dy = -(y1 - y0).abs();
-        let sx = if x0 < x1 { 1 } else { -1 };
-        let sy = if y0 < y1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        let (mut x, mut y) = (x0, y0);
-        loop {
-            let last = x == x1 && y == y1;
+        bresenham(x0, y0, x1, y1, |x, y, last| {
             if !(last && skip_last) {
                 self.point(x, y);
             }
-            if last {
-                break;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
-        }
+        });
     }
 
     /// Filled ellipse (used for round caps / joins), center and radii in
@@ -792,6 +993,22 @@ impl SpanBuf {
         self.polygon(&[pts], false);
     }
 
+    /// Filled arc in the given arc mode (`Chord` closes the arc with a
+    /// straight line between its end points, `PieSlice` through the center).
+    pub fn arc_fill_mode(&mut self, arc: &Arc, mode: ArcMode) {
+        if mode == ArcMode::PieSlice {
+            self.arc_fill(arc);
+            return;
+        }
+        let (start, extent) = arc_angles(arc);
+        let rx = arc.width as f64 / 2.0;
+        let ry = arc.height as f64 / 2.0;
+        let cx = arc.x as f64 + rx;
+        let cy = arc.y as f64 + ry;
+        let pts = ellipse_points(cx, cy, rx, ry, start, extent);
+        self.polygon(&[pts], false);
+    }
+
     /// Draw text with the built-in 5x7 font. `(x, y)` is the origin of the
     /// first character on the baseline; each character advances
     /// [`FONT_ADVANCE`] pixels.
@@ -818,6 +1035,281 @@ fn unit(dx: f64, dy: f64) -> (f64, f64) {
         (1.0, 0.0)
     } else {
         (dx / len, dy / len)
+    }
+}
+
+/// Walk the pixels of a Bresenham line from `(x0, y0)` to `(x1, y1)`
+/// (both included). The callback receives `(x, y, is_last)`.
+fn bresenham(x0: i32, y0: i32, x1: i32, y1: i32, mut f: impl FnMut(i32, i32, bool)) {
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let (mut x, mut y) = (x0, y0);
+    loop {
+        let last = x == x1 && y == y1;
+        f(x, y, last);
+        if last {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y += sy;
+        }
+    }
+}
+
+/// Line attributes of a GC used for stroking.
+#[derive(Debug, Clone)]
+pub struct Pen {
+    pub width: u16,
+    pub cap: CapStyle,
+    pub join: JoinStyle,
+    pub style: LineStyle,
+    /// Dash list (alternating on/off lengths in pixels).
+    pub dashes: Vec<u8>,
+    pub dash_offset: u16,
+}
+
+impl Default for Pen {
+    fn default() -> Self {
+        Pen {
+            width: 0,
+            cap: CapStyle::Butt,
+            join: JoinStyle::Miter,
+            style: LineStyle::Solid,
+            dashes: vec![4, 4],
+            dash_offset: 0,
+        }
+    }
+}
+
+/// Position within a dash pattern.
+#[derive(Debug, Clone)]
+pub struct Dasher {
+    pattern: Vec<u32>,
+    idx: usize,
+    left: f64,
+}
+
+impl Dasher {
+    /// Start a dash pattern at `offset` pixels into it. An odd-length list
+    /// repeats (as in X11), zero entries are ignored and an empty list
+    /// falls back to `[4, 4]`.
+    pub fn new(dashes: &[u8], offset: u16) -> Self {
+        let mut pattern: Vec<u32> = dashes
+            .iter()
+            .filter(|&&d| d != 0)
+            .map(|&d| d as u32)
+            .collect();
+        if pattern.is_empty() {
+            pattern = vec![4, 4];
+        }
+        if pattern.len() % 2 == 1 {
+            pattern.extend_from_within(..);
+        }
+        let total: u32 = pattern.iter().sum();
+        let mut off = offset as u32 % total;
+        let mut idx = 0;
+        while off >= pattern[idx] {
+            off -= pattern[idx];
+            idx += 1;
+        }
+        let left = (pattern[idx] - off) as f64;
+        Dasher { pattern, idx, left }
+    }
+
+    /// Whether the current dash is an even ("on") dash.
+    pub fn is_on(&self) -> bool {
+        self.idx.is_multiple_of(2)
+    }
+
+    fn next_dash(&mut self) {
+        self.idx = (self.idx + 1) % self.pattern.len();
+        self.left = self.pattern[self.idx] as f64;
+    }
+
+    /// Advance by one pixel (thin lines).
+    fn step(&mut self) {
+        self.left -= 1.0;
+        if self.left <= 0.0 {
+            self.next_dash();
+        }
+    }
+}
+
+/// A stroked shape split into even ("on") and odd ("off") dashes. Solid
+/// lines only use `on`.
+#[derive(Debug, Clone)]
+pub struct Stroke {
+    pub on: SpanBuf,
+    pub off: SpanBuf,
+}
+
+impl Stroke {
+    pub fn new(width: i32, height: i32) -> Self {
+        Stroke {
+            on: SpanBuf::new(width, height),
+            off: SpanBuf::new(width, height),
+        }
+    }
+
+    /// Stroke a polyline of integer points (PolyLine / PolySegment). The
+    /// dash pattern runs continuously along the whole polyline.
+    pub fn polyline(&mut self, points: &[(i32, i32)], pen: &Pen) {
+        if pen.style == LineStyle::Solid {
+            self.on.polyline(points, pen.width, pen.cap, pen.join);
+            return;
+        }
+        if points.is_empty() {
+            return;
+        }
+        let mut dash = Dasher::new(&pen.dashes, pen.dash_offset);
+        if pen.width <= 1 {
+            self.thin_dashed(points, pen.cap == CapStyle::NotLast, &mut dash);
+        } else {
+            let pts: Vec<(f64, f64)> = points
+                .iter()
+                .map(|&(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
+                .collect();
+            self.wide_dashed(&pts, pen, &mut dash);
+        }
+    }
+
+    /// Rectangle outline (PolyRectangle).
+    pub fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, pen: &Pen) {
+        if pen.style == LineStyle::Solid {
+            self.on.rect_outline(x, y, w, h, pen.width);
+            return;
+        }
+        let pts = [(x, y), (x + w, y), (x + w, y + h), (x, y + h), (x, y)];
+        let pen = Pen {
+            cap: CapStyle::Butt,
+            ..pen.clone()
+        };
+        self.polyline(&pts, &pen);
+    }
+
+    /// Arc outline (PolyArc).
+    pub fn arc(&mut self, arc: &Arc, pen: &Pen) {
+        if pen.style == LineStyle::Solid {
+            self.on.arc_outline(arc, pen.width, pen.cap);
+            return;
+        }
+        let (start, extent) = arc_angles(arc);
+        let rx = arc.width as f64 / 2.0;
+        let ry = arc.height as f64 / 2.0;
+        let mut dash = Dasher::new(&pen.dashes, pen.dash_offset);
+        if pen.width <= 1 {
+            let cx = arc.x as f64 + rx;
+            let cy = arc.y as f64 + ry;
+            let pts: Vec<(i32, i32)> = ellipse_points(cx, cy, rx, ry, start, extent)
+                .iter()
+                .map(|&(x, y)| (x.round() as i32, y.round() as i32))
+                .collect();
+            self.thin_dashed(&pts, false, &mut dash);
+        } else {
+            let cx = arc.x as f64 + rx + 0.5;
+            let cy = arc.y as f64 + ry + 0.5;
+            let pts = ellipse_points(cx, cy, rx, ry, start, extent);
+            let pen = Pen {
+                join: JoinStyle::Round,
+                ..pen.clone()
+            };
+            self.wide_dashed(&pts, &pen, &mut dash);
+        }
+    }
+
+    /// Thin dashed polyline: the dash pattern advances one step per pixel
+    /// and vertices shared by two segments are counted once.
+    fn thin_dashed(&mut self, points: &[(i32, i32)], skip_last: bool, dash: &mut Dasher) {
+        let n = points.len();
+        if n == 1 {
+            if !skip_last {
+                self.on.point(points[0].0, points[0].1);
+            }
+            return;
+        }
+        // A closed path does not draw its start pixel twice.
+        let skip_last = skip_last || (n > 2 && points[0] == points[n - 1]);
+        for i in 0..n - 1 {
+            let (a, b) = (points[i], points[i + 1]);
+            let final_segment = i == n - 2;
+            // The first pixel of later segments is the shared vertex,
+            // already drawn by the previous segment.
+            let mut skip_first = i > 0;
+            bresenham(a.0, a.1, b.0, b.1, |x, y, last| {
+                if std::mem::take(&mut skip_first) {
+                    return;
+                }
+                if !(final_segment && last && skip_last) {
+                    if dash.is_on() {
+                        self.on.point(x, y);
+                    } else {
+                        self.off.point(x, y);
+                    }
+                }
+                dash.step();
+            });
+        }
+    }
+
+    /// Wide dashed path in continuous coordinates: the path is cut into
+    /// dashes by arc length, each dash is stroked with the pen's cap style
+    /// (NotLast acts as Butt) and joins inside a dash are honoured.
+    fn wide_dashed(&mut self, pts: &[(f64, f64)], pen: &Pen, dash: &mut Dasher) {
+        let cap = if pen.cap == CapStyle::NotLast {
+            CapStyle::Butt
+        } else {
+            pen.cap
+        };
+        let width = pen.width as f64;
+        if pts.len() == 1 {
+            self.on.wide_polyline(pts, width, cap, pen.join);
+            return;
+        }
+        let mut piece: Vec<(f64, f64)> = vec![pts[0]];
+        for w in pts.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+            if len == 0.0 {
+                continue;
+            }
+            let mut t = 0.0;
+            while len - t > 1e-9 {
+                let step = dash.left.min(len - t);
+                t += step;
+                let f = t / len;
+                let p = (a.0 + (b.0 - a.0) * f, a.1 + (b.1 - a.1) * f);
+                piece.push(p);
+                dash.left -= step;
+                if dash.left <= 1e-9 {
+                    let target = if dash.is_on() {
+                        &mut self.on
+                    } else {
+                        &mut self.off
+                    };
+                    target.wide_polyline(&piece, width, cap, pen.join);
+                    dash.next_dash();
+                    piece.clear();
+                    piece.push(p);
+                }
+            }
+        }
+        if piece.len() > 1 {
+            let target = if dash.is_on() {
+                &mut self.on
+            } else {
+                &mut self.off
+            };
+            target.wide_polyline(&piece, width, cap, pen.join);
+        }
     }
 }
 
@@ -1250,5 +1742,296 @@ mod tests {
         s.point(1, 0);
         c.blend(&mut s, 0xff00_ff00);
         assert_eq!(c.get_pixel(1, 0), Some(0x00ff00));
+    }
+
+    fn dashed(style: LineStyle, width: u16, dashes: &[u8], offset: u16) -> Pen {
+        Pen {
+            width,
+            style,
+            dashes: dashes.to_vec(),
+            dash_offset: offset,
+            ..Default::default()
+        }
+    }
+
+    fn covered(s: &mut SpanBuf, x: i32, y: i32) -> bool {
+        s.normalize();
+        s.spans()
+            .iter()
+            .any(|&(sy, x0, x1)| sy == y && x >= x0 && x < x1)
+    }
+
+    #[test]
+    fn thin_on_off_dash() {
+        let mut st = Stroke::new(50, 50);
+        st.polyline(
+            &[(0, 0), (19, 0)],
+            &dashed(LineStyle::OnOffDash, 0, &[4, 4], 0),
+        );
+        assert_eq!(st.on.pixel_count(), 12);
+        assert_eq!(st.off.pixel_count(), 8);
+        for x in [0, 3, 8, 11, 16, 19] {
+            assert!(covered(&mut st.on, x, 0), "x={}", x);
+        }
+        for x in [4, 7, 12, 15] {
+            assert!(covered(&mut st.off, x, 0), "x={}", x);
+        }
+    }
+
+    #[test]
+    fn dash_offset_shifts_pattern() {
+        let mut st = Stroke::new(50, 50);
+        st.polyline(
+            &[(0, 0), (9, 0)],
+            &dashed(LineStyle::OnOffDash, 0, &[4, 4], 2),
+        );
+        // on: 0-1, off: 2-5, on: 6-9
+        assert!(covered(&mut st.on, 1, 0));
+        assert!(covered(&mut st.off, 2, 0));
+        assert!(covered(&mut st.off, 5, 0));
+        assert!(covered(&mut st.on, 6, 0));
+        assert_eq!(st.on.pixel_count(), 6);
+        // Odd dash lists repeat: [3] behaves as [3, 3]
+        let mut st = Stroke::new(50, 50);
+        st.polyline(
+            &[(0, 0), (11, 0)],
+            &dashed(LineStyle::OnOffDash, 0, &[3], 0),
+        );
+        assert_eq!(st.on.pixel_count(), 6);
+        assert!(covered(&mut st.off, 3, 0));
+    }
+
+    #[test]
+    fn dashes_continue_across_vertices() {
+        let mut st = Stroke::new(50, 50);
+        st.polyline(
+            &[(0, 0), (5, 0), (5, 5)],
+            &dashed(LineStyle::OnOffDash, 0, &[3, 3], 0),
+        );
+        // Pixel sequence: (0..=5, 0) then (5, 1..=5); the vertex counts once.
+        assert!(covered(&mut st.on, 2, 0));
+        assert!(covered(&mut st.off, 3, 0));
+        assert!(covered(&mut st.off, 5, 0));
+        assert!(covered(&mut st.on, 5, 1));
+        assert!(covered(&mut st.on, 5, 3));
+        assert!(covered(&mut st.off, 5, 4));
+        assert_eq!(st.on.pixel_count() + st.off.pixel_count(), 11);
+    }
+
+    #[test]
+    fn double_dash_paints_background() {
+        let mut c = Canvas::filled(30, 3, 24, WHITE);
+        let mut st = Stroke::new(30, 3);
+        st.polyline(
+            &[(0, 1), (19, 1)],
+            &dashed(LineStyle::DoubleDash, 0, &[5, 5], 0),
+        );
+        let gc = RasterGc {
+            foreground: RED,
+            background: 0x0000ff,
+            ..Default::default()
+        };
+        c.paint_stroke(&mut st.clone(), &gc, LineStyle::DoubleDash);
+        assert_eq!(count(&c, RED), 10);
+        assert_eq!(count(&c, 0x0000ff), 10);
+        assert_eq!(c.get_pixel(5, 1), Some(0x0000ff));
+        // OnOffDash leaves the gaps untouched
+        let mut c = Canvas::filled(30, 3, 24, WHITE);
+        c.paint_stroke(&mut st, &gc, LineStyle::OnOffDash);
+        assert_eq!(count(&c, RED), 10);
+        assert_eq!(c.get_pixel(5, 1), Some(WHITE));
+    }
+
+    #[test]
+    fn wide_dashes_split_by_length() {
+        let mut st = Stroke::new(50, 50);
+        st.polyline(
+            &[(0, 10), (20, 10)],
+            &dashed(LineStyle::OnOffDash, 3, &[5, 5], 0),
+        );
+        // Dashes [0,5) and [10,15) on; [5,10) and [15,20) off; 3 rows each.
+        assert_eq!(st.on.pixel_count(), 30);
+        assert_eq!(st.off.pixel_count(), 30);
+        assert!(covered(&mut st.on, 4, 9));
+        assert!(covered(&mut st.off, 5, 11));
+        assert!(covered(&mut st.on, 10, 10));
+    }
+
+    #[test]
+    fn dashed_rect_and_arc() {
+        let pen = dashed(LineStyle::OnOffDash, 0, &[2, 2], 0);
+        let mut st = Stroke::new(50, 50);
+        st.rect(0, 0, 10, 10, &pen);
+        // 40 perimeter pixels, half of them on
+        assert_eq!(st.on.pixel_count() + st.off.pixel_count(), 40);
+        assert_eq!(st.on.pixel_count(), 20);
+        let mut st = Stroke::new(100, 100);
+        let arc = Arc {
+            x: 10,
+            y: 10,
+            width: 40,
+            height: 40,
+            angle1: 0,
+            angle2: 360 * 64,
+        };
+        st.arc(&arc, &pen);
+        let (on, off) = (st.on.pixel_count(), st.off.pixel_count());
+        assert!(on > 0 && off > 0);
+        assert!((on as i32 - off as i32).abs() <= 4, "on {} off {}", on, off);
+        let mut st = Stroke::new(100, 100);
+        st.arc(&arc, &dashed(LineStyle::OnOffDash, 4, &[6, 6], 0));
+        assert!(st.on.pixel_count() > 0 && st.off.pixel_count() > 0);
+    }
+
+    #[test]
+    fn clip_rectangles_restrict_painting() {
+        let mut c = Canvas::filled(20, 20, 24, WHITE);
+        let gc = RasterGc {
+            foreground: RED,
+            clip: Clip::Rects(vec![(0, 0, 5, 5), (10, 10, 2, 2)]),
+            ..Default::default()
+        };
+        let mut s = c.span_buf();
+        s.rect(2, 2, 16, 16);
+        c.paint_gc(&mut s, &gc, false);
+        // (2..5)x(2..5) = 9 plus the 2x2 rect
+        assert_eq!(count(&c, RED), 13);
+        // Empty list: nothing drawn
+        let gc = RasterGc {
+            foreground: RED,
+            clip: Clip::Rects(vec![]),
+            ..Default::default()
+        };
+        let mut c = Canvas::filled(20, 20, 24, WHITE);
+        let mut s = c.span_buf();
+        s.rect(0, 0, 20, 20);
+        c.paint_gc(&mut s, &gc, false);
+        assert_eq!(count(&c, RED), 0);
+    }
+
+    #[test]
+    fn clip_mask_restricts_painting() {
+        let mut mask = Canvas::new(4, 4, 1);
+        mask.fill_rect(0, 0, 2, 4, GCFunction::Copy, 1);
+        let gc = RasterGc {
+            foreground: RED,
+            clip: Clip::Mask {
+                mask: &mask,
+                x: 10,
+                y: 10,
+            },
+            ..Default::default()
+        };
+        let mut c = Canvas::filled(20, 20, 24, WHITE);
+        let mut s = c.span_buf();
+        s.rect(0, 0, 20, 20);
+        c.paint_gc(&mut s, &gc, false);
+        assert_eq!(count(&c, RED), 8);
+        assert_eq!(c.get_pixel(10, 10), Some(RED));
+        assert_eq!(c.get_pixel(12, 10), Some(WHITE));
+        // Region writes (CopyArea / PutImage) are clipped too
+        let mut c = Canvas::filled(20, 20, 24, WHITE);
+        c.write_region_gc(9, 9, 3, 3, &[RED; 9], &gc);
+        assert_eq!(count(&c, RED), 4);
+    }
+
+    #[test]
+    fn plane_mask_limits_modified_bits() {
+        let mut c = Canvas::filled(4, 4, 24, 0x123456);
+        let gc = RasterGc {
+            foreground: 0xffffff,
+            plane_mask: 0x00ff00,
+            ..Default::default()
+        };
+        let mut s = c.span_buf();
+        s.point(1, 1);
+        c.paint_gc(&mut s, &gc, false);
+        assert_eq!(c.get_pixel(1, 1), Some(0x12ff56));
+        assert_eq!(c.get_pixel(0, 0), Some(0x123456));
+        let gc = RasterGc {
+            function: GCFunction::Xor,
+            plane_mask: 0x0000ff,
+            ..Default::default()
+        };
+        c.write_region_gc(0, 0, 1, 1, &[0xffffff], &gc);
+        assert_eq!(c.get_pixel(0, 0), Some(0x1234a9));
+    }
+
+    #[test]
+    fn tiled_fill_uses_origin() {
+        let mut tile = Canvas::new(2, 2, 24);
+        tile.fill_rect(0, 0, 1, 1, GCFunction::Copy, RED);
+        tile.fill_rect(1, 0, 1, 1, GCFunction::Copy, 0x00ff00);
+        tile.fill_rect(0, 1, 2, 1, GCFunction::Copy, 0x0000ff);
+        let gc = RasterGc {
+            fill_style: FillStyle::Tiled,
+            tile: Some(&tile),
+            ts_origin: (1, 0),
+            ..Default::default()
+        };
+        let mut c = Canvas::filled(6, 6, 24, WHITE);
+        let mut s = c.span_buf();
+        s.rect(0, 0, 6, 6);
+        c.paint_gc(&mut s, &gc, false);
+        // Origin (1, 0): pixel (1, 0) is tile (0, 0)
+        assert_eq!(c.get_pixel(1, 0), Some(RED));
+        assert_eq!(c.get_pixel(0, 0), Some(0x00ff00));
+        assert_eq!(c.get_pixel(2, 0), Some(0x00ff00));
+        assert_eq!(c.get_pixel(3, 1), Some(0x0000ff));
+        assert_eq!(count(&c, RED), 9);
+    }
+
+    #[test]
+    fn stippled_and_opaque_stippled() {
+        let mut stipple = Canvas::new(2, 1, 1);
+        stipple.fill_rect(0, 0, 1, 1, GCFunction::Copy, 1);
+        let mut gc = RasterGc {
+            foreground: RED,
+            background: 0x0000ff,
+            fill_style: FillStyle::Stippled,
+            stipple: Some(&stipple),
+            ..Default::default()
+        };
+        let mut c = Canvas::filled(4, 2, 24, WHITE);
+        let mut s = c.span_buf();
+        s.rect(0, 0, 4, 2);
+        c.paint_gc(&mut s.clone(), &gc, false);
+        assert_eq!(count(&c, RED), 4);
+        assert_eq!(count(&c, WHITE), 4);
+        assert_eq!(c.get_pixel(0, 0), Some(RED));
+        assert_eq!(c.get_pixel(1, 0), Some(WHITE));
+        gc.fill_style = FillStyle::OpaqueStippled;
+        let mut c = Canvas::filled(4, 2, 24, WHITE);
+        c.paint_gc(&mut s, &gc, false);
+        assert_eq!(count(&c, RED), 4);
+        assert_eq!(count(&c, 0x0000ff), 4);
+    }
+
+    #[test]
+    fn chord_vs_pie_slice() {
+        let arc = Arc {
+            x: 0,
+            y: 0,
+            width: 100,
+            height: 100,
+            angle1: 0,
+            angle2: 90 * 64,
+        };
+        let mut pie = SpanBuf::new(200, 200);
+        pie.arc_fill_mode(&arc, ArcMode::PieSlice);
+        let mut chord = SpanBuf::new(200, 200);
+        chord.arc_fill_mode(&arc, ArcMode::Chord);
+        let pie_area = pie.pixel_count() as f64;
+        let chord_area = chord.pixel_count() as f64;
+        let expected = std::f64::consts::PI * 2500.0 / 4.0 - 1250.0;
+        assert!(
+            (chord_area - expected).abs() / expected < 0.05,
+            "chord {}",
+            chord_area
+        );
+        assert!(pie_area > chord_area + 1000.0);
+        // The arc center is outside the chord
+        assert!(!covered(&mut chord, 51, 49));
+        assert!(covered(&mut pie, 51, 49));
     }
 }
