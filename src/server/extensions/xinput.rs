@@ -1,0 +1,820 @@
+//! XInputExtension: XI 1.x device listing and a minimal XI 2.3 implementation.
+//!
+//! The device hierarchy is fixed: master pointer (2), master keyboard (3)
+//! and their XTEST slave devices (4, 5), like a stock X server with no
+//! physical devices. XI2 event selections are stored per client/window and
+//! device events (key, button, motion, enter/leave, focus) are delivered to
+//! windows that selected them.
+
+use super::input::{self, InputEvent};
+use super::wire::{err, error, r16, r32, r8, Buf};
+use super::{atom, queue_to, window_abs_origin, window_geometry};
+use super::{XI_ERROR_BASE, XI_EVENT_BASE, XI_MAJOR};
+use crate::backend::BackendEvent;
+use crate::server::Server;
+use std::collections::HashMap;
+
+pub const MASTER_POINTER: u16 = 2;
+pub const MASTER_KEYBOARD: u16 = 3;
+pub const XTEST_POINTER: u16 = 4;
+pub const XTEST_KEYBOARD: u16 = 5;
+const ALL_DEVICES: u16 = 0;
+const ALL_MASTER_DEVICES: u16 = 1;
+
+const SERVER_MAJOR: u16 = 2;
+const SERVER_MINOR: u16 = 3;
+
+// XI2 event types
+pub const XI_KEY_PRESS: u16 = 2;
+pub const XI_ENTER: u16 = 7;
+pub const XI_LEAVE: u16 = 8;
+pub const XI_FOCUS_IN: u16 = 9;
+pub const XI_FOCUS_OUT: u16 = 10;
+
+const GENERIC_EVENT: u8 = 35;
+const NUM_BUTTONS: u16 = 10;
+
+#[derive(Debug, Clone, Copy)]
+struct Device {
+    id: u16,
+    name: &'static str,
+    /// XI2 use: 1 MasterPointer, 2 MasterKeyboard, 3 SlavePointer, 4 SlaveKeyboard
+    use_: u16,
+    attachment: u16,
+}
+
+const DEVICES: [Device; 4] = [
+    Device {
+        id: MASTER_POINTER,
+        name: "Virtual core pointer",
+        use_: 1,
+        attachment: MASTER_KEYBOARD,
+    },
+    Device {
+        id: MASTER_KEYBOARD,
+        name: "Virtual core keyboard",
+        use_: 2,
+        attachment: MASTER_POINTER,
+    },
+    Device {
+        id: XTEST_POINTER,
+        name: "Virtual core XTEST pointer",
+        use_: 3,
+        attachment: MASTER_POINTER,
+    },
+    Device {
+        id: XTEST_KEYBOARD,
+        name: "Virtual core XTEST keyboard",
+        use_: 4,
+        attachment: MASTER_KEYBOARD,
+    },
+];
+
+fn is_pointer(d: &Device) -> bool {
+    d.use_ == 1 || d.use_ == 3
+}
+
+fn device(id: u16) -> Option<&'static Device> {
+    DEVICES.iter().find(|d| d.id == id)
+}
+
+#[derive(Debug, Default)]
+pub struct XiState {
+    /// (window, client) -> device id -> event mask bytes
+    selections: HashMap<(u32, u32), HashMap<u16, Vec<u8>>>,
+    /// client -> pointer device set by XISetClientPointer
+    client_pointer: HashMap<u32, u16>,
+    /// client -> XI version announced by XIQueryVersion
+    versions: HashMap<u32, (u16, u16)>,
+}
+
+impl XiState {
+    pub fn client_gone(&mut self, client: u32) {
+        self.selections.retain(|(_, c), _| *c != client);
+        self.client_pointer.remove(&client);
+        self.versions.remove(&client);
+    }
+
+    pub fn retain_windows<F: Fn(u32) -> bool>(&mut self, alive: F) {
+        self.selections.retain(|(w, _), _| alive(*w));
+    }
+
+    /// Clients selecting `evtype` from master device `dev` on `window`.
+    pub fn selecting(&self, window: u32, evtype: u16, dev: u16) -> Vec<u32> {
+        if self.selections.is_empty() {
+            return Vec::new();
+        }
+        let byte = (evtype / 8) as usize;
+        let bit = 1u8 << (evtype % 8);
+        let mut v: Vec<u32> = self
+            .selections
+            .iter()
+            .filter(|((w, _), masks)| {
+                *w == window
+                    && masks.iter().any(|(&d, m)| {
+                        (d == ALL_DEVICES || d == ALL_MASTER_DEVICES || d == dev)
+                            && m.get(byte).is_some_and(|b| b & bit != 0)
+                    })
+            })
+            .map(|((_, c), _)| *c)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    pub fn selected(&self, window: u32, evtype: u16, dev: u16) -> bool {
+        !self.selecting(window, evtype, dev).is_empty()
+    }
+
+    pub fn has_selections(&self) -> bool {
+        !self.selections.is_empty()
+    }
+}
+
+fn fp1616(v: i32) -> u32 {
+    (v << 16) as u32
+}
+
+/// XI2 button state mask (bit n = button n) from a core state.
+fn xi_buttons(state: u16) -> u32 {
+    ((state as u32 >> 8) & 0x1f) << 1
+}
+
+fn mods_info(server: &Server, state: u16) -> (u32, u32, u32, u32) {
+    let st = &server.ext.xkb;
+    let eff = state as u32 & 0xff;
+    (
+        st.base_mods as u32 & eff,
+        st.latched_mods as u32 & eff,
+        st.locked_mods as u32 & eff,
+        eff,
+    )
+}
+
+/// Encode an XIDeviceEvent (KeyPress..Motion).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_device_event(
+    evtype: u16,
+    deviceid: u16,
+    sourceid: u16,
+    detail: u32,
+    time: u32,
+    root: u32,
+    event: u32,
+    child: u32,
+    root_xy: (i32, i32),
+    event_xy: (i32, i32),
+    state: u16,
+    mods: (u32, u32, u32, u32),
+    valuators: bool,
+) -> Vec<u8> {
+    let mut b = Buf::new();
+    b.u8(GENERIC_EVENT)
+        .u8(XI_MAJOR)
+        .u16(0)
+        .u32(0)
+        .u16(evtype)
+        .u16(deviceid)
+        .u32(time)
+        .u32(detail)
+        .u32(root)
+        .u32(event)
+        .u32(child)
+        .u32(fp1616(root_xy.0))
+        .u32(fp1616(root_xy.1))
+        .u32(fp1616(event_xy.0))
+        .u32(fp1616(event_xy.1))
+        .u16(1) // buttons_len
+        .u16(valuators as u16) // valuators_len
+        .u16(sourceid)
+        .u16(0)
+        .u32(0) // flags
+        .u32(mods.0)
+        .u32(mods.1)
+        .u32(mods.2)
+        .u32(mods.3)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0); // group
+    b.u32(xi_buttons(state));
+    if valuators {
+        b.u32(0x3); // valuators 0 (x) and 1 (y)
+        b.i32(root_xy.0).u32(0).i32(root_xy.1).u32(0);
+    }
+    b.finish_generic_event()
+}
+
+/// Encode an XIEnterEvent / XIFocusInEvent (and Leave/FocusOut).
+#[allow(clippy::too_many_arguments)]
+pub fn encode_enter_event(
+    evtype: u16,
+    deviceid: u16,
+    time: u32,
+    root: u32,
+    event: u32,
+    root_xy: (i32, i32),
+    event_xy: (i32, i32),
+    focus: bool,
+    state: u16,
+    mods: (u32, u32, u32, u32),
+) -> Vec<u8> {
+    let mut b = Buf::new();
+    b.u8(GENERIC_EVENT)
+        .u8(XI_MAJOR)
+        .u16(0)
+        .u32(0)
+        .u16(evtype)
+        .u16(deviceid)
+        .u32(time)
+        .u16(deviceid) // sourceid
+        .u8(0) // mode: NotifyNormal
+        .u8(0) // detail: NotifyAncestor
+        .u32(root)
+        .u32(event)
+        .u32(0) // child
+        .u32(fp1616(root_xy.0))
+        .u32(fp1616(root_xy.1))
+        .u32(fp1616(event_xy.0))
+        .u32(fp1616(event_xy.1))
+        .u8(1) // same_screen
+        .u8(focus as u8)
+        .u16(1) // buttons_len
+        .u32(mods.0)
+        .u32(mods.1)
+        .u32(mods.2)
+        .u32(mods.3)
+        .u32(0) // group
+        .u32(xi_buttons(state));
+    b.finish_generic_event()
+}
+
+/// Deliver an XI2 device event to the clients that selected it on `window`.
+/// Returns true when delivered (propagation stops).
+pub fn deliver_device_event(server: &mut Server, ev: &InputEvent, window: u32, child: u32) -> bool {
+    let evtype = ev.code as u16; // core codes 2..6 equal XI2 event types 2..6
+    let (master, slave) = if ev.code <= input::KEY_RELEASE {
+        (MASTER_KEYBOARD, XTEST_KEYBOARD)
+    } else {
+        (MASTER_POINTER, XTEST_POINTER)
+    };
+    let clients = server.ext.xi.selecting(window, evtype, master);
+    if clients.is_empty() {
+        return false;
+    }
+    let (ox, oy) = window_abs_origin(server, window);
+    let root = server.root_window().id().get();
+    let e = encode_device_event(
+        evtype,
+        master,
+        slave,
+        ev.detail as u32,
+        ev.time,
+        root,
+        window,
+        child,
+        (ev.root_x, ev.root_y),
+        (ev.root_x - ox, ev.root_y - oy),
+        ev.state,
+        mods_info(server, ev.state),
+        ev.code >= input::BUTTON_PRESS,
+    );
+    for c in clients {
+        queue_to(server, c, e.clone());
+    }
+    true
+}
+
+fn deliver_enter_focus(
+    server: &mut Server,
+    evtype: u16,
+    window: u32,
+    root_xy: (i32, i32),
+    state: u16,
+) {
+    let dev = if evtype >= XI_FOCUS_IN {
+        MASTER_KEYBOARD
+    } else {
+        MASTER_POINTER
+    };
+    let clients = server.ext.xi.selecting(window, evtype, dev);
+    if clients.is_empty() {
+        return;
+    }
+    let (ox, oy) = window_abs_origin(server, window);
+    let root = server.root_window().id().get();
+    let focus = server.focused_window.id().get() == window;
+    let time = server.server_time();
+    let e = encode_enter_event(
+        evtype,
+        dev,
+        time,
+        root,
+        window,
+        root_xy,
+        (root_xy.0 - ox, root_xy.1 - oy),
+        focus,
+        state,
+        mods_info(server, state),
+    );
+    for c in clients {
+        queue_to(server, c, e.clone());
+    }
+}
+
+/// Hook for input coming from the backend, run after the core dispatch
+/// processed the event (pointer position, pointer window and focus are
+/// current): keeps XKB state in sync and delivers XI2 events.
+pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
+    let (code, detail, state, time) = match *event {
+        BackendEvent::KeyPress {
+            keycode,
+            state,
+            time,
+            ..
+        } => (input::KEY_PRESS, keycode, state, time),
+        BackendEvent::KeyRelease {
+            keycode,
+            state,
+            time,
+            ..
+        } => (input::KEY_RELEASE, keycode, state, time),
+        BackendEvent::ButtonPress {
+            button,
+            state,
+            time,
+            ..
+        } => (input::BUTTON_PRESS, button, state, time),
+        BackendEvent::ButtonRelease {
+            button,
+            state,
+            time,
+            ..
+        } => (input::BUTTON_RELEASE, button, state, time),
+        BackendEvent::MotionNotify { state, time, .. } => (input::MOTION_NOTIFY, 0, state, time),
+        BackendEvent::EnterNotify { window, .. }
+        | BackendEvent::LeaveNotify { window, .. }
+        | BackendEvent::FocusIn { window }
+        | BackendEvent::FocusOut { window } => {
+            if !server.ext.xi.has_selections() {
+                return;
+            }
+            let Some(top) = server.backend_to_x11.get(&window).map(|w| w.id().get()) else {
+                return;
+            };
+            let pos = input::pointer_pos(server);
+            let state = server.pointer_state();
+            let evtype = match event {
+                BackendEvent::EnterNotify { .. } => XI_ENTER,
+                BackendEvent::LeaveNotify { .. } => XI_LEAVE,
+                BackendEvent::FocusIn { .. } => XI_FOCUS_IN,
+                _ => XI_FOCUS_OUT,
+            };
+            deliver_enter_focus(server, evtype, top, pos, state);
+            return;
+        }
+        _ => return,
+    };
+    let is_key = code == input::KEY_PRESS || code == input::KEY_RELEASE;
+    super::xkb::sync_core_state(server, state);
+    if is_key {
+        super::xkb::key_transition(server, detail, code == input::KEY_PRESS, code);
+    }
+    if !server.ext.xi.has_selections() {
+        return;
+    }
+    let (root_x, root_y) = input::pointer_pos(server);
+    let (source, stop_at) = if is_key {
+        match input::key_source(server) {
+            Some(s) => s,
+            None => return,
+        }
+    } else {
+        (server.last_pointer_window.id().get(), None)
+    };
+    input::deliver_xi2(
+        server,
+        InputEvent {
+            code,
+            detail,
+            time,
+            root_x,
+            root_y,
+            state,
+            source,
+            stop_at,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Requests
+
+fn encode_xi1_device_list(server: &mut Server, seq: u16) -> Vec<u8> {
+    let mouse = atom(server, "MOUSE");
+    let keyboard = atom(server, "KEYBOARD");
+    let mut b = Buf::reply(2, seq); // xi_reply_type = X_ListInputDevices
+    b.u8(DEVICES.len() as u8).zeros(23);
+    for d in &DEVICES {
+        let (ty, classes, use_) = match d.use_ {
+            1 => (mouse, 2, 0),    // IsXPointer
+            2 => (keyboard, 1, 1), // IsXKeyboard
+            3 => (mouse, 2, 4),    // IsXExtensionPointer
+            _ => (keyboard, 1, 3), // IsXExtensionKeyboard
+        };
+        let attached = if d.use_ >= 3 { d.attachment as u8 } else { 0 };
+        b.u32(ty).u8(d.id as u8).u8(classes).u8(use_).u8(attached);
+    }
+    for d in &DEVICES {
+        if is_pointer(d) {
+            b.u8(1).u8(4).u16(NUM_BUTTONS); // ButtonInfo
+            b.u8(2).u8(8 + 12 * 2).u8(2).u8(0).u32(0); // ValuatorInfo, Relative
+            for _ in 0..2 {
+                b.u32(1).i32(-1).i32(-1);
+            }
+        } else {
+            b.u8(0).u8(8).u8(8).u8(255).u16(248).u16(0); // KeyInfo
+        }
+    }
+    for d in &DEVICES {
+        b.u8(d.name.len() as u8).bytes(d.name.as_bytes());
+    }
+    b.finish_reply()
+}
+
+fn button_labels(server: &mut Server) -> Vec<u32> {
+    let names = [
+        "Button Left",
+        "Button Middle",
+        "Button Right",
+        "Button Wheel Up",
+        "Button Wheel Down",
+        "Button Horiz Wheel Left",
+        "Button Horiz Wheel Right",
+    ];
+    let mut v: Vec<u32> = names.iter().map(|n| atom(server, n)).collect();
+    v.resize(NUM_BUTTONS as usize, 0);
+    v
+}
+
+fn encode_xi_device_info(server: &mut Server, d: &Device, b: &mut Buf) {
+    let source = match d.id {
+        MASTER_POINTER => XTEST_POINTER,
+        MASTER_KEYBOARD => XTEST_KEYBOARD,
+        id => id,
+    };
+    let num_classes = if is_pointer(d) { 3 } else { 1 };
+    b.u16(d.id)
+        .u16(d.use_)
+        .u16(d.attachment)
+        .u16(num_classes)
+        .u16(d.name.len() as u16)
+        .u8(1) // enabled
+        .u8(0)
+        .bytes(d.name.as_bytes())
+        .align4();
+    if is_pointer(d) {
+        let labels = button_labels(server);
+        // ButtonClass: type, len, sourceid, num_buttons, state mask, labels
+        let mask_words = (NUM_BUTTONS as usize).div_ceil(32);
+        b.u16(1)
+            .u16((2 + mask_words + NUM_BUTTONS as usize) as u16)
+            .u16(source)
+            .u16(NUM_BUTTONS);
+        b.zeros(mask_words * 4);
+        for l in labels {
+            b.u32(l);
+        }
+        let (px, py) = input::pointer_pos(server);
+        for (i, (label, value)) in [("Rel X", px), ("Rel Y", py)].into_iter().enumerate() {
+            let label = atom(server, label);
+            // ValuatorClass: 11 words
+            b.u16(2).u16(11).u16(source).u16(i as u16).u32(label);
+            b.i32(-1).u32(0).i32(-1).u32(0); // min, max (FP3232)
+            b.i32(value).u32(0); // value
+            b.u32(1).u8(0).zeros(3); // resolution, mode Relative
+        }
+    } else {
+        // KeyClass: type, len, sourceid, num_keys, keycodes
+        b.u16(0).u16(2 + 248).u16(source).u16(248);
+        for kc in 8u32..=255 {
+            b.u32(kc);
+        }
+    }
+}
+
+pub fn encode_xi_query_device(server: &mut Server, deviceid: u16, seq: u16) -> Option<Vec<u8>> {
+    let list: Vec<Device> = match deviceid {
+        ALL_DEVICES => DEVICES.to_vec(),
+        ALL_MASTER_DEVICES => DEVICES.iter().filter(|d| d.use_ <= 2).copied().collect(),
+        id => vec![*device(id)?],
+    };
+    let mut b = Buf::reply(0, seq);
+    b.u16(list.len() as u16).zeros(22);
+    for d in &list {
+        encode_xi_device_info(server, d, &mut b);
+    }
+    Some(b.finish_reply())
+}
+
+pub fn encode_xi_query_pointer(server: &Server, window: u32, seq: u16) -> Vec<u8> {
+    let (px, py) = input::pointer_pos(server);
+    let (ox, oy) = window_abs_origin(server, window);
+    let under = input::window_at(server, px, py);
+    let chain = input::ancestry(server, under);
+    let child = chain
+        .iter()
+        .position(|&w| w == window)
+        .and_then(|i| if i > 0 { Some(chain[i - 1]) } else { None })
+        .unwrap_or(0);
+    let st = &server.ext.xkb;
+    let mut b = Buf::reply(0, seq);
+    b.u32(server.root_window().id().get())
+        .u32(child)
+        .u32(fp1616(px))
+        .u32(fp1616(py))
+        .u32(fp1616(px - ox))
+        .u32(fp1616(py - oy))
+        .u8(1) // same_screen
+        .u8(0)
+        .u16(1) // buttons_len
+        .u32(st.base_mods as u32)
+        .u32(st.latched_mods as u32)
+        .u32(st.locked_mods as u32)
+        .u32(st.effective_mods() as u32)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u8(0)
+        .u32(xi_buttons(st.ptr_buttons));
+    b.finish_reply()
+}
+
+pub fn handle(
+    server: &mut Server,
+    client: u32,
+    minor: u8,
+    seq: u16,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let bad = |code: u8, val: u32| error(code, seq, val, minor as u16, XI_MAJOR);
+    let bad_device = |id: u32| error(XI_ERROR_BASE, seq, id, minor as u16, XI_MAJOR);
+    match minor {
+        1 => {
+            // GetExtensionVersion
+            let mut b = Buf::reply(1, seq);
+            b.u16(SERVER_MAJOR).u16(SERVER_MINOR).u8(1);
+            out.extend(b.finish_reply());
+        }
+        2 => out.extend(encode_xi1_device_list(server, seq)),
+        3 => {
+            // OpenDevice: only slave devices can be opened.
+            let id = r8(data, 0) as u16;
+            match device(id) {
+                Some(d) if d.use_ >= 3 => {
+                    let mut b = Buf::reply(3, seq);
+                    if is_pointer(d) {
+                        b.u8(2).zeros(23);
+                        b.u8(1).u8(XI_EVENT_BASE + 3); // ButtonClass: DeviceButtonPress
+                        b.u8(2).u8(XI_EVENT_BASE + 5); // ValuatorClass: DeviceMotionNotify
+                    } else {
+                        b.u8(1).zeros(23);
+                        b.u8(0).u8(XI_EVENT_BASE + 1); // KeyClass: DeviceKeyPress
+                    }
+                    out.extend(b.finish_reply());
+                }
+                _ => out.extend(bad_device(id as u32)),
+            }
+        }
+        7 => {
+            // GetSelectedExtensionEvents: XI 1.x selections are not tracked.
+            out.extend(Buf::reply(7, seq).finish_reply());
+        }
+        13 => {
+            // GrabDevice: always succeeds.
+            out.extend(Buf::reply(13, seq).finish_reply());
+        }
+        30 => out.extend(Buf::reply(30, seq).finish_reply()), // QueryDeviceState: no classes
+        36 => out.extend(Buf::reply(36, seq).finish_reply()), // ListDeviceProperties
+        39 => {
+            let mut b = Buf::reply(39, seq);
+            b.zeros(13).u8(r8(data, 16));
+            out.extend(b.finish_reply());
+        }
+        4 | 6 | 8 | 14..=19 | 21 | 23 | 25 | 31 | 35 | 37 | 38 => {}
+        40 => {
+            // XIQueryPointer: window, deviceid
+            let (window, dev) = (r32(data, 0), r16(data, 4));
+            if !device(dev).is_some_and(is_pointer) {
+                return out.extend(bad_device(dev as u32));
+            }
+            if window_geometry(server, window).is_none() {
+                return out.extend(bad(err::BAD_WINDOW, window));
+            }
+            out.extend(encode_xi_query_pointer(server, window, seq));
+        }
+        41 => {
+            // XIWarpPointer
+            let dst = r32(data, 4);
+            let (dx, dy) = (r32(data, 20) as i32 >> 16, r32(data, 24) as i32 >> 16);
+            let (nx, ny) = if dst != 0 {
+                let (ox, oy) = window_abs_origin(server, dst);
+                (ox + dx, oy + dy)
+            } else {
+                let (px, py) = input::pointer_pos(server);
+                (px + dx, py + dy)
+            };
+            let time = server.server_time();
+            input::move_pointer(server, nx, ny, time);
+        }
+        44 => {
+            let dev = r16(data, 4);
+            if !device(dev).is_some_and(|d| d.use_ == 1) {
+                return out.extend(bad_device(dev as u32));
+            }
+            server.ext.xi.client_pointer.insert(client, dev);
+        }
+        45 => {
+            let set = server.ext.xi.client_pointer.get(&client).copied();
+            let mut b = Buf::reply(0, seq);
+            b.u8(set.is_some() as u8)
+                .u8(0)
+                .u16(set.unwrap_or(MASTER_POINTER));
+            out.extend(b.finish_reply());
+        }
+        46 => {
+            // XISelectEvents: window, num_masks, pad, masks
+            let window = r32(data, 0);
+            if window_geometry(server, window).is_none() {
+                return out.extend(bad(err::BAD_WINDOW, window));
+            }
+            let num = r16(data, 4) as usize;
+            let mut off = 8;
+            let mut parsed = Vec::with_capacity(num);
+            for _ in 0..num {
+                let dev = r16(data, off);
+                let len = r16(data, off + 2) as usize * 4;
+                let Some(mask) = data.get(off + 4..off + 4 + len) else {
+                    return out.extend(bad(err::BAD_LENGTH, 0));
+                };
+                if dev > ALL_MASTER_DEVICES && device(dev).is_none() {
+                    return out.extend(bad_device(dev as u32));
+                }
+                parsed.push((dev, mask.to_vec()));
+                off += 4 + len;
+            }
+            let entry = server
+                .ext
+                .xi
+                .selections
+                .entry((window, client))
+                .or_default();
+            for (dev, mask) in parsed {
+                if mask.iter().all(|&b| b == 0) {
+                    entry.remove(&dev);
+                } else {
+                    entry.insert(dev, mask);
+                }
+            }
+            if entry.is_empty() {
+                server.ext.xi.selections.remove(&(window, client));
+            }
+        }
+        47 => {
+            let (maj, min) = (r16(data, 0), r16(data, 2));
+            let (rmaj, rmin) = if (maj, min) < (SERVER_MAJOR, SERVER_MINOR) {
+                (maj, min)
+            } else {
+                (SERVER_MAJOR, SERVER_MINOR)
+            };
+            server.ext.xi.versions.insert(client, (rmaj, rmin));
+            let mut b = Buf::reply(0, seq);
+            b.u16(rmaj).u16(rmin);
+            out.extend(b.finish_reply());
+        }
+        48 => match encode_xi_query_device(server, r16(data, 0), seq) {
+            Some(r) => out.extend(r),
+            None => out.extend(bad_device(r16(data, 0) as u32)),
+        },
+        49 => {
+            // XISetFocus: window, time, deviceid
+            let window = r32(data, 0);
+            server.set_input_focus(crate::protocol::Window::new(window), 1);
+        }
+        50 => {
+            let mut b = Buf::reply(0, seq);
+            b.u32(server.focused_window.id().get());
+            out.extend(b.finish_reply());
+        }
+        51 => {
+            // XIGrabDevice: report GrabSuccess
+            out.extend(Buf::reply(0, seq).finish_reply());
+        }
+        54 => {
+            // XIPassiveGrabDevice: no failed modifiers
+            out.extend(Buf::reply(0, seq).finish_reply());
+        }
+        56 => out.extend(Buf::reply(0, seq).finish_reply()), // XIListProperties
+        59 => out.extend(Buf::reply(0, seq).finish_reply()), // XIGetProperty: None
+        60 => {
+            // XIGetSelectedEvents
+            let window = r32(data, 0);
+            if window_geometry(server, window).is_none() {
+                return out.extend(bad(err::BAD_WINDOW, window));
+            }
+            let masks = server
+                .ext
+                .xi
+                .selections
+                .get(&(window, client))
+                .cloned()
+                .unwrap_or_default();
+            let mut devs: Vec<_> = masks.into_iter().collect();
+            devs.sort();
+            let mut b = Buf::reply(0, seq);
+            b.u16(devs.len() as u16).zeros(22);
+            for (dev, mask) in devs {
+                b.u16(dev)
+                    .u16(mask.len().div_ceil(4) as u16)
+                    .bytes(&mask)
+                    .align4();
+            }
+            out.extend(b.finish_reply());
+        }
+        42 | 43 | 52 | 53 | 55 | 57 | 58 | 61 => {}
+        _ => out.extend(bad(err::BAD_REQUEST, 0)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_event_layout() {
+        let e = encode_device_event(
+            4,
+            MASTER_POINTER,
+            XTEST_POINTER,
+            1,
+            1000,
+            1,
+            0x200,
+            0,
+            (10, 20),
+            (3, 4),
+            0x100,
+            (0, 0, 0, 0),
+            true,
+        );
+        assert_eq!(e[0], 35);
+        assert_eq!(e[1], XI_MAJOR);
+        assert_eq!(e.len(), 80 + 4 + 4 + 16);
+        assert_eq!(r32(&e, 4) as usize, (e.len() - 32) / 4);
+        assert_eq!(r16(&e, 8), 4);
+        assert_eq!(r16(&e, 10), MASTER_POINTER);
+        assert_eq!(r32(&e, 16), 1);
+        assert_eq!(r32(&e, 32), 10 << 16);
+        assert_eq!(r32(&e, 44), 4 << 16);
+        assert_eq!(r16(&e, 48), 1);
+        assert_eq!(r16(&e, 50), 1);
+        assert_eq!(r16(&e, 52), XTEST_POINTER);
+        assert_eq!(r32(&e, 80), 0b10); // button 1 down
+        assert_eq!(r32(&e, 84), 0x3);
+    }
+
+    #[test]
+    fn enter_event_layout() {
+        let e = encode_enter_event(
+            XI_ENTER,
+            2,
+            5,
+            1,
+            0x200,
+            (1, 2),
+            (1, 2),
+            false,
+            0,
+            (0, 0, 0, 0),
+        );
+        assert_eq!(e.len(), 76);
+        assert_eq!(r32(&e, 4), 11);
+        assert_eq!(r16(&e, 8), XI_ENTER);
+        assert_eq!(r32(&e, 24), 0x200);
+        assert_eq!(r16(&e, 50), 1);
+    }
+
+    #[test]
+    fn selection_matching() {
+        let mut st = XiState::default();
+        let mut m = HashMap::new();
+        m.insert(ALL_MASTER_DEVICES, vec![1 << 4, 0, 0, 0]); // ButtonPress
+        st.selections.insert((0x200, 1), m);
+        assert!(st.selected(0x200, 4, MASTER_POINTER));
+        assert!(!st.selected(0x200, 5, MASTER_POINTER));
+        assert!(!st.selected(0x201, 4, MASTER_POINTER));
+        st.client_gone(1);
+        assert!(!st.has_selections());
+    }
+}

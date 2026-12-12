@@ -3,10 +3,293 @@
 //! This module handles requests for X11 extensions like COMPOSITE, XFIXES, DAMAGE, etc.
 
 use super::Server;
-use crate::backend::RenderTrapezoid;
+use crate::backend::{BackendEvent, RenderTrapezoid};
+use crate::protocol::Window;
+use std::collections::HashMap;
 use std::io::Write;
 
 use std::sync::{Arc, Mutex};
+
+mod damage;
+mod input;
+mod region;
+mod shape;
+mod shm;
+mod wire;
+mod xfixes;
+mod xinput;
+mod xkb;
+mod xtest;
+
+use region::{Rect, Region};
+
+// Extension opcodes and event/error bases. These must match the registry
+// in `Server::init_extensions`.
+pub const SHAPE_MAJOR: u8 = 129;
+pub const SHAPE_EVENT_BASE: u8 = 64;
+pub const SHM_MAJOR: u8 = 130;
+pub const SHM_EVENT_BASE: u8 = 65;
+pub const SHM_ERROR_BASE: u8 = 128;
+pub const XI_MAJOR: u8 = 131;
+/// XI 1.x uses 17 event codes (66..=82) and 5 error codes (153..=157).
+pub const XI_EVENT_BASE: u8 = 66;
+pub const XI_ERROR_BASE: u8 = 153;
+pub const XTEST_MAJOR: u8 = 132;
+pub const BIG_REQUESTS_MAJOR: u8 = 133;
+pub const SYNC_MAJOR: u8 = 134;
+pub const XKB_MAJOR: u8 = 135;
+pub const XKB_EVENT_BASE: u8 = 85;
+pub const XKB_ERROR_BASE: u8 = 137;
+pub const XFIXES_MAJOR: u8 = 138;
+pub const XFIXES_ERROR_BASE: u8 = 140;
+pub const RENDER_MAJOR: u8 = 139;
+pub const RANDR_MAJOR: u8 = 140;
+pub const COMPOSITE_MAJOR: u8 = 142;
+pub const DAMAGE_MAJOR: u8 = 143;
+pub const DAMAGE_EVENT_BASE: u8 = 91;
+pub const DAMAGE_ERROR_BASE: u8 = 152;
+
+/// Server-side state of the extensions implemented in this module.
+#[derive(Debug, Default)]
+pub struct ExtState {
+    shape: shape::ShapeState,
+    damage: damage::DamageState,
+    xfixes: xfixes::XFixesState,
+    xkb: xkb::XkbState,
+    xi: xinput::XiState,
+    xtest: xtest::XTestState,
+    shm: shm::ShmState,
+    /// Window -> cursor set with CreateWindow/ChangeWindowAttributes
+    window_cursors: HashMap<u32, u32>,
+}
+
+impl ExtState {
+    /// Release everything owned by a disconnected client (SHM segments,
+    /// damage objects, regions, selections, cursor hides).
+    pub fn client_disconnected(&mut self, client: u32) {
+        self.shape.client_gone(client);
+        self.damage.client_gone(client);
+        self.xfixes.client_gone(client);
+        self.xkb.client_gone(client);
+        self.xi.client_gone(client);
+        self.xtest.client_gone(client);
+        self.shm.client_gone(client);
+    }
+
+    /// True while a client holds an XFIXES HideCursor. Backends can use this
+    /// to hide the native cursor.
+    pub fn cursor_hidden(&self) -> bool {
+        self.xfixes.cursor_hidden()
+    }
+}
+
+/// Queue an event (32-byte or XGE GenericEvent) for one client. Events for
+/// disconnected clients are dropped; the listener patches the sequence.
+fn queue_to(server: &mut Server, client: u32, event: Vec<u8>) {
+    if server.live_clients.contains(&client) {
+        server.client_events.entry(client).or_default().push(event);
+    }
+}
+
+fn atom(server: &mut Server, name: &str) -> u32 {
+    server.intern_atom(name, false).map(|a| a.0).unwrap_or(0)
+}
+
+/// (x, y, width, height, border_width) of a window, root included.
+fn window_geometry(server: &Server, window: u32) -> Option<(i16, i16, u16, u16, u16)> {
+    if window == server.root_window().id().get() {
+        let si = server.get_screen_info();
+        return Some((0, 0, si.width, si.height, 0));
+    }
+    server
+        .window_info
+        .get(&Window::new(window))
+        .map(|i| (i.x, i.y, i.width, i.height, i.border_width))
+}
+
+/// (x, y, width, height) of a window or pixmap.
+fn drawable_geometry(server: &Server, drawable: u32) -> Option<(i16, i16, u16, u16)> {
+    if let Some(p) = server.get_pixmap_info(drawable) {
+        return Some((0, 0, p.width, p.height));
+    }
+    window_geometry(server, drawable).map(|(x, y, w, h, _)| (x, y, w, h))
+}
+
+/// Origin (inside the border) of a window in root coordinates.
+fn window_abs_origin(server: &Server, window: u32) -> (i32, i32) {
+    server.window_origin(Window::new(window))
+}
+
+/// Hook for every backend event, called by `Server::poll_and_queue_events`
+/// before core event translation: keeps XKB state current and delivers XI2
+/// events.
+pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
+    xinput::on_backend_event(server, event);
+}
+
+/// Hook called by the listener after each core request was handled. It
+/// tracks state the extensions need from core requests (window cursors,
+/// destroyed resources) and reports drawing damage to DAMAGE.
+pub fn observe_core_request(
+    server: &Arc<Mutex<Server>>,
+    _client_id: u32,
+    header: &[u8],
+    data: &[u8],
+) {
+    let opcode = header[0];
+    if !matches!(opcode, 1 | 2 | 4 | 5 | 54 | 61..=77 | 100) {
+        return;
+    }
+    let mut guard = server.lock().unwrap();
+    let server = &mut *guard;
+    let r32 = |o: usize| wire::r32(data, o);
+    let r16 = |o: usize| wire::r16(data, o) as i32;
+    let ri16 = |o: usize| wire::ri16(data, o) as i32;
+    match opcode {
+        1 | 2 => {
+            // CreateWindow / ChangeWindowAttributes: track the cursor attribute
+            let (window, mask_off) = if opcode == 1 {
+                (r32(0), 24)
+            } else {
+                (r32(0), 4)
+            };
+            let mask = r32(mask_off);
+            if mask & 0x4000 != 0 {
+                let idx = (mask & 0x3fff).count_ones() as usize;
+                let cursor = r32(mask_off + 4 + idx * 4);
+                if cursor == 0 {
+                    server.ext.window_cursors.remove(&window);
+                } else {
+                    server.ext.window_cursors.insert(window, cursor);
+                }
+            }
+        }
+        4 | 5 => {
+            // DestroyWindow / DestroySubwindows: drop state of dead windows
+            let alive: std::collections::HashSet<u32> =
+                server.window_info.keys().map(|w| w.id().get()).collect();
+            let root = server.root_window().id().get();
+            let ok = |w: u32| w == root || alive.contains(&w);
+            server.ext.shape.retain_windows(ok);
+            server.ext.xi.retain_windows(ok);
+            server.ext.window_cursors.retain(|w, _| ok(*w));
+            let pixmaps: std::collections::HashSet<u32> =
+                server.pixmap_info.keys().copied().collect();
+            server
+                .ext
+                .damage
+                .retain_drawables(|d| ok(d) || pixmaps.contains(&d));
+        }
+        54 => {
+            let pixmap = r32(0);
+            server.ext.damage.retain_drawables(|d| d != pixmap);
+        }
+        100 => server.ext.xkb.keymap = None,
+        _ => {
+            if server.ext.damage.objs.is_empty() {
+                return;
+            }
+            let (drawable, region) = core_drawing_damage(server, header, data, &r32, &r16, &ri16);
+            damage::add_damage(server, drawable, &region);
+        }
+    }
+}
+
+/// Area (in drawable coordinates) touched by a core drawing request.
+fn core_drawing_damage(
+    server: &Server,
+    header: &[u8],
+    data: &[u8],
+    r32: &dyn Fn(usize) -> u32,
+    r16: &dyn Fn(usize) -> i32,
+    ri16: &dyn Fn(usize) -> i32,
+) -> (u32, Region) {
+    let opcode = header[0];
+    let drawable = if opcode == 62 || opcode == 63 {
+        r32(4)
+    } else {
+        r32(0)
+    };
+    let (_, _, dw, dh) = drawable_geometry(server, drawable).unwrap_or((0, 0, 0, 0));
+    let whole = Region::from_rect(Rect::new(0, 0, dw as i32, dh as i32));
+    let line_margin = || {
+        server
+            .gcs
+            .get(&crate::protocol::GContext::new(r32(4)))
+            .map(|gc| gc.line_width as i32 / 2 + 1)
+            .unwrap_or(1)
+    };
+    let bbox =
+        |pts: &mut dyn Iterator<Item = (i32, i32, i32, i32)>, margin: i32| {
+            Region::from_rects(pts.map(|(x, y, w, h)| {
+                Rect::new(x - margin, y - margin, w + 2 * margin, h + 2 * margin)
+            }))
+        };
+    let items = |stride: usize, from: usize| {
+        (0..data.len().saturating_sub(from) / stride).map(move |i| from + i * stride)
+    };
+    let region = match opcode {
+        61 => {
+            // ClearArea: zero width/height extend to the window edge
+            let (x, y) = (ri16(4), ri16(6));
+            let w = if r16(8) == 0 { dw as i32 - x } else { r16(8) };
+            let h = if r16(10) == 0 { dh as i32 - y } else { r16(10) };
+            Region::from_rect(Rect::new(x, y, w, h))
+        }
+        62 | 63 => Region::from_rect(Rect::new(ri16(16), ri16(18), r16(20), r16(22))),
+        66 => {
+            let m = line_margin();
+            bbox(
+                &mut items(8, 8).map(|o| {
+                    let (x1, y1, x2, y2) = (ri16(o), ri16(o + 2), ri16(o + 4), ri16(o + 6));
+                    (
+                        x1.min(x2),
+                        y1.min(y2),
+                        (x1 - x2).abs() + 1,
+                        (y1 - y2).abs() + 1,
+                    )
+                }),
+                m,
+            )
+        }
+        67 | 68 => {
+            let m = line_margin();
+            let stride = if opcode == 67 { 8 } else { 12 };
+            bbox(
+                &mut items(stride, 8)
+                    .map(|o| (ri16(o), ri16(o + 2), r16(o + 4) + 1, r16(o + 6) + 1)),
+                m,
+            )
+        }
+        69 if wire::r8(data, 9) == 0 => {
+            // FillPoly with CoordModeOrigin: bounding box of the points
+            let pts: Vec<(i32, i32)> = items(4, 12).map(|o| (ri16(o), ri16(o + 2))).collect();
+            match (
+                pts.iter().map(|p| p.0).min(),
+                pts.iter().map(|p| p.0).max(),
+                pts.iter().map(|p| p.1).min(),
+                pts.iter().map(|p| p.1).max(),
+            ) {
+                (Some(x1), Some(x2), Some(y1), Some(y2)) => {
+                    Region::from_rect(Rect::new(x1, y1, x2 - x1 + 1, y2 - y1 + 1))
+                }
+                _ => Region::empty(),
+            }
+        }
+        70 | 71 => {
+            let stride = if opcode == 70 { 8 } else { 12 };
+            bbox(
+                &mut items(stride, 8).map(|o| (ri16(o), ri16(o + 2), r16(o + 4), r16(o + 6))),
+                0,
+            )
+        }
+        72 => Region::from_rect(Rect::new(ri16(12), ri16(14), r16(8), r16(10))),
+        // PolyPoint/PolyLine (coordinate mode not available here), relative
+        // FillPoly and text: report the whole drawable.
+        _ => whole.clone(),
+    };
+    (drawable, region.intersect(&whole))
+}
 
 /// Handle extension request based on major opcode
 pub fn handle_extension_request<S: Write>(
@@ -14,6 +297,7 @@ pub fn handle_extension_request<S: Write>(
     header: &[u8],
     data: &[u8],
     major_opcode: u8,
+    client_id: u32,
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let minor_opcode = header[1];
@@ -26,63 +310,53 @@ pub fn handle_extension_request<S: Write>(
         sequence
     );
 
-    match major_opcode {
-        129 => handle_shape_request(stream, minor_opcode, sequence, data),
-        130 => handle_shm_request(stream, minor_opcode, sequence, data),
-        133 => handle_big_requests(stream, minor_opcode, sequence, data),
-        134 => handle_sync_request(stream, minor_opcode, sequence, data),
-        135 => handle_xkb_request(stream, minor_opcode, sequence, data),
-        138 => handle_xfixes_request(stream, minor_opcode, sequence, data),
-        139 => handle_render_request(stream, minor_opcode, sequence, data, server),
-        140 => handle_randr_request(stream, minor_opcode, sequence, data),
-        142 => handle_composite_request(stream, minor_opcode, sequence, data),
-        143 => handle_damage_request(stream, minor_opcode, sequence, data),
+    // Handlers implemented on top of `ExtState` produce their replies into
+    // a buffer while holding the server lock.
+    let run = |f: &mut dyn FnMut(&mut Server, &mut Vec<u8>)| -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut guard = server.lock().unwrap();
+        f(&mut guard, &mut out);
+        out
+    };
+    let (minor, seq, client) = (minor_opcode, sequence, client_id);
+    let out = match major_opcode {
+        SHAPE_MAJOR => run(&mut |s, o| shape::handle(s, client, minor, seq, data, o)),
+        SHM_MAJOR => run(&mut |s, o| shm::handle(s, client, minor, seq, data, o)),
+        XI_MAJOR => run(&mut |s, o| xinput::handle(s, client, minor, seq, data, o)),
+        XTEST_MAJOR => {
+            let needs_keymap = server.lock().unwrap().ext.xkb.keymap.is_none();
+            let keymap = needs_keymap.then(|| xkb::Keymap::from_core(server));
+            run(&mut |s, o| {
+                if let Some(k) = keymap.clone() {
+                    s.ext.xkb.keymap = Some(k);
+                }
+                xtest::handle(s, client, minor, seq, data, o)
+            })
+        }
+        XKB_MAJOR => {
+            let keymap = xkb::Keymap::from_core(server);
+            run(&mut |s, o| xkb::handle(s, client, &keymap, minor, seq, data, o))
+        }
+        DAMAGE_MAJOR => run(&mut |s, o| damage::handle(s, client, minor, seq, data, o)),
+        XFIXES_MAJOR => {
+            let mut handled = false;
+            let out = run(&mut |s, o| handled = xfixes::handle(s, client, minor, seq, data, o));
+            if !handled {
+                return handle_xfixes_request(stream, minor_opcode, sequence, data);
+            }
+            out
+        }
+        BIG_REQUESTS_MAJOR => return handle_big_requests(stream, minor_opcode, sequence, data),
+        SYNC_MAJOR => return handle_sync_request(stream, minor_opcode, sequence, data),
+        RENDER_MAJOR => return handle_render_request(stream, minor_opcode, sequence, data, server),
+        RANDR_MAJOR => return handle_randr_request(stream, minor_opcode, sequence, data),
+        COMPOSITE_MAJOR => return handle_composite_request(stream, minor_opcode, sequence, data),
         _ => {
             log::debug!("Unknown extension major opcode: {}", major_opcode);
-            Ok(())
+            return Ok(());
         }
-    }
-}
-
-/// Handle SHAPE extension requests
-fn handle_shape_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    _data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // ShapeQueryVersion
-            log::debug!("SHAPE: QueryVersion");
-            let reply = encode_shape_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        _ => {
-            log::debug!("SHAPE: Unhandled minor opcode {}", minor_opcode);
-        }
-    }
-    Ok(())
-}
-
-/// Handle MIT-SHM extension requests
-fn handle_shm_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    _data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // ShmQueryVersion
-            log::debug!("MIT-SHM: QueryVersion");
-            let reply = encode_shm_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        _ => {
-            log::debug!("MIT-SHM: Unhandled minor opcode {}", minor_opcode);
-        }
-    }
+    };
+    stream.write_all(&out)?;
     Ok(())
 }
 
@@ -371,193 +645,6 @@ fn handle_xfixes_request<S: Write>(
             let reply = encode_xfixes_get_cursor_image_reply(sequence);
             stream.write_all(&reply)?;
         }
-        5 => {
-            // XFixesCreateRegion
-            if data.len() >= 4 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                // Rectangles follow at data[4..]
-                let num_rects = (data.len() - 4) / 8;
-                log::debug!(
-                    "XFIXES: CreateRegion region=0x{:x} num_rects={}",
-                    region,
-                    num_rects
-                );
-            }
-            // No reply
-        }
-        6 => {
-            // XFixesCreateRegionFromBitmap
-            if data.len() >= 8 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let bitmap = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: CreateRegionFromBitmap region=0x{:x} bitmap=0x{:x}",
-                    region,
-                    bitmap
-                );
-            }
-            // No reply
-        }
-        7 => {
-            // XFixesCreateRegionFromWindow
-            if data.len() >= 9 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let window = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let kind = data[8];
-                log::debug!(
-                    "XFIXES: CreateRegionFromWindow region=0x{:x} window=0x{:x} kind={}",
-                    region,
-                    window,
-                    kind
-                );
-            }
-            // No reply
-        }
-        8 => {
-            // XFixesCreateRegionFromGC
-            if data.len() >= 8 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let gc = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: CreateRegionFromGC region=0x{:x} gc=0x{:x}",
-                    region,
-                    gc
-                );
-            }
-            // No reply
-        }
-        9 => {
-            // XFixesCreateRegionFromPicture
-            if data.len() >= 8 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let picture = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: CreateRegionFromPicture region=0x{:x} picture=0x{:x}",
-                    region,
-                    picture
-                );
-            }
-            // No reply
-        }
-        10 => {
-            // XFixesDestroyRegion
-            if data.len() >= 4 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: DestroyRegion region=0x{:x}", region);
-            }
-            // No reply
-        }
-        11 => {
-            // XFixesSetRegion
-            if data.len() >= 4 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let num_rects = (data.len() - 4) / 8;
-                log::debug!(
-                    "XFIXES: SetRegion region=0x{:x} num_rects={}",
-                    region,
-                    num_rects
-                );
-            }
-            // No reply
-        }
-        12 => {
-            // XFixesCopyRegion
-            if data.len() >= 8 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let dst = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!("XFIXES: CopyRegion src=0x{:x} dst=0x{:x}", src, dst);
-            }
-            // No reply
-        }
-        13 => {
-            // XFixesUnionRegion
-            if data.len() >= 12 {
-                let src1 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let src2 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let dst = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: UnionRegion src1=0x{:x} src2=0x{:x} dst=0x{:x}",
-                    src1,
-                    src2,
-                    dst
-                );
-            }
-            // No reply
-        }
-        14 => {
-            // XFixesIntersectRegion
-            if data.len() >= 12 {
-                let src1 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let src2 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let dst = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: IntersectRegion src1=0x{:x} src2=0x{:x} dst=0x{:x}",
-                    src1,
-                    src2,
-                    dst
-                );
-            }
-            // No reply
-        }
-        15 => {
-            // XFixesSubtractRegion
-            if data.len() >= 12 {
-                let src1 = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let src2 = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let dst = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: SubtractRegion src1=0x{:x} src2=0x{:x} dst=0x{:x}",
-                    src1,
-                    src2,
-                    dst
-                );
-            }
-            // No reply
-        }
-        16 => {
-            // XFixesInvertRegion
-            if data.len() >= 20 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                // bounds: x, y, width, height at 4..12
-                let dst = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-                log::debug!("XFIXES: InvertRegion src=0x{:x} dst=0x{:x}", src, dst);
-            }
-            // No reply
-        }
-        17 => {
-            // XFixesTranslateRegion
-            if data.len() >= 8 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let dx = i16::from_le_bytes([data[4], data[5]]);
-                let dy = i16::from_le_bytes([data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: TranslateRegion region=0x{:x} dx={} dy={}",
-                    region,
-                    dx,
-                    dy
-                );
-            }
-            // No reply
-        }
-        18 => {
-            // XFixesRegionExtents
-            if data.len() >= 8 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let dst = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!("XFIXES: RegionExtents src=0x{:x} dst=0x{:x}", src, dst);
-            }
-            // No reply
-        }
-        19 => {
-            // XFixesFetchRegion
-            if data.len() >= 4 {
-                let region = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: FetchRegion region=0x{:x}", region);
-                // Return empty region (bounding box 0,0,0,0, no rectangles)
-                let reply = encode_xfixes_fetch_region_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
         20 => {
             // XFixesSetGCClipRegion
             if data.len() >= 12 {
@@ -570,25 +657,6 @@ fn handle_xfixes_request<S: Write>(
                     gc,
                     x_origin,
                     y_origin,
-                    region
-                );
-            }
-            // No reply
-        }
-        21 => {
-            // XFixesSetWindowShapeRegion
-            if data.len() >= 16 {
-                let dst = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let kind = data[4];
-                let x_offset = i16::from_le_bytes([data[8], data[9]]);
-                let y_offset = i16::from_le_bytes([data[10], data[11]]);
-                let region = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
-                log::debug!(
-                    "XFIXES: SetWindowShapeRegion window=0x{:x} kind={} offset=({},{}) region=0x{:x}",
-                    dst,
-                    kind,
-                    x_offset,
-                    y_offset,
                     region
                 );
             }
@@ -662,45 +730,6 @@ fn handle_xfixes_request<S: Write>(
                     String::new()
                 };
                 log::debug!("XFIXES: ChangeCursorByName src=0x{:x} name={}", src, name);
-            }
-            // No reply
-        }
-        28 => {
-            // XFixesExpandRegion
-            if data.len() >= 16 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let dst = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let left = u16::from_le_bytes([data[8], data[9]]);
-                let right = u16::from_le_bytes([data[10], data[11]]);
-                let top = u16::from_le_bytes([data[12], data[13]]);
-                let bottom = u16::from_le_bytes([data[14], data[15]]);
-                log::debug!(
-                    "XFIXES: ExpandRegion src=0x{:x} dst=0x{:x} l={} r={} t={} b={}",
-                    src,
-                    dst,
-                    left,
-                    right,
-                    top,
-                    bottom
-                );
-            }
-            // No reply
-        }
-        29 => {
-            // XFixesHideCursor
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: HideCursor window=0x{:x}", window);
-                // TODO: Actually hide cursor via backend when supported
-            }
-            // No reply
-        }
-        30 => {
-            // XFixesShowCursor
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: ShowCursor window=0x{:x}", window);
-                // TODO: Actually show cursor via backend when supported
             }
             // No reply
         }
@@ -903,6 +932,9 @@ fn handle_render_request<S: Write>(
                     &trapezoids,
                 ) {
                     log::warn!("RENDER: Trapezoids error: {}", e);
+                }
+                if let Some(drawable) = server.get_picture(dst_picture).map(|p| p.drawable) {
+                    damage::add_damage_whole(&mut server, drawable);
                 }
             }
         }
@@ -1315,103 +1347,6 @@ fn handle_composite_request<S: Write>(
     Ok(())
 }
 
-/// Handle DAMAGE extension requests
-fn handle_damage_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // DamageQueryVersion
-            log::debug!("DAMAGE: QueryVersion");
-            let reply = encode_damage_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        1 => {
-            // DamageCreate
-            if data.len() >= 9 {
-                let damage = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let drawable = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let level = data[8];
-                log::debug!(
-                    "DAMAGE: Create damage=0x{:x} drawable=0x{:x} level={}",
-                    damage,
-                    drawable,
-                    level
-                );
-            }
-            // No reply
-        }
-        2 => {
-            // DamageDestroy
-            if data.len() >= 4 {
-                let damage = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("DAMAGE: Destroy damage=0x{:x}", damage);
-            }
-            // No reply
-        }
-        3 => {
-            // DamageSubtract
-            if data.len() >= 12 {
-                let damage = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let repair = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let parts = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "DAMAGE: Subtract damage=0x{:x} repair=0x{:x} parts=0x{:x}",
-                    damage,
-                    repair,
-                    parts
-                );
-            }
-            // No reply
-        }
-        _ => {
-            log::debug!("DAMAGE: Unhandled minor opcode {}", minor_opcode);
-        }
-    }
-    Ok(())
-}
-
-/// Handle XKEYBOARD (XKB) extension requests
-fn handle_xkb_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // XkbUseExtension (query extension)
-            if data.len() >= 4 {
-                let wanted_major = u16::from_le_bytes([data[0], data[1]]);
-                let wanted_minor = u16::from_le_bytes([data[2], data[3]]);
-                log::debug!(
-                    "XKB: UseExtension wanted_major={} wanted_minor={}",
-                    wanted_major,
-                    wanted_minor
-                );
-            }
-            // Return XKB version 1.0 as supported
-            let reply = encode_xkb_use_extension_reply(sequence, true, 1, 0);
-            stream.write_all(&reply)?;
-        }
-        8 => {
-            // XkbGetMap - return an empty map
-            log::debug!("XKB: GetMap");
-            let reply = encode_xkb_get_map_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        _ => {
-            log::debug!("XKB: Unhandled minor opcode {}", minor_opcode);
-            // For most XKB requests, we don't need to send a reply
-            // The important one is UseExtension (opcode 0)
-        }
-    }
-    Ok(())
-}
-
 // Reply encoders
 
 fn write_u16_le(value: u16) -> [u8; 2] {
@@ -1420,30 +1355,6 @@ fn write_u16_le(value: u16) -> [u8; 2] {
 
 fn write_u32_le(value: u32) -> [u8; 4] {
     value.to_le_bytes()
-}
-
-fn encode_shape_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(1)); // major version
-    buffer[10..12].copy_from_slice(&write_u16_le(1)); // minor version
-    buffer
-}
-
-fn encode_shm_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = 1; // shared pixmaps supported
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(1)); // major version
-    buffer[10..12].copy_from_slice(&write_u16_le(2)); // minor version
-    buffer[12..14].copy_from_slice(&write_u16_le(0)); // uid (not used)
-    buffer[14..16].copy_from_slice(&write_u16_le(0)); // gid (not used)
-    buffer[16] = 0; // pixmap format
-    buffer
 }
 
 fn encode_big_requests_enable_reply(sequence: u16) -> Vec<u8> {
@@ -1952,55 +1863,6 @@ fn encode_composite_get_overlay_window_reply(sequence: u16, overlay_window: u32)
     buffer
 }
 
-fn encode_damage_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(1)); // major version
-    buffer[12..16].copy_from_slice(&write_u32_le(1)); // minor version
-    buffer
-}
-
-fn encode_xkb_use_extension_reply(
-    sequence: u16,
-    supported: bool,
-    server_major: u16,
-    server_minor: u16,
-) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = if supported { 1 } else { 0 }; // supported
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(server_major));
-    buffer[10..12].copy_from_slice(&write_u16_le(server_minor));
-    buffer
-}
-
-fn encode_xkb_get_map_reply(sequence: u16) -> Vec<u8> {
-    // XkbGetMapReply - return a minimal/empty map
-    // The reply has a 40-byte header (8 bytes extra beyond standard 32-byte reply)
-    // Length field counts 4-byte units after the first 32 bytes, so length = 2
-    let mut buffer = vec![0u8; 40];
-    buffer[0] = 1; // Reply
-    buffer[1] = 0; // deviceID (use core keyboard)
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(2)); // length: 8 extra bytes = 2 words
-                                                    // Bytes 8-9: pad
-    buffer[10] = 8; // minKeyCode (standard)
-    buffer[11] = 255; // maxKeyCode (standard)
-    buffer[12..14].copy_from_slice(&write_u16_le(0)); // present (no components)
-    buffer[14..16].copy_from_slice(&write_u16_le(8)); // firstType
-    buffer[16] = 0; // nTypes
-    buffer[17] = 0; // totalTypes
-    buffer[18] = 8; // firstKeySym
-    buffer[19] = 0; // totalSyms (high byte)
-    buffer[20] = 0; // nKeySyms
-                    // Rest of the header fields are 0 (no key actions, behaviors, etc.)
-    buffer
-}
-
 /// Encode a PICTFORMINFO structure (28 bytes)
 #[allow(clippy::too_many_arguments)]
 fn encode_pictforminfo(
@@ -2260,22 +2122,6 @@ fn encode_xfixes_get_cursor_image_reply(sequence: u16) -> Vec<u8> {
     buffer
 }
 
-/// Encode FetchRegion reply
-/// Returns an empty region (bounding box 0,0,0,0, no rectangles)
-fn encode_xfixes_fetch_region_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length (no extra data)
-                                                    // Bounding box: x, y, width, height (all 0)
-    buffer[8..10].copy_from_slice(&write_u16_le(0)); // x
-    buffer[10..12].copy_from_slice(&write_u16_le(0)); // y
-    buffer[12..14].copy_from_slice(&write_u16_le(0)); // width
-    buffer[14..16].copy_from_slice(&write_u16_le(0)); // height
-                                                      // No rectangles follow
-    buffer
-}
-
 /// Encode GetCursorName reply
 fn encode_xfixes_get_cursor_name_reply(sequence: u16, atom: u32, name: &str) -> Vec<u8> {
     let name_bytes = name.as_bytes();
@@ -2329,4 +2175,588 @@ fn encode_xfixes_get_cursor_image_and_name_reply(sequence: u16) -> Vec<u8> {
     buffer.extend([0u8; 4]);
 
     buffer
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::null::NullBackend;
+    use crate::protocol::{VisualID, WindowClass};
+    use wire::{r16, r32};
+
+    type Srv = Arc<Mutex<Server>>;
+
+    /// Root window id
+    const ROOT: u32 = crate::server::dispatch::ROOT_WINDOW_ID;
+
+    /// Server with clients 1 and 2 connected
+    fn server() -> Srv {
+        let mut srv = Server::new(Box::new(NullBackend::new())).unwrap();
+        assert_eq!(srv.register_client(), 1);
+        assert_eq!(srv.register_client(), 2);
+        Arc::new(Mutex::new(srv))
+    }
+
+    /// Create and map a window owned by client 1, selecting `mask` for client 1
+    #[allow(clippy::too_many_arguments)]
+    fn window(s: &Srv, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, mask: u32) {
+        let mut g = s.lock().unwrap();
+        g.create_window(
+            1,
+            Window::new(id),
+            Window::new(parent),
+            x,
+            y,
+            w,
+            h,
+            0,
+            WindowClass::InputOutput,
+            VisualID::new(0x21),
+            &crate::server::dispatch::WindowAttributes::default(),
+        )
+        .unwrap();
+        g.map_window(Window::new(id), 1).unwrap();
+        g.set_client_event_mask(Window::new(id), 1, mask);
+        g.take_client_events(1);
+        g.take_client_events(2);
+    }
+
+    fn req(s: &Srv, major: u8, minor: u8, client: u32, data: &[u8]) -> Vec<u8> {
+        let header = [major, minor, 7, 0];
+        let mut out = Vec::new();
+        handle_extension_request(&mut out, &header, data, major, client, s).unwrap();
+        out
+    }
+
+    /// Events queued for a client
+    fn events_for(s: &Srv, client: u32) -> Vec<Vec<u8>> {
+        s.lock().unwrap().take_client_events(client)
+    }
+
+    fn events(s: &Srv) -> Vec<Vec<u8>> {
+        events_for(s, 1)
+    }
+
+    fn le(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    #[test]
+    fn shape_end_to_end() {
+        let s = server();
+        window(&s, 0x200, ROOT, 10, 10, 100, 50, 0);
+        assert!(req(
+            &s,
+            SHAPE_MAJOR,
+            6,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &[1, 0, 0, 0]])
+        )
+        .is_empty());
+        let sel = req(&s, SHAPE_MAJOR, 7, 1, &0x200u32.to_le_bytes());
+        assert_eq!(sel[1], 1);
+        // Set bounding to two overlapping rectangles, offset by (5, 5)
+        let body = le(&[
+            &[0, 0, 0, 0],
+            &0x200u32.to_le_bytes(),
+            &5i16.to_le_bytes(),
+            &5i16.to_le_bytes(),
+            &[0, 0, 0, 0, 20, 0, 20, 0],
+            &[10, 0, 10, 0, 20, 0, 20, 0],
+        ]);
+        assert!(req(&s, SHAPE_MAJOR, 1, 1, &body).is_empty());
+        assert!(events_for(&s, 2).is_empty()); // only the selecting client
+        let ev = events(&s);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0][0], SHAPE_EVENT_BASE);
+        assert_eq!(ev[0][1], 0);
+        assert_eq!(r32(&ev[0], 4), 0x200);
+        assert_eq!(
+            (
+                r16(&ev[0], 8),
+                r16(&ev[0], 10),
+                r16(&ev[0], 12),
+                r16(&ev[0], 14)
+            ),
+            (5, 5, 30, 30)
+        );
+        assert_eq!(ev[0][20], 1);
+
+        let ext = req(&s, SHAPE_MAJOR, 5, 1, &0x200u32.to_le_bytes());
+        assert_eq!(ext.len(), 32);
+        assert_eq!((ext[8], ext[9]), (1, 0));
+        assert_eq!(
+            (r16(&ext, 20), r16(&ext, 22), r16(&ext, 24), r16(&ext, 26)),
+            (0, 0, 100, 50)
+        );
+
+        let rects = req(
+            &s,
+            SHAPE_MAJOR,
+            8,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &[0, 0, 0, 0]]),
+        );
+        assert_eq!(r32(&rects, 8), 3);
+        assert_eq!(r32(&rects, 4), 6);
+        assert_eq!(rects.len(), 32 + 24);
+
+        // Unshaped clip region of a window reports its size
+        let clip = req(
+            &s,
+            SHAPE_MAJOR,
+            8,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &[1, 0, 0, 0]]),
+        );
+        assert_eq!(r32(&clip, 8), 1);
+        assert_eq!((r16(&clip, 36), r16(&clip, 38)), (100, 50));
+
+        // Mask with None removes the shape
+        let mask = le(&[&[0, 0, 0, 0], &0x200u32.to_le_bytes(), &[0; 4], &[0; 4]]);
+        assert!(req(&s, SHAPE_MAJOR, 2, 1, &mask).is_empty());
+        let ext = req(&s, SHAPE_MAJOR, 5, 1, &0x200u32.to_le_bytes());
+        assert_eq!(ext[8], 0);
+
+        // Errors
+        let e = req(&s, SHAPE_MAJOR, 5, 1, &0x999u32.to_le_bytes());
+        assert_eq!((e[0], e[1]), (0, 3));
+        assert_eq!(e[10], SHAPE_MAJOR);
+        assert_eq!(r16(&e, 8), 5);
+    }
+
+    fn caps_lock_keycode(s: &Srv) -> Option<u8> {
+        let km = xkb::Keymap::from_core(s);
+        (km.min..=km.max).find(|&k| km.keysyms(k).first() == Some(&0xffe5))
+    }
+
+    #[test]
+    fn xkb_client_flow() {
+        let s = server();
+        let r = req(&s, XKB_MAJOR, 0, 1, &[1, 0, 0, 0]);
+        assert_eq!((r[0], r[1], r16(&r, 8), r16(&r, 10)), (1, 1, 1, 0));
+        // GetDeviceInfo(UseCoreKbd)
+        let r = req(&s, XKB_MAJOR, 24, 1, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r[1], 3);
+        assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
+        // Unknown device -> BadKeyboard
+        let r = req(&s, XKB_MAJOR, 4, 1, &[9, 0, 0, 0]);
+        assert_eq!((r[0], r[1]), (0, XKB_ERROR_BASE));
+        // Full GetMap is consistent with the core mapping
+        let mut gm = vec![0u8; 24];
+        gm[0..2].copy_from_slice(&0x100u16.to_le_bytes());
+        gm[2..4].copy_from_slice(&0xffu16.to_le_bytes());
+        let r = req(&s, XKB_MAJOR, 8, 1, &gm);
+        assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
+        assert_eq!((r[10], r[11]), (8, 255));
+        // Every other reply-bearing request answers with a well-formed reply
+        for (minor, body) in [
+            (4u8, vec![0, 1, 0, 0]),
+            (6, vec![0, 1, 0, 0]),
+            (10, vec![0, 1, 1, 1, 0, 0, 0, 0]),
+            (12, vec![0, 1, 0, 0]),
+            (13, vec![0, 1, 0, 0, 7, 0, 0, 0]),
+            (17, vec![0, 1, 0, 0, 0xff, 0x3f, 0, 0]),
+            (
+                21,
+                vec![
+                    0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                ],
+            ),
+        ] {
+            let r = req(&s, XKB_MAJOR, minor, 1, &body);
+            assert_eq!(r[0], 1, "minor {}", minor);
+            assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4, "minor {}", minor);
+        }
+        // PerClientFlags stored DetectableAutoRepeat
+        let r = req(
+            &s,
+            XKB_MAJOR,
+            21,
+            1,
+            &[
+                0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+        assert_eq!(r32(&r, 12), 1);
+
+        // Select StateNotify (selectAll) and press Caps_Lock through XTEST
+        let sel = le(&[
+            &0x100u16.to_le_bytes(),
+            &(1u16 << 2).to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &(1u16 << 2).to_le_bytes(),
+            &[0, 0, 0, 0],
+        ]);
+        assert!(req(&s, XKB_MAJOR, 1, 1, &sel).is_empty());
+        let Some(caps) = caps_lock_keycode(&s) else {
+            return; // keymap without Caps_Lock: nothing more to check
+        };
+        let mut fake = vec![0u8; 32];
+        fake[0] = 2;
+        fake[1] = caps;
+        req(&s, XTEST_MAJOR, 2, 1, &fake);
+        let ev = events(&s);
+        let st: Vec<_> = ev
+            .iter()
+            .filter(|e| e[0] == XKB_EVENT_BASE && e[1] == 2)
+            .collect();
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0][12], xkb::LOCK);
+        let r = req(&s, XKB_MAJOR, 4, 1, &[0, 1, 0, 0]);
+        assert_eq!(r[11], xkb::LOCK);
+        let r = req(&s, XKB_MAJOR, 12, 1, &[0, 1, 0, 0]);
+        assert_eq!(r32(&r, 8) & 1, 1);
+    }
+
+    fn fake(kind: u8, detail: u8, x: i16, y: i16) -> Vec<u8> {
+        let mut d = vec![0u8; 32];
+        d[0] = kind;
+        d[1] = detail;
+        d[20..22].copy_from_slice(&x.to_le_bytes());
+        d[22..24].copy_from_slice(&y.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn xtest_core_delivery() {
+        let s = server();
+        let r = req(&s, XTEST_MAJOR, 0, 1, &[2, 0, 2, 0]);
+        assert_eq!((r[1], r16(&r, 8)), (2, 2));
+        window(&s, 0x200, ROOT, 10, 10, 100, 50, 0x4 | 0x8 | 0x40);
+        window(&s, 0x201, 0x200, 5, 5, 20, 20, 0);
+        assert!(req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 20, 30)).is_empty());
+        let ev = events(&s);
+        assert_eq!(ev.len(), 1);
+        let m = &ev[0];
+        assert_eq!(m[0], 6);
+        assert_eq!(r32(m, 12), 0x200); // event window (propagated from child)
+        assert_eq!(r32(m, 16), 0x201); // child
+        assert_eq!((r16(m, 20), r16(m, 22)), (20, 30));
+        assert_eq!((r16(m, 24), r16(m, 26)), (10, 20));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 1, 2, 0)); // relative motion
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
+        let ev = events(&s);
+        assert_eq!(ev.iter().map(|e| e[0]).collect::<Vec<_>>(), vec![4, 6, 5]);
+        assert_eq!(r16(&ev[0], 28), 0); // state before press
+        assert_eq!(r16(&ev[1], 20), 22);
+        assert_eq!(r16(&ev[1], 28), 0x100); // Button1 held during motion
+        assert_eq!(r16(&ev[2], 28), 0x100);
+        // Bad event type
+        let e = req(&s, XTEST_MAJOR, 2, 1, &fake(9, 0, 0, 0));
+        assert_eq!((e[0], e[1]), (0, 2));
+        // CompareCursor with no cursors set
+        let cc = le(&[&0x200u32.to_le_bytes(), &0u32.to_le_bytes()]);
+        assert_eq!(req(&s, XTEST_MAJOR, 1, 1, &cc)[1], 1);
+    }
+
+    #[test]
+    fn xtest_hit_testing_uses_mapped_state_and_stacking() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0x4);
+        window(&s, 0x201, ROOT, 0, 0, 100, 100, 0x4); // stacked above 0x200
+        {
+            // Unmapped window on top must be ignored
+            let mut g = s.lock().unwrap();
+            g.create_window(
+                1,
+                Window::new(0x202),
+                Window::new(ROOT),
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::InputOutput,
+                VisualID::new(0x21),
+                &crate::server::dispatch::WindowAttributes::default(),
+            )
+            .unwrap();
+            g.set_client_event_mask(Window::new(0x202), 1, 0x4);
+        }
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 50, 50));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        let presses: Vec<_> = events(&s).into_iter().filter(|e| e[0] == 4).collect();
+        assert_eq!(presses.len(), 1);
+        assert_eq!(r32(&presses[0], 12), 0x201);
+    }
+
+    #[test]
+    fn xinput_flow() {
+        let s = server();
+        let r = req(&s, XI_MAJOR, 47, 1, &[2, 0, 2, 0]);
+        assert_eq!((r16(&r, 8), r16(&r, 10)), (2, 2));
+        let r = req(&s, XI_MAJOR, 47, 1, &[2, 0, 9, 0]);
+        assert_eq!((r16(&r, 8), r16(&r, 10)), (2, 3));
+        // XIQueryDevice(AllDevices): walk the device list
+        let r = req(&s, XI_MAJOR, 48, 1, &[0, 0, 0, 0]);
+        assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
+        let n = r16(&r, 8);
+        assert_eq!(n, 4);
+        let mut off = 32;
+        for _ in 0..n {
+            let classes = r16(&r, off + 6);
+            let name_len = r16(&r, off + 8) as usize;
+            off += 12 + name_len.div_ceil(4) * 4;
+            for _ in 0..classes {
+                off += r16(&r, off + 2) as usize * 4;
+            }
+        }
+        assert_eq!(off, r.len());
+        // ListInputDevices
+        let r = req(&s, XI_MAJOR, 2, 1, &[]);
+        assert_eq!((r[1], r[8]), (2, 4));
+        assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
+        // GetExtensionVersion
+        let r = req(&s, XI_MAJOR, 1, 1, &[15, 0, 0, 0]);
+        assert_eq!((r[1], r16(&r, 8), r[12]), (1, 2, 1));
+
+        // XI2 selection takes precedence over the core mask on a window
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0x4);
+        let sel = le(&[
+            &0x200u32.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &1u16.to_le_bytes(), // XIAllMasterDevices
+            &1u16.to_le_bytes(),
+            &[1 << 4, 0, 0, 0],
+        ]);
+        assert!(req(&s, XI_MAJOR, 46, 1, &sel).is_empty());
+        let got = req(&s, XI_MAJOR, 60, 1, &0x200u32.to_le_bytes());
+        assert_eq!(r16(&got, 8), 1);
+        assert_eq!((r16(&got, 32), r16(&got, 34), got[36]), (1, 1, 1 << 4));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 30, 40));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 3, 0, 0));
+        // The core ButtonPress also goes through dispatch; pick the XI2 event
+        let ev: Vec<_> = events(&s).into_iter().filter(|e| e[0] == 35).collect();
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0][0], ev[0][1]), (35, XI_MAJOR));
+        assert_eq!(r16(&ev[0], 8), 4);
+        assert_eq!(r32(&ev[0], 16), 3);
+        assert_eq!(r32(&ev[0], 24), 0x200);
+        assert_eq!(r32(&ev[0], 40), 30 << 16);
+        // XIQueryPointer reflects the pointer and button 3
+        let qp = req(
+            &s,
+            XI_MAJOR,
+            40,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &2u16.to_le_bytes(), &[0, 0]]),
+        );
+        assert_eq!(r32(&qp, 4), 7);
+        assert_eq!(r32(&qp, 16), 30 << 16);
+        assert_eq!(r32(&qp, 56), 1 << 3);
+        // Keyboard device is not a pointer
+        let e = req(
+            &s,
+            XI_MAJOR,
+            40,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &3u16.to_le_bytes(), &[0, 0]]),
+        );
+        assert_eq!((e[0], e[1]), (0, XI_ERROR_BASE));
+        // Disconnect drops selections
+        s.lock().unwrap().ext.client_disconnected(1);
+        assert!(!s.lock().unwrap().ext.xi.has_selections());
+    }
+
+    #[test]
+    fn damage_tracking() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0);
+        let r = req(&s, DAMAGE_MAJOR, 0, 1, &[1, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!((r32(&r, 8), r32(&r, 12)), (1, 1));
+        let create = |id: u32, level: u8| {
+            le(&[
+                &id.to_le_bytes(),
+                &0x200u32.to_le_bytes(),
+                &[level, 0, 0, 0],
+            ])
+        };
+        assert!(req(&s, DAMAGE_MAJOR, 1, 1, &create(0x300, 0)).is_empty());
+        assert!(req(&s, DAMAGE_MAJOR, 1, 1, &create(0x301, 3)).is_empty());
+        let e = req(&s, DAMAGE_MAJOR, 1, 1, &create(0x300, 0));
+        assert_eq!(e[1], 14); // BadIDChoice
+                              // PolyFillRectangle on the window
+        let header = [70u8, 0, 1, 0];
+        let data = le(&[
+            &0x200u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &[1, 0, 2, 0, 3, 0, 4, 0],
+        ]);
+        observe_core_request(&s, 1, &header, &data);
+        let ev = events(&s);
+        assert_eq!(ev.len(), 2);
+        for e in &ev {
+            assert_eq!(e[0], DAMAGE_EVENT_BASE);
+            assert_eq!(r32(e, 4), 0x200);
+            assert_eq!(
+                (r16(e, 16), r16(e, 18), r16(e, 20), r16(e, 22)),
+                (1, 2, 3, 4)
+            );
+            assert_eq!((r16(e, 28), r16(e, 30)), (100, 100));
+        }
+        // NonEmpty doesn't report again; Raw does
+        observe_core_request(&s, 1, &header, &data);
+        assert_eq!(events(&s).len(), 1);
+        // Subtract everything from the NonEmpty object, then damage again
+        let sub = le(&[
+            &0x301u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, DAMAGE_MAJOR, 3, 1, &sub).is_empty());
+        observe_core_request(&s, 1, &header, &data);
+        assert_eq!(events(&s).len(), 2);
+        // Destroy, then destroy again -> BadDamage
+        assert!(req(&s, DAMAGE_MAJOR, 2, 1, &0x300u32.to_le_bytes()).is_empty());
+        let e = req(&s, DAMAGE_MAJOR, 2, 1, &0x300u32.to_le_bytes());
+        assert_eq!(e[1], DAMAGE_ERROR_BASE);
+    }
+
+    #[test]
+    fn xfixes_regions_and_cursor() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0);
+        let rects = |id: u32, r: &[[i16; 4]]| {
+            let mut v = id.to_le_bytes().to_vec();
+            for x in r {
+                for c in x {
+                    v.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            v
+        };
+        assert!(req(&s, XFIXES_MAJOR, 5, 1, &rects(0x400, &[[0, 0, 10, 10]])).is_empty());
+        assert!(req(&s, XFIXES_MAJOR, 5, 1, &rects(0x401, &[[5, 0, 10, 10]])).is_empty());
+        assert!(req(&s, XFIXES_MAJOR, 5, 1, &rects(0x402, &[])).is_empty());
+        let op = le(&[
+            &0x400u32.to_le_bytes(),
+            &0x401u32.to_le_bytes(),
+            &0x402u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, XFIXES_MAJOR, 15, 1, &op).is_empty()); // Subtract
+        let f = req(&s, XFIXES_MAJOR, 19, 1, &0x402u32.to_le_bytes());
+        assert_eq!((r16(&f, 8), r16(&f, 12), r16(&f, 14)), (0, 5, 10));
+        assert_eq!(r32(&f, 4), 2);
+        // Damage Add with an XFIXES region
+        assert!(req(
+            &s,
+            DAMAGE_MAJOR,
+            1,
+            1,
+            &le(&[
+                &0x300u32.to_le_bytes(),
+                &0x200u32.to_le_bytes(),
+                &[0, 0, 0, 0]
+            ])
+        )
+        .is_empty());
+        assert!(req(
+            &s,
+            DAMAGE_MAJOR,
+            4,
+            1,
+            &le(&[&0x200u32.to_le_bytes(), &0x402u32.to_le_bytes()])
+        )
+        .is_empty());
+        assert_eq!(events(&s).len(), 1);
+        // SetWindowShapeRegion feeds SHAPE
+        let swsr = le(&[
+            &0x200u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+            &[0, 0, 0, 0],
+            &0x402u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, XFIXES_MAJOR, 21, 1, &swsr).is_empty());
+        let ext = req(&s, SHAPE_MAJOR, 5, 1, &0x200u32.to_le_bytes());
+        assert_eq!((ext[8], r16(&ext, 16)), (1, 5));
+        // Bad region
+        let e = req(&s, XFIXES_MAJOR, 19, 1, &0x999u32.to_le_bytes());
+        assert_eq!((e[0], e[1]), (0, XFIXES_ERROR_BASE));
+        // Hide/Show cursor
+        let w = 0x200u32.to_le_bytes();
+        assert!(req(&s, XFIXES_MAJOR, 29, 1, &w).is_empty());
+        assert!(s.lock().unwrap().ext.cursor_hidden());
+        assert!(req(&s, XFIXES_MAJOR, 30, 1, &w).is_empty());
+        assert!(!s.lock().unwrap().ext.cursor_hidden());
+        assert_eq!(req(&s, XFIXES_MAJOR, 30, 1, &w)[1], 8); // BadMatch
+        req(&s, XFIXES_MAJOR, 29, 2, &w);
+        s.lock().unwrap().ext.client_disconnected(2);
+        assert!(!s.lock().unwrap().ext.cursor_hidden());
+        // Regions are freed with their client
+        s.lock().unwrap().ext.client_disconnected(1);
+        let e = req(&s, XFIXES_MAJOR, 19, 1, &0x400u32.to_le_bytes());
+        assert_eq!(e[1], XFIXES_ERROR_BASE);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_attach_put_get() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 16, 16, 0);
+        // SAFETY: private segment for the test, removed right after attach.
+        let id = unsafe { libc::shmget(libc::IPC_PRIVATE, 4096, libc::IPC_CREAT | 0o600) };
+        if id < 0 {
+            return;
+        }
+        let attach = |seg: u32, ro: u8| {
+            le(&[
+                &seg.to_le_bytes(),
+                &(id as u32).to_le_bytes(),
+                &[ro, 0, 0, 0],
+            ])
+        };
+        assert!(req(&s, SHM_MAJOR, 1, 1, &attach(0x500, 0)).is_empty());
+        assert!(req(&s, SHM_MAJOR, 1, 1, &attach(0x501, 1)).is_empty());
+        unsafe { libc::shmctl(id, libc::IPC_RMID, std::ptr::null_mut()) };
+        // GetImage 4x4 ZPixmap into the segment
+        let gi = |seg: u32| {
+            le(&[
+                &0x200u32.to_le_bytes(),
+                &[0, 0, 0, 0, 4, 0, 4, 0],
+                &u32::MAX.to_le_bytes(),
+                &[2, 0, 0, 0],
+                &seg.to_le_bytes(),
+                &0u32.to_le_bytes(),
+            ])
+        };
+        let r = req(&s, SHM_MAJOR, 4, 1, &gi(0x500));
+        assert_eq!((r[0], r[1]), (1, 24));
+        assert_eq!(r32(&r, 12), 64);
+        let e = req(&s, SHM_MAJOR, 4, 1, &gi(0x501));
+        assert_eq!((e[0], e[1]), (0, 10)); // read-only segment: BadAccess
+                                           // PutImage with completion event; GC 0x600 must exist
+        {
+            let mut g = s.lock().unwrap();
+            let d = g.resolve_drawable(0x200);
+            g.create_gc(crate::protocol::GContext::new(0x600), d, &[])
+                .unwrap();
+        }
+        let pi = le(&[
+            &0x200u32.to_le_bytes(),
+            &0x600u32.to_le_bytes(),
+            &[4, 0, 4, 0, 1, 0, 1, 0, 2, 0, 2, 0, 0, 0, 0, 0],
+            &[24, 2, 1, 0],
+            &0x501u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, SHM_MAJOR, 3, 1, &pi).is_empty());
+        let ev = events(&s);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0][0], SHM_EVENT_BASE);
+        // Out of range source rectangle
+        let mut bad = pi.clone();
+        bad[12] = 4;
+        assert_eq!(req(&s, SHM_MAJOR, 3, 1, &bad)[1], 2);
+        // Detach, then unknown segment -> BadShmSeg
+        assert!(req(&s, SHM_MAJOR, 2, 1, &0x500u32.to_le_bytes()).is_empty());
+        assert_eq!(
+            req(&s, SHM_MAJOR, 2, 1, &0x500u32.to_le_bytes())[1],
+            SHM_ERROR_BASE
+        );
+        s.lock().unwrap().ext.client_disconnected(1);
+        assert!(s.lock().unwrap().ext.shm.segs_is_empty());
+    }
 }

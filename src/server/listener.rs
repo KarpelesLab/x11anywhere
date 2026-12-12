@@ -499,6 +499,7 @@ fn handle_client<S: TimeoutStream>(
                         &header,
                         &request_data,
                         opcode,
+                        client_id,
                         &server,
                     )?;
                 }
@@ -506,6 +507,7 @@ fn handle_client<S: TimeoutStream>(
                     log::debug!("Unhandled opcode: {}", opcode);
                 }
             }
+            super::extensions::observe_core_request(&server, client_id, &header, &request_data);
             Ok(())
         })();
 
@@ -4118,7 +4120,7 @@ fn macos_keycode_to_keysym(keycode: u8) -> u32 {
     }
 }
 
-fn handle_get_keyboard_mapping<S: Write>(
+pub(crate) fn handle_get_keyboard_mapping<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],

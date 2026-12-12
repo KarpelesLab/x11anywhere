@@ -2910,7 +2910,8 @@ impl Server {
             }
         };
         for event in events {
-            self.process_backend_event(event);
+            self.process_backend_event(event.clone());
+            super::extensions::on_backend_event(self, &event);
         }
     }
 

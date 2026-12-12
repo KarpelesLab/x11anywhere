@@ -317,6 +317,8 @@ pub struct Server {
 
     /// Most recent timestamp seen (backend events or server clock)
     last_time: u32,
+    /// State of the extensions implemented in `extensions`
+    ext: extensions::ExtState,
 }
 
 impl Server {
@@ -371,6 +373,7 @@ impl Server {
             focus_saved: HashMap::new(),
             start_instant: std::time::Instant::now(),
             last_time: 0,
+            ext: extensions::ExtState::default(),
         };
 
         // Root window metadata: always mapped, covers the whole screen
@@ -638,13 +641,34 @@ impl Server {
             },
         );
 
-        // MIT-SHM extension (shared memory)
+        // MIT-SHM extension (shared memory, SysV IPC: Unix only)
+        #[cfg(unix)]
         self.extensions.insert(
             "MIT-SHM".to_string(),
             ExtensionInfo {
                 major_opcode: 130,
                 first_event: 65, // ShmCompletion
                 first_error: 128,
+            },
+        );
+
+        // XInputExtension (XI 2.3; XI 1.x uses 17 events and 5 errors)
+        self.extensions.insert(
+            "XInputExtension".to_string(),
+            ExtensionInfo {
+                major_opcode: extensions::XI_MAJOR,
+                first_event: extensions::XI_EVENT_BASE,
+                first_error: extensions::XI_ERROR_BASE,
+            },
+        );
+
+        // XTEST extension (synthetic input)
+        self.extensions.insert(
+            "XTEST".to_string(),
+            ExtensionInfo {
+                major_opcode: extensions::XTEST_MAJOR,
+                first_event: 0,
+                first_error: 0,
             },
         );
 
@@ -663,8 +687,8 @@ impl Server {
             "SYNC".to_string(),
             ExtensionInfo {
                 major_opcode: 134,
-                first_event: 83, // CounterNotify, AlarmNotify
-                first_error: 128,
+                first_event: 83,  // CounterNotify, AlarmNotify
+                first_error: 129, // 128 is MIT-SHM's BadShmSeg
             },
         );
 
@@ -786,6 +810,7 @@ impl Server {
     /// or RetainTemporary (and the client was not killed), in which case they
     /// are kept until a KillClient request targets them.
     pub fn disconnect_client(&mut self, client_id: u32) {
+        self.ext.client_disconnected(client_id);
         self.release_client_state(client_id);
         let mode = self.close_down_modes.remove(&client_id).unwrap_or(0);
         let killed = self.killed_clients.remove(&client_id);
