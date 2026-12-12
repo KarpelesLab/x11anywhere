@@ -10,6 +10,7 @@ use crate::protocol::*;
 pub struct NullBackend {
     next_window_id: usize,
     next_pixmap_id: usize,
+    next_cursor_id: usize,
 }
 
 impl NullBackend {
@@ -17,6 +18,7 @@ impl NullBackend {
         Self {
             next_window_id: 1,
             next_pixmap_id: 1,
+            next_cursor_id: 1,
         }
     }
 }
@@ -250,6 +252,38 @@ impl Backend for NullBackend {
         // Just sleep to avoid busy-waiting
         std::thread::sleep(std::time::Duration::from_millis(100));
         Err("No events available".into())
+    }
+
+    fn create_standard_cursor(
+        &mut self,
+        _cursor_shape: StandardCursor,
+    ) -> BackendResult<BackendCursor> {
+        let id = self.next_cursor_id;
+        self.next_cursor_id += 1;
+        Ok(BackendCursor(id))
+    }
+
+    fn create_pixmap_cursor(
+        &mut self,
+        _source: usize,
+        _mask: Option<usize>,
+        _foreground: CursorColor,
+        _background: CursorColor,
+        _x_hot: u16,
+        _y_hot: u16,
+    ) -> BackendResult<BackendCursor> {
+        let id = self.next_cursor_id;
+        self.next_cursor_id += 1;
+        Ok(BackendCursor(id))
+    }
+
+    fn recolor_cursor(
+        &mut self,
+        _cursor: BackendCursor,
+        _foreground: CursorColor,
+        _background: CursorColor,
+    ) -> BackendResult<()> {
+        Ok(())
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {

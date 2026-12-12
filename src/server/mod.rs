@@ -10,7 +10,9 @@ mod client;
 pub mod extensions;
 pub mod listener;
 
-use crate::backend::{Backend, BackendCursor, BackendGC, BackendWindow, StandardCursor};
+use crate::backend::{
+    Backend, BackendCursor, BackendGC, BackendWindow, CursorColor, StandardCursor,
+};
 use crate::protocol::*;
 use crate::resources::ResourceTracker;
 use crate::security::SecurityPolicy;
@@ -991,6 +993,85 @@ impl Server {
         Ok(())
     }
 
+    /// Create a cursor from a cursor-font glyph with explicit colours
+    pub fn create_glyph_cursor(
+        &mut self,
+        cursor_id: u32,
+        shape: StandardCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let backend_cursor = self
+            .backend
+            .create_glyph_cursor(shape, foreground, background)?;
+        self.cursors.insert(cursor_id, backend_cursor);
+        log::debug!(
+            "Created glyph cursor 0x{:x} -> backend {:?}",
+            cursor_id,
+            backend_cursor
+        );
+        Ok(())
+    }
+
+    /// Create a cursor from source/mask bitmaps (CreateCursor)
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pixmap_cursor(
+        &mut self,
+        cursor_id: u32,
+        source_pixmap: u32,
+        mask_pixmap: u32,
+        foreground: CursorColor,
+        background: CursorColor,
+        x_hot: u16,
+        y_hot: u16,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let source =
+            self.pixmaps.get(&source_pixmap).copied().ok_or_else(|| {
+                format!("CreateCursor: unknown source pixmap 0x{:x}", source_pixmap)
+            })?;
+        let mask = if mask_pixmap == 0 {
+            None
+        } else {
+            match self.pixmaps.get(&mask_pixmap) {
+                Some(&m) => Some(m),
+                None => {
+                    return Err(
+                        format!("CreateCursor: unknown mask pixmap 0x{:x}", mask_pixmap).into(),
+                    )
+                }
+            }
+        };
+        let backend_cursor = self
+            .backend
+            .create_pixmap_cursor(source, mask, foreground, background, x_hot, y_hot)?;
+        self.cursors.insert(cursor_id, backend_cursor);
+        log::debug!(
+            "Created pixmap cursor 0x{:x} -> backend {:?}",
+            cursor_id,
+            backend_cursor
+        );
+        Ok(())
+    }
+
+    /// Change the colours of a cursor (RecolorCursor)
+    pub fn recolor_cursor(
+        &mut self,
+        cursor_id: u32,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match self.cursors.get(&cursor_id) {
+            Some(&backend_cursor) => {
+                self.backend
+                    .recolor_cursor(backend_cursor, foreground, background)
+            }
+            None => {
+                log::warn!("RecolorCursor: cursor 0x{:x} not found", cursor_id);
+                Ok(())
+            }
+        }
+    }
+
     /// Store a cursor with a given backend cursor handle
     pub fn create_cursor(&mut self, cursor_id: u32, backend_cursor: BackendCursor) {
         self.cursors.insert(cursor_id, backend_cursor);
@@ -1223,41 +1304,97 @@ impl Server {
         Ok(())
     }
 
-    /// Create a graphics context
+    /// Map an X11 pixmap ID to its backend pixmap handle
+    pub fn backend_pixmap(&self, pixmap_id: u32) -> Option<usize> {
+        self.pixmaps.get(&pixmap_id).copied()
+    }
+
+    /// Apply parsed `(bit, value)` GC values to a backend GC, resolving
+    /// pixmap-valued attributes. Invalid values are logged and skipped (the
+    /// remaining values are still applied).
+    fn apply_gc_values(
+        pixmaps: &HashMap<u32, usize>,
+        backend_gc: &mut BackendGC,
+        values: &[(u32, u32)],
+    ) {
+        let resolve = |id: u32| {
+            let resolved = pixmaps.get(&id).copied();
+            if resolved.is_none() && id != 0 {
+                log::warn!("GC references unknown pixmap 0x{:x}", id);
+            }
+            resolved
+        };
+        for &(bit, value) in values {
+            if let Err(e) = backend_gc.apply_value(bit, value, &resolve) {
+                log::warn!("Ignoring GC value: {}", e);
+            }
+        }
+    }
+
+    /// Create a graphics context from a parsed CreateGC value list
     pub fn create_gc(
         &mut self,
         gc: GContext,
         _drawable: Drawable,
-        foreground: Option<u32>,
-        background: Option<u32>,
+        values: &[(u32, u32)],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut backend_gc = crate::backend::BackendGC::default();
-
-        if let Some(fg) = foreground {
-            backend_gc.foreground = fg;
-        }
-        if let Some(bg) = background {
-            backend_gc.background = bg;
-        }
-
+        let mut backend_gc = BackendGC::default();
+        Self::apply_gc_values(&self.pixmaps, &mut backend_gc, values);
         self.gcs.insert(gc, backend_gc);
         Ok(())
     }
 
-    /// Change GC attributes
+    /// Change GC attributes from a parsed ChangeGC value list
     pub fn change_gc(
         &mut self,
         gc: GContext,
-        foreground: Option<u32>,
-        background: Option<u32>,
+        values: &[(u32, u32)],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(backend_gc) = self.gcs.get_mut(&gc) {
-            if let Some(fg) = foreground {
-                backend_gc.foreground = fg;
+            Self::apply_gc_values(&self.pixmaps, backend_gc, values);
+        } else {
+            log::warn!("ChangeGC: GC 0x{:x} not found", gc.id().get());
+        }
+        Ok(())
+    }
+
+    /// Get a GC's current state
+    pub fn get_gc(&self, gc: GContext) -> Option<&BackendGC> {
+        self.gcs.get(&gc)
+    }
+
+    /// Set the dash list of a GC (SetDashes)
+    pub fn set_gc_dashes(
+        &mut self,
+        gc: GContext,
+        dash_offset: u16,
+        dashes: &[u8],
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match self.gcs.get_mut(&gc) {
+            Some(backend_gc) => {
+                if !backend_gc.set_dashes(dash_offset, dashes) {
+                    log::warn!("SetDashes: invalid dash list {:?}", dashes);
+                }
             }
-            if let Some(bg) = background {
-                backend_gc.background = bg;
+            None => log::warn!("SetDashes: GC 0x{:x} not found", gc.id().get()),
+        }
+        Ok(())
+    }
+
+    /// Set the clip rectangles of a GC (SetClipRectangles)
+    pub fn set_gc_clip_rectangles(
+        &mut self,
+        gc: GContext,
+        clip_x_origin: i16,
+        clip_y_origin: i16,
+        rectangles: Vec<Rectangle>,
+        ordering: u8,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        match self.gcs.get_mut(&gc) {
+            Some(backend_gc) => {
+                backend_gc.set_clip_rectangles(clip_x_origin, clip_y_origin, rectangles, ordering)
             }
+            None => log::warn!("SetClipRectangles: GC 0x{:x} not found", gc.id().get()),
         }
         Ok(())
     }
@@ -1269,7 +1406,6 @@ impl Server {
         dst_gc: GContext,
         value_mask: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Get the source GC values
         let src_values = if let Some(src) = self.gcs.get(&src_gc) {
             src.clone()
         } else {
@@ -1277,40 +1413,8 @@ impl Server {
             return Ok(());
         };
 
-        // Apply masked values to destination GC
         if let Some(dst) = self.gcs.get_mut(&dst_gc) {
-            // Copy attributes based on value_mask
-            // Bit 0: function
-            // Bit 1: plane-mask
-            // Bit 2: foreground
-            if value_mask & (1 << 2) != 0 {
-                dst.foreground = src_values.foreground;
-            }
-            // Bit 3: background
-            if value_mask & (1 << 3) != 0 {
-                dst.background = src_values.background;
-            }
-            // Bit 4: line-width
-            if value_mask & (1 << 4) != 0 {
-                dst.line_width = src_values.line_width;
-            }
-            // Bit 5: line-style
-            if value_mask & (1 << 5) != 0 {
-                dst.line_style = src_values.line_style;
-            }
-            // Bit 6: cap-style
-            if value_mask & (1 << 6) != 0 {
-                dst.cap_style = src_values.cap_style;
-            }
-            // Bit 7: join-style
-            if value_mask & (1 << 7) != 0 {
-                dst.join_style = src_values.join_style;
-            }
-            // Bit 8: fill-style
-            if value_mask & (1 << 8) != 0 {
-                dst.fill_style = src_values.fill_style;
-            }
-            // Note: font (bit 14) is tracked separately in the server, not in BackendGC
+            dst.copy_from(&src_values, value_mask);
             log::debug!(
                 "CopyGC: copied attributes from 0x{:x} to 0x{:x} (mask=0x{:x})",
                 src_gc.id().get(),

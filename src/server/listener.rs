@@ -1127,49 +1127,15 @@ fn handle_create_gc<S: Write>(
     let cid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let drawable = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let value_mask = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let values = crate::backend::parse_gc_value_list(value_mask, &data[12..], true);
 
     log::debug!(
-        "CreateGC: cid=0x{:x}, drawable=0x{:x}, mask=0x{:x}",
+        "CreateGC: cid=0x{:x}, drawable=0x{:x}, mask=0x{:x}, values={:?}",
         cid,
         drawable,
-        value_mask
+        value_mask,
+        values
     );
-
-    // Parse value list
-    let mut foreground = None;
-    let mut background = None;
-    let mut offset = 12;
-
-    // Function (bit 0)
-    if value_mask & 0x00000001 != 0 {
-        offset += 4;
-    }
-
-    // Plane mask (bit 1)
-    if value_mask & 0x00000002 != 0 {
-        offset += 4;
-    }
-
-    // Foreground (bit 2)
-    if value_mask & 0x00000004 != 0 && offset + 4 <= data.len() {
-        foreground = Some(u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]));
-        offset += 4;
-    }
-
-    // Background (bit 3)
-    if value_mask & 0x00000008 != 0 && offset + 4 <= data.len() {
-        background = Some(u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]));
-    }
 
     let mut server = server.lock().unwrap();
     // Resolve the drawable - could be a window or pixmap
@@ -1177,8 +1143,7 @@ fn handle_create_gc<S: Write>(
     server.create_gc(
         crate::protocol::GContext::new(cid),
         resolved_drawable,
-        foreground,
-        background,
+        &values,
     )?;
 
     Ok(())
@@ -1198,57 +1163,17 @@ fn handle_change_gc<S: Write>(
 
     let gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let value_mask = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+    let values = crate::backend::parse_gc_value_list(value_mask, &data[8..], true);
 
-    log::debug!("ChangeGC: gc=0x{:x}, mask=0x{:x}", gc, value_mask);
-
-    // Parse value list
-    let mut foreground = None;
-    let mut background = None;
-    let mut offset = 8;
-
-    // Function (bit 0)
-    if value_mask & 0x00000001 != 0 {
-        offset += 4;
-    }
-
-    // Plane mask (bit 1)
-    if value_mask & 0x00000002 != 0 {
-        offset += 4;
-    }
-
-    // Foreground (bit 2)
-    if value_mask & 0x00000004 != 0 && offset + 4 <= data.len() {
-        foreground = Some(u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]));
-        offset += 4;
-    }
-
-    // Background (bit 3)
-    if value_mask & 0x00000008 != 0 && offset + 4 <= data.len() {
-        background = Some(u32::from_le_bytes([
-            data[offset],
-            data[offset + 1],
-            data[offset + 2],
-            data[offset + 3],
-        ]));
-    }
-
-    if let Some(fg) = foreground {
-        log::debug!(
-            "ChangeGC: setting foreground=0x{:08x} (R={}, G={}, B={})",
-            fg,
-            (fg >> 16) & 0xff,
-            (fg >> 8) & 0xff,
-            fg & 0xff
-        );
-    }
+    log::debug!(
+        "ChangeGC: gc=0x{:x}, mask=0x{:x}, values={:?}",
+        gc,
+        value_mask,
+        values
+    );
 
     let mut server = server.lock().unwrap();
-    server.change_gc(crate::protocol::GContext::new(gc), foreground, background)?;
+    server.change_gc(crate::protocol::GContext::new(gc), &values)?;
 
     Ok(())
 }
@@ -4013,7 +3938,7 @@ fn handle_create_cursor<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse CreateCursor request
+    // CreateCursor: cid(4), source(4), mask(4), fore RGB(6), back RGB(6), x(2), y(2)
     if data.len() < 28 {
         log::warn!("CreateCursor request too short");
         return Ok(());
@@ -4022,23 +3947,54 @@ fn handle_create_cursor<S: Write>(
     let cid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let source = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let mask = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let (fore, back) = parse_cursor_colors(&data[12..24]);
+    let x_hot = u16::from_le_bytes([data[24], data[25]]);
+    let y_hot = u16::from_le_bytes([data[26], data[27]]);
 
     log::debug!(
-        "CreateCursor: cid=0x{:x}, source=0x{:x}, mask=0x{:x}",
+        "CreateCursor: cid=0x{:x}, source=0x{:x}, mask=0x{:x}, fore={:?}, back={:?}, hot=({},{})",
         cid,
         source,
-        mask
+        mask,
+        fore,
+        back,
+        x_hot,
+        y_hot
     );
 
-    // Pixmap cursor creation is complex; create a default arrow cursor as a placeholder
     let mut server = server.lock().unwrap();
-    if let Err(e) = server.create_cursor_from_standard(cid, crate::backend::StandardCursor::LeftPtr)
-    {
-        log::warn!("Failed to create cursor 0x{:x}: {:?}", cid, e);
+    if let Err(e) = server.create_pixmap_cursor(cid, source, mask, fore, back, x_hot, y_hot) {
+        log::warn!(
+            "Failed to create pixmap cursor 0x{:x}: {}; using default arrow",
+            cid,
+            e
+        );
+        if let Err(e) =
+            server.create_cursor_from_standard(cid, crate::backend::StandardCursor::LeftPtr)
+        {
+            log::warn!("Failed to create fallback cursor 0x{:x}: {:?}", cid, e);
+        }
     }
 
     // No reply for CreateCursor
     Ok(())
+}
+
+/// Parse foreground and background cursor colours (6 x CARD16) from 12 bytes
+fn parse_cursor_colors(data: &[u8]) -> (crate::backend::CursorColor, crate::backend::CursorColor) {
+    let word = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]);
+    (
+        crate::backend::CursorColor {
+            red: word(0),
+            green: word(2),
+            blue: word(4),
+        },
+        crate::backend::CursorColor {
+            red: word(6),
+            green: word(8),
+            blue: word(10),
+        },
+    )
 }
 
 fn handle_create_glyph_cursor<S: Write>(
@@ -4047,7 +4003,8 @@ fn handle_create_glyph_cursor<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse CreateGlyphCursor request
+    // CreateGlyphCursor: cid(4), source-font(4), mask-font(4), source-char(2),
+    // mask-char(2), fore RGB(6), back RGB(6)
     if data.len() < 28 {
         log::warn!("CreateGlyphCursor request too short");
         return Ok(());
@@ -4056,12 +4013,15 @@ fn handle_create_glyph_cursor<S: Write>(
     let cid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let source_font = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let source_char = u16::from_le_bytes([data[12], data[13]]);
+    let (fore, back) = parse_cursor_colors(&data[16..28]);
 
     log::debug!(
-        "CreateGlyphCursor: cid=0x{:x}, font=0x{:x}, char={}",
+        "CreateGlyphCursor: cid=0x{:x}, font=0x{:x}, char={}, fore={:?}, back={:?}",
         cid,
         source_font,
-        source_char
+        source_char,
+        fore,
+        back
     );
 
     // Map the glyph char to a StandardCursor, defaulting to LeftPtr
@@ -4069,7 +4029,7 @@ fn handle_create_glyph_cursor<S: Write>(
         .unwrap_or(crate::backend::StandardCursor::LeftPtr);
 
     let mut server = server.lock().unwrap();
-    if let Err(e) = server.create_cursor_from_standard(cid, cursor_shape) {
+    if let Err(e) = server.create_glyph_cursor(cid, cursor_shape, fore, back) {
         log::warn!("Failed to create glyph cursor 0x{:x}: {:?}", cid, e);
     }
 
@@ -4570,48 +4530,92 @@ fn handle_set_dashes<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if data.len() < 8 {
-        log::warn!("SetDashes request too short");
+    // SetDashes: gc(4), dash-offset(2), n(2), dashes(n bytes, padded)
+    let Some((gc, dash_offset, dashes)) = parse_set_dashes(data) else {
+        log::warn!("SetDashes request malformed");
         return Ok(());
+    };
+    log::debug!(
+        "SetDashes: gc=0x{:x}, dash_offset={}, dashes={:?}",
+        gc,
+        dash_offset,
+        dashes
+    );
+    let mut server = server.lock().unwrap();
+    server.set_gc_dashes(crate::protocol::GContext::new(gc), dash_offset, dashes)?;
+    Ok(())
+}
+
+/// Parse a SetDashes request body into (gc, dash_offset, dashes)
+fn parse_set_dashes(data: &[u8]) -> Option<(u32, u16, &[u8])> {
+    if data.len() < 8 {
+        return None;
     }
     let gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let dash_offset = u16::from_le_bytes([data[4], data[5]]);
-    let n_dashes = u16::from_le_bytes([data[6], data[7]]);
-    log::debug!(
-        "SetDashes: gc=0x{:x}, dash_offset={}, n_dashes={}",
-        gc,
-        dash_offset,
-        n_dashes
-    );
-    Ok(())
+    let n_dashes = u16::from_le_bytes([data[6], data[7]]) as usize;
+    let dashes = data.get(8..8 + n_dashes)?;
+    Some((gc, dash_offset, dashes))
 }
 
 fn handle_set_clip_rectangles<S: Write>(
     _stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if data.len() < 8 {
+    // SetClipRectangles: ordering in header[1]; gc(4), clip-x(2), clip-y(2), rects(8 each)
+    let ordering = header[1];
+    let Some((gc, clip_x, clip_y, rects)) = parse_set_clip_rectangles(data) else {
         log::warn!("SetClipRectangles request too short");
         return Ok(());
+    };
+    if ordering > 3 {
+        log::warn!("SetClipRectangles: invalid ordering {}", ordering);
+        return Ok(());
     }
-    let ordering = header[1];
-    let gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let clip_x = i16::from_le_bytes([data[4], data[5]]);
-    let clip_y = i16::from_le_bytes([data[6], data[7]]);
-    let n_rects = (data.len() - 8) / 8;
     log::debug!(
-        "SetClipRectangles: ordering={}, gc=0x{:x}, origin=({},{}), n_rects={}",
+        "SetClipRectangles: ordering={}, gc=0x{:x}, origin=({},{}), rects={:?}",
         ordering,
         gc,
         clip_x,
         clip_y,
-        n_rects
+        rects
     );
+    let mut server = server.lock().unwrap();
+    server.set_gc_clip_rectangles(
+        crate::protocol::GContext::new(gc),
+        clip_x,
+        clip_y,
+        rects,
+        ordering,
+    )?;
     Ok(())
+}
+
+/// Parse a SetClipRectangles request body into (gc, clip_x, clip_y, rectangles)
+fn parse_set_clip_rectangles(
+    data: &[u8],
+) -> Option<(u32, i16, i16, Vec<crate::protocol::Rectangle>)> {
+    if data.len() < 8 {
+        return None;
+    }
+    let gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let clip_x = i16::from_le_bytes([data[4], data[5]]);
+    let clip_y = i16::from_le_bytes([data[6], data[7]]);
+    let (chunks, _) = data[8..].as_chunks::<8>();
+    let rects = chunks
+        .iter()
+        .map(|c| crate::protocol::Rectangle {
+            x: i16::from_le_bytes([c[0], c[1]]),
+            y: i16::from_le_bytes([c[2], c[3]]),
+            width: u16::from_le_bytes([c[4], c[5]]),
+            height: u16::from_le_bytes([c[6], c[7]]),
+        })
+        .collect();
+    Some((gc, clip_x, clip_y, rects))
 }
 
 fn handle_copy_plane<S: Write>(
@@ -4832,13 +4836,25 @@ fn handle_recolor_cursor<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // RecolorCursor: cursor(4), fore RGB(6), back RGB(6)
     if data.len() < 16 {
+        log::warn!("RecolorCursor request too short");
         return Ok(());
     }
     let cursor = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    log::debug!("RecolorCursor: cursor=0x{:x}", cursor);
+    let (fore, back) = parse_cursor_colors(&data[4..16]);
+    log::debug!(
+        "RecolorCursor: cursor=0x{:x}, fore={:?}, back={:?}",
+        cursor,
+        fore,
+        back
+    );
+    let mut server = server.lock().unwrap();
+    if let Err(e) = server.recolor_cursor(cursor, fore, back) {
+        log::warn!("RecolorCursor 0x{:x} failed: {}", cursor, e);
+    }
     Ok(())
 }
 
@@ -5069,4 +5085,183 @@ fn handle_get_modifier_mapping<S: Write>(
     reply[47] = 0;
     stream.write_all(&reply)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod gc_request_tests {
+    use super::*;
+    use crate::backend::gc_mask;
+    use crate::protocol::{ArcMode, GCFunction, GContext, LineStyle, Rectangle};
+
+    fn test_server() -> Arc<Mutex<Server>> {
+        let backend = Box::new(crate::backend::null::NullBackend::new());
+        Arc::new(Mutex::new(Server::new(backend).unwrap()))
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn create_change_copy_gc() {
+        let server = test_server();
+        server
+            .lock()
+            .unwrap()
+            .create_pixmap(0x500, 8, 8, 1)
+            .unwrap();
+        let tile_backend = server.lock().unwrap().backend_pixmap(0x500);
+        let mut out = Vec::new();
+
+        // CreateGC: function=Xor, foreground, line-style=OnOffDash, tile, dashes=6
+        let mask = gc_mask::FUNCTION
+            | gc_mask::FOREGROUND
+            | gc_mask::LINE_STYLE
+            | gc_mask::TILE
+            | gc_mask::DASHES;
+        let mut req = words(&[0x100, 1, mask]);
+        req.extend(words(&[6, 0xff0000, 1, 0x500, 6]));
+        handle_create_gc(&mut out, &[55, 0, 0, 0], &req, &server).unwrap();
+        {
+            let s = server.lock().unwrap();
+            let gc = s.get_gc(GContext::new(0x100)).unwrap();
+            assert_eq!(gc.function, GCFunction::Xor);
+            assert_eq!(gc.foreground, 0xff0000);
+            assert_eq!(gc.line_style, LineStyle::OnOffDash);
+            assert_eq!(gc.tile, tile_backend);
+            assert!(gc.tile.is_some());
+            assert_eq!(gc.dashes, vec![6, 6]);
+        }
+
+        // ChangeGC: plane-mask + arc-mode; an invalid fill-style is skipped
+        let mask = gc_mask::PLANE_MASK | gc_mask::FILL_STYLE | gc_mask::ARC_MODE;
+        let mut req = words(&[0x100, mask]);
+        req.extend(words(&[0x0f, 9, 0]));
+        handle_change_gc(&mut out, &[56, 0, 0, 0], &req, &server).unwrap();
+        {
+            let s = server.lock().unwrap();
+            let gc = s.get_gc(GContext::new(0x100)).unwrap();
+            assert_eq!(gc.plane_mask, 0x0f);
+            assert_eq!(gc.arc_mode, ArcMode::Chord);
+            assert_eq!(gc.function, GCFunction::Xor);
+        }
+
+        // CopyGC function + plane-mask into a fresh GC
+        handle_create_gc(&mut out, &[55, 0, 0, 0], &words(&[0x101, 1, 0]), &server).unwrap();
+        let req = words(&[0x100, 0x101, gc_mask::FUNCTION | gc_mask::PLANE_MASK]);
+        handle_copy_gc(&mut out, &[57, 0, 0, 0], &req, &server).unwrap();
+        let s = server.lock().unwrap();
+        let gc = s.get_gc(GContext::new(0x101)).unwrap();
+        assert_eq!(gc.function, GCFunction::Xor);
+        assert_eq!(gc.plane_mask, 0x0f);
+        assert_eq!(gc.foreground, 0);
+        assert!(out.is_empty(), "GC requests send no reply");
+    }
+
+    #[test]
+    fn set_dashes_and_clip_rectangles() {
+        let server = test_server();
+        let mut out = Vec::new();
+        handle_create_gc(&mut out, &[55, 0, 0, 0], &words(&[0x200, 1, 0]), &server).unwrap();
+
+        // SetDashes offset=3, dashes [2,5,1] (+1 pad byte)
+        let mut req = 0x200u32.to_le_bytes().to_vec();
+        req.extend(3u16.to_le_bytes());
+        req.extend(3u16.to_le_bytes());
+        req.extend([2, 5, 1, 0]);
+        handle_set_dashes(&mut out, &[58, 0, 0, 0], &req, &server).unwrap();
+
+        // SetClipRectangles ordering=YXBanded origin (4,-1), two rects
+        let mut req = 0x200u32.to_le_bytes().to_vec();
+        req.extend(4i16.to_le_bytes());
+        req.extend((-1i16).to_le_bytes());
+        for (x, y, w, h) in [(0i16, 0i16, 10u16, 5u16), (20, 1, 3, 3)] {
+            req.extend(x.to_le_bytes());
+            req.extend(y.to_le_bytes());
+            req.extend(w.to_le_bytes());
+            req.extend(h.to_le_bytes());
+        }
+        handle_set_clip_rectangles(&mut out, &[59, 3, 0, 0], &req, &server).unwrap();
+
+        let s = server.lock().unwrap();
+        let gc = s.get_gc(GContext::new(0x200)).unwrap();
+        assert_eq!(gc.dash_offset, 3);
+        assert_eq!(gc.dashes, vec![2, 5, 1]);
+        assert_eq!((gc.clip_x_origin, gc.clip_y_origin), (4, -1));
+        assert_eq!(gc.clip_ordering, 3);
+        assert_eq!(
+            gc.clip_rectangles,
+            Some(vec![
+                Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: 10,
+                    height: 5
+                },
+                Rectangle {
+                    x: 20,
+                    y: 1,
+                    width: 3,
+                    height: 3
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn malformed_requests_are_ignored() {
+        assert!(parse_set_dashes(&[0; 7]).is_none());
+        // n=4 but only 2 dash bytes present
+        let mut req = vec![0u8; 6];
+        req.extend(4u16.to_le_bytes());
+        req.extend([1, 2]);
+        assert!(parse_set_dashes(&req).is_none());
+        assert!(parse_set_clip_rectangles(&[0; 4]).is_none());
+        let (_, _, _, rects) = parse_set_clip_rectangles(&[0; 8]).unwrap();
+        assert!(rects.is_empty());
+    }
+
+    #[test]
+    fn cursor_requests() {
+        let server = test_server();
+        let mut out = Vec::new();
+        server
+            .lock()
+            .unwrap()
+            .create_pixmap(0x600, 16, 16, 1)
+            .unwrap();
+        server
+            .lock()
+            .unwrap()
+            .create_pixmap(0x601, 16, 16, 1)
+            .unwrap();
+
+        let mut req = words(&[0x700, 0x600, 0x601]);
+        for c in [0xffffu16, 0, 0, 0, 0, 0xffff, 3, 4] {
+            req.extend(c.to_le_bytes());
+        }
+        handle_create_cursor(&mut out, &[93, 0, 0, 0], &req, &server).unwrap();
+
+        // Unknown source pixmap falls back to a standard cursor
+        let mut req = words(&[0x701, 0xdead, 0]);
+        req.extend([0u8; 16]);
+        handle_create_cursor(&mut out, &[93, 0, 0, 0], &req, &server).unwrap();
+
+        let mut req = words(&[0x700]);
+        req.extend([0u8; 12]);
+        handle_recolor_cursor(&mut out, &[96, 0, 0, 0], &req, &server).unwrap();
+
+        let (fg, bg) = parse_cursor_colors(&[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]);
+        assert_eq!((fg.red, fg.green, fg.blue), (1, 2, 3));
+        assert_eq!((bg.red, bg.green, bg.blue), (4, 5, 6));
+
+        let mut req = words(&[0x702, 0x10, 0x10]);
+        req.extend(68u16.to_le_bytes());
+        req.extend(69u16.to_le_bytes());
+        req.extend([0u8; 12]);
+        handle_create_glyph_cursor(&mut out, &[94, 0, 0, 0], &req, &server).unwrap();
+
+        handle_free_cursor(&mut out, &[95, 0, 0, 0], &words(&[0x700]), &server).unwrap();
+        assert!(out.is_empty());
+    }
 }
