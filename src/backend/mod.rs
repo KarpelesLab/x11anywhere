@@ -17,8 +17,11 @@ pub mod null;
 #[cfg(all(feature = "backend-x11", target_family = "unix"))]
 pub mod x11;
 
-// #[cfg(all(feature = "backend-wayland", target_os = "linux"))]
-// pub mod wayland;
+// Software rasterizer used by backends without a native drawing API
+pub mod softraster;
+
+#[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
+pub mod wayland;
 
 #[cfg(all(feature = "backend-macos", target_os = "macos"))]
 pub mod macos;
@@ -32,8 +35,8 @@ pub fn available_backends() -> Vec<&'static str> {
         // X11 backend is available on Unix systems when feature is enabled
         #[cfg(all(feature = "backend-x11", target_family = "unix"))]
         "x11",
-        // Wayland backend is available on Linux when feature is enabled
-        #[cfg(all(feature = "backend-wayland", target_os = "linux"))]
+        // Wayland backend is available on Unix (except macOS) when feature is enabled
+        #[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
         "wayland",
         // macOS backend is available on macOS when feature is enabled
         #[cfg(all(feature = "backend-macos", target_os = "macos"))]

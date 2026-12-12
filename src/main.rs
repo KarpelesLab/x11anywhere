@@ -203,6 +203,33 @@ fn auto_detect_backend() -> Option<String> {
     available.first().map(|s| s.to_string())
 }
 
+/// Create the requested backend on Unix-like systems (X11 or Wayland)
+#[cfg(all(unix, not(target_os = "macos")))]
+fn create_unix_backend(backend_type: &str) -> Box<dyn backend::Backend> {
+    #[cfg(feature = "backend-wayland")]
+    if backend_type == "wayland" {
+        log::info!("Initializing Wayland backend");
+        return Box::new(backend::wayland::WaylandBackend::new());
+    }
+
+    #[cfg(feature = "backend-x11")]
+    if backend_type == "x11" {
+        // X11 backend connects to an existing X server as specified by DISPLAY
+        let target_display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+        log::info!(
+            "Initializing X11 backend, connecting to display {}",
+            target_display
+        );
+        return Box::new(backend::x11::X11Backend::new(&target_display));
+    }
+
+    log::warn!(
+        "Backend '{}' not supported here, using NullBackend",
+        backend_type
+    );
+    Box::new(backend::null::NullBackend::new())
+}
+
 fn main() {
     // Initialize logger
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -270,29 +297,15 @@ fn main() {
             Box::new(backend::macos::MacOSBackend::new())
         }
 
-        #[cfg(all(
-            feature = "backend-x11",
-            target_family = "unix",
-            not(target_os = "macos")
-        ))]
+        #[cfg(all(unix, not(target_os = "macos")))]
         {
-            // X11 backend connects to an existing X server as specified by DISPLAY
-            let target_display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
-            log::info!(
-                "Initializing X11 backend, connecting to display {}",
-                target_display
-            );
-            Box::new(backend::x11::X11Backend::new(&target_display))
+            create_unix_backend(&backend_type)
         }
 
         #[cfg(not(any(
             all(feature = "backend-windows", target_os = "windows"),
             all(feature = "backend-macos", target_os = "macos"),
-            all(
-                feature = "backend-x11",
-                target_family = "unix",
-                not(target_os = "macos")
-            )
+            all(unix, not(target_os = "macos"))
         )))]
         {
             log::warn!("No backend available, using NullBackend");

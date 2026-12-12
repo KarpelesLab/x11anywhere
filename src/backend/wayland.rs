@@ -1,0 +1,2186 @@
+//! Wayland backend
+//!
+//! Translates X11 operations to a Wayland compositor using xdg-shell.
+//!
+//! Wayland has no drawing API, so every window and pixmap is backed by a
+//! software framebuffer ([`Canvas`]) and all drawing is done by the software
+//! rasterizer in [`super::softraster`]. Top-level X11 windows (children of the
+//! root) become `xdg_toplevel` surfaces; child windows are composited into
+//! their top-level ancestor's buffer when the frame is presented.
+//!
+//! Presentation is throttled with `wl_surface.frame` callbacks: drawing only
+//! marks the top-level dirty, and the composited buffer is committed from
+//! `flush()` / `poll_events()` once the compositor is ready for a new frame.
+//!
+//! The protocol is spoken by the pure-Rust `wayland-backend` implementation,
+//! so no system libwayland is needed at build or run time.
+
+use super::softraster::{clip_copy, Canvas, SpanBuf};
+use super::*;
+use crate::protocol::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::File;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc as StdArc;
+use std::time::{Duration, Instant};
+
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
+    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
+use wayland_cursor::CursorTheme;
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+
+/// Visual ID reported for the (single) TrueColor visual.
+const VISUAL_ID: u32 = 0x21;
+/// Maximum number of shm buffers kept per top-level window.
+const MAX_BUFFERS: usize = 3;
+/// Stop waiting for a frame callback after this long (e.g. hidden surface).
+const FRAME_TIMEOUT: Duration = Duration::from_millis(250);
+/// Scroll distance (in wl_fixed surface units) for one wheel "click".
+const SCROLL_STEP: f64 = 10.0;
+
+// X11 modifier/button state masks
+const BUTTON1_MASK: u16 = 0x100;
+
+static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Wayland objects backing a mapped top-level window.
+struct Toplevel {
+    surface: wl_surface::WlSurface,
+    xdg_surface: xdg_surface::XdgSurface,
+    xdg_toplevel: xdg_toplevel::XdgToplevel,
+    configured: bool,
+    pending_size: Option<(i32, i32)>,
+    frame_pending: Option<Instant>,
+    buffers: Vec<ShmBuffer>,
+}
+
+impl Drop for Toplevel {
+    fn drop(&mut self) {
+        self.buffers.clear();
+        self.xdg_toplevel.destroy();
+        self.xdg_surface.destroy();
+        self.surface.destroy();
+    }
+}
+
+/// A wl_buffer backed by its own shm file.
+struct ShmBuffer {
+    file: File,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+    width: i32,
+    height: i32,
+    busy: StdArc<AtomicBool>,
+}
+
+impl Drop for ShmBuffer {
+    fn drop(&mut self) {
+        self.buffer.destroy();
+        self.pool.destroy();
+    }
+}
+
+/// An X11 window as seen by this backend.
+struct Win {
+    parent: Option<usize>,
+    /// Children in stacking order, bottom first.
+    children: Vec<usize>,
+    x: i32,
+    y: i32,
+    border_width: i32,
+    canvas: Canvas,
+    background: Option<u32>,
+    mapped: bool,
+    input_only: bool,
+    title: String,
+    cursor: BackendCursor,
+    toplevel: Option<Toplevel>,
+}
+
+struct KeyRepeat {
+    key: u32,
+    window: usize,
+    next: Instant,
+    time: u32,
+    started: Instant,
+}
+
+/// State shared with the Wayland event dispatchers.
+pub struct WlState {
+    conn: Option<Connection>,
+    qh: Option<QueueHandle<WlState>>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    compositor_version: u32,
+    shm: Option<wl_shm::WlShm>,
+    wm_base: Option<xdg_wm_base::XdgWmBase>,
+    seat: Option<wl_seat::WlSeat>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+
+    windows: HashMap<usize, Win>,
+    pixmaps: HashMap<usize, Canvas>,
+    next_id: usize,
+    events: VecDeque<BackendEvent>,
+    dirty: HashSet<usize>,
+
+    // Screen information (from the first wl_output)
+    screen_size: Option<(i32, i32)>,
+    screen_mm: Option<(i32, i32)>,
+
+    // Pointer state
+    pointer_toplevel: Option<usize>,
+    pointer_pos: (f64, f64),
+    pointer_win: Option<usize>,
+    pointer_serial: u32,
+    buttons: u16,
+    grab_win: Option<usize>,
+    scroll_acc: [f64; 2],
+
+    // Keyboard state
+    mods: u16,
+    kbd_focus: Option<usize>,
+    repeat_rate: i32,
+    repeat_delay: i32,
+    repeat: Option<KeyRepeat>,
+    last_time: u32,
+
+    // Cursors
+    cursor_names: HashMap<usize, &'static str>,
+    next_cursor: usize,
+    cursor_theme: Option<CursorTheme>,
+    cursor_theme_failed: bool,
+    cursor_surface: Option<wl_surface::WlSurface>,
+    current_cursor: Option<&'static str>,
+}
+
+impl WlState {
+    fn new() -> Self {
+        WlState {
+            conn: None,
+            qh: None,
+            compositor: None,
+            compositor_version: 1,
+            shm: None,
+            wm_base: None,
+            seat: None,
+            pointer: None,
+            keyboard: None,
+            windows: HashMap::new(),
+            pixmaps: HashMap::new(),
+            next_id: 1,
+            events: VecDeque::new(),
+            dirty: HashSet::new(),
+            screen_size: None,
+            screen_mm: None,
+            pointer_toplevel: None,
+            pointer_pos: (0.0, 0.0),
+            pointer_win: None,
+            pointer_serial: 0,
+            buttons: 0,
+            grab_win: None,
+            scroll_acc: [0.0; 2],
+            mods: 0,
+            kbd_focus: None,
+            repeat_rate: 25,
+            repeat_delay: 600,
+            repeat: None,
+            last_time: 0,
+            cursor_names: HashMap::new(),
+            next_cursor: 1,
+            cursor_theme: None,
+            cursor_theme_failed: false,
+            cursor_surface: None,
+            current_cursor: None,
+        }
+    }
+
+    fn alloc_id(&mut self) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Top-level ancestor of a window (the window itself if it has no parent).
+    fn root_of(&self, mut id: usize) -> usize {
+        while let Some(p) = self.windows.get(&id).and_then(|w| w.parent) {
+            if !self.windows.contains_key(&p) {
+                break;
+            }
+            id = p;
+        }
+        id
+    }
+
+    fn mark_dirty(&mut self, id: usize) {
+        let root = self.root_of(id);
+        self.dirty.insert(root);
+    }
+
+    fn is_ancestor_or_self(&self, ancestor: usize, mut id: usize) -> bool {
+        loop {
+            if id == ancestor {
+                return true;
+            }
+            match self.windows.get(&id).and_then(|w| w.parent) {
+                Some(p) => id = p,
+                None => return false,
+            }
+        }
+    }
+
+    /// Origin of a window's content area relative to its top-level surface.
+    fn surface_origin(&self, mut id: usize) -> (i32, i32) {
+        let (mut x, mut y) = (0, 0);
+        while let Some(w) = self.windows.get(&id) {
+            match w.parent {
+                Some(p) if self.windows.contains_key(&p) => {
+                    x += w.x + w.border_width;
+                    y += w.y + w.border_width;
+                    id = p;
+                }
+                _ => break,
+            }
+        }
+        (x, y)
+    }
+
+    /// Whether the window and all its ancestors are mapped.
+    fn is_viewable(&self, mut id: usize) -> bool {
+        loop {
+            match self.windows.get(&id) {
+                Some(w) if w.mapped => match w.parent {
+                    Some(p) if self.windows.contains_key(&p) => id = p,
+                    _ => return w.toplevel.is_some(),
+                },
+                _ => return false,
+            }
+        }
+    }
+
+    /// Deepest mapped window under a surface-local point of a top-level.
+    fn hit_test(&self, top: usize, x: i32, y: i32) -> usize {
+        let mut cur = top;
+        let (mut lx, mut ly) = (x, y);
+        'outer: loop {
+            let Some(w) = self.windows.get(&cur) else {
+                return top;
+            };
+            for &c in w.children.iter().rev() {
+                let Some(cw) = self.windows.get(&c) else {
+                    continue;
+                };
+                if !cw.mapped {
+                    continue;
+                }
+                let cx = cw.x + cw.border_width;
+                let cy = cw.y + cw.border_width;
+                if lx >= cx
+                    && ly >= cy
+                    && lx < cx + cw.canvas.width()
+                    && ly < cy + cw.canvas.height()
+                {
+                    cur = c;
+                    lx -= cx;
+                    ly -= cy;
+                    continue 'outer;
+                }
+            }
+            return cur;
+        }
+    }
+
+    fn pointer_local(&self, id: usize) -> (i16, i16) {
+        let (ox, oy) = self.surface_origin(id);
+        let x = self.pointer_pos.0.floor() as i32 - ox;
+        let y = self.pointer_pos.1.floor() as i32 - oy;
+        (clamp_i16(x), clamp_i16(y))
+    }
+
+    fn state_mask(&self) -> u16 {
+        self.mods | self.buttons
+    }
+
+    /// Recompute the window under the pointer and emit crossing events.
+    fn update_pointer_window(&mut self) {
+        let Some(top) = self.pointer_toplevel else {
+            return;
+        };
+        if !self.windows.contains_key(&top) {
+            self.pointer_toplevel = None;
+            self.pointer_win = None;
+            return;
+        }
+        let px = self.pointer_pos.0.floor() as i32;
+        let py = self.pointer_pos.1.floor() as i32;
+        let target = self.hit_test(top, px, py);
+        if self.pointer_win == Some(target) {
+            return;
+        }
+        let time = self.last_time;
+        if let Some(old) = self.pointer_win.take() {
+            if self.windows.contains_key(&old) {
+                let (x, y) = self.pointer_local(old);
+                self.events.push_back(BackendEvent::LeaveNotify {
+                    window: BackendWindow(old),
+                    x,
+                    y,
+                    time,
+                });
+            }
+        }
+        let (x, y) = self.pointer_local(target);
+        self.events.push_back(BackendEvent::EnterNotify {
+            window: BackendWindow(target),
+            x,
+            y,
+            time,
+        });
+        self.pointer_win = Some(target);
+        self.update_cursor(false);
+    }
+
+    /// Window receiving pointer events (implicit grab while buttons are down).
+    fn pointer_target(&self) -> Option<usize> {
+        self.grab_win.or(self.pointer_win)
+    }
+
+    /// Window receiving key events: the window under the pointer if it is
+    /// inside the focused top-level, otherwise the focused top-level.
+    fn key_target(&self) -> Option<usize> {
+        let focus = self.kbd_focus?;
+        if let Some(pw) = self.pointer_win {
+            if self.windows.contains_key(&pw) && self.root_of(pw) == focus {
+                return Some(pw);
+            }
+        }
+        Some(focus)
+    }
+
+    fn emit_button(&mut self, button: u8, pressed: bool, time: u32) {
+        let Some(target) = self.pointer_target() else {
+            return;
+        };
+        let (x, y) = self.pointer_local(target);
+        let state = self.state_mask();
+        let window = BackendWindow(target);
+        self.events.push_back(if pressed {
+            BackendEvent::ButtonPress {
+                window,
+                button,
+                state,
+                time,
+                x,
+                y,
+            }
+        } else {
+            BackendEvent::ButtonRelease {
+                window,
+                button,
+                state,
+                time,
+                x,
+                y,
+            }
+        });
+    }
+
+    fn emit_key(&mut self, window: usize, key: u32, pressed: bool, time: u32) {
+        let keycode = key + 8;
+        if keycode > 255 || !self.windows.contains_key(&window) {
+            return;
+        }
+        let (x, y) = if self.pointer_win.map(|p| self.root_of(p)) == Some(self.root_of(window)) {
+            self.pointer_local(window)
+        } else {
+            (0, 0)
+        };
+        let state = self.state_mask();
+        let window = BackendWindow(window);
+        let keycode = keycode as u8;
+        self.events.push_back(if pressed {
+            BackendEvent::KeyPress {
+                window,
+                keycode,
+                state,
+                time,
+                x,
+                y,
+            }
+        } else {
+            BackendEvent::KeyRelease {
+                window,
+                keycode,
+                state,
+                time,
+                x,
+                y,
+            }
+        });
+    }
+
+    /// Generate auto-repeat key events (X11 style: release + press pairs).
+    fn tick_repeat(&mut self) {
+        let now = Instant::now();
+        let mut generated = 0;
+        while let Some(r) = &mut self.repeat {
+            if now < r.next || generated >= 8 {
+                break;
+            }
+            let interval = Duration::from_millis(1000 / self.repeat_rate.max(1) as u64);
+            r.next += interval;
+            let (key, window) = (r.key, r.window);
+            let time = r
+                .time
+                .wrapping_add(now.duration_since(r.started).as_millis() as u32);
+            self.emit_key(window, key, false, time);
+            self.emit_key(window, key, true, time);
+            generated += 1;
+        }
+    }
+
+    // ---- Cursors ----
+
+    fn effective_cursor(&self, mut id: usize) -> &'static str {
+        while let Some(w) = self.windows.get(&id) {
+            if w.cursor != BackendCursor::NONE {
+                if let Some(name) = self.cursor_names.get(&w.cursor.0) {
+                    return name;
+                }
+            }
+            match w.parent {
+                Some(p) => id = p,
+                None => break,
+            }
+        }
+        "left_ptr"
+    }
+
+    /// Set the pointer image for the window under the pointer.
+    fn update_cursor(&mut self, force: bool) {
+        let Some(win) = self.pointer_win else {
+            return;
+        };
+        let name = self.effective_cursor(win);
+        if !force && self.current_cursor == Some(name) {
+            return;
+        }
+        let (Some(pointer), Some(conn), Some(shm), Some(compositor), Some(qh)) = (
+            self.pointer.clone(),
+            self.conn.clone(),
+            self.shm.clone(),
+            self.compositor.clone(),
+            self.qh.clone(),
+        ) else {
+            return;
+        };
+        if self.cursor_theme.is_none() && !self.cursor_theme_failed {
+            let size = std::env::var("XCURSOR_SIZE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(24);
+            match CursorTheme::load(&conn, shm, size) {
+                Ok(theme) => self.cursor_theme = Some(theme),
+                Err(e) => {
+                    log::warn!("Wayland: failed to load cursor theme: {}", e);
+                    self.cursor_theme_failed = true;
+                }
+            }
+        }
+        let Some(theme) = self.cursor_theme.as_mut() else {
+            return;
+        };
+        let cursor = [name, "left_ptr", "default"]
+            .iter()
+            .find(|n| theme.get_cursor(n).is_some())
+            .and_then(|n| theme.get_cursor(n));
+        let Some(cursor) = cursor else {
+            return;
+        };
+        let image = &cursor[0];
+        let (hx, hy) = image.hotspot();
+        let (w, h) = image.dimensions();
+        let surface = self
+            .cursor_surface
+            .get_or_insert_with(|| compositor.create_surface(&qh, usize::MAX))
+            .clone();
+        surface.attach(Some(image), 0, 0);
+        surface.damage(0, 0, w as i32, h as i32);
+        surface.commit();
+        pointer.set_cursor(self.pointer_serial, Some(&surface), hx as i32, hy as i32);
+        self.current_cursor = Some(name);
+    }
+
+    // ---- Presentation ----
+
+    /// Composite a top-level window and its mapped children into XRGB pixels.
+    fn compose(&self, id: usize) -> Option<(i32, i32, Vec<u32>)> {
+        let win = self.windows.get(&id)?;
+        let w = win.canvas.width();
+        let h = win.canvas.height();
+        let mut out: Vec<u32> = win.canvas.data().iter().map(|p| p & 0xff_ffff).collect();
+        for &c in &win.children {
+            self.compose_child(c, 0, 0, (0, 0, w, h), &mut out, w);
+        }
+        Some((w, h, out))
+    }
+
+    fn compose_child(
+        &self,
+        id: usize,
+        ox: i32,
+        oy: i32,
+        clip: (i32, i32, i32, i32),
+        out: &mut [u32],
+        stride: i32,
+    ) {
+        let Some(win) = self.windows.get(&id) else {
+            return;
+        };
+        if !win.mapped || win.input_only {
+            return;
+        }
+        let ax = ox + win.x + win.border_width;
+        let ay = oy + win.y + win.border_width;
+        let cw = win.canvas.width();
+        let ch = win.canvas.height();
+        let x0 = clip.0.max(ax);
+        let y0 = clip.1.max(ay);
+        let x1 = clip.2.min(ax + cw);
+        let y1 = clip.3.min(ay + ch);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let data = win.canvas.data();
+        let check_alpha = win.canvas.depth() == 24;
+        for y in y0..y1 {
+            let src_row = ((y - ay) * cw) as usize;
+            let dst_row = (y * stride) as usize;
+            for x in x0..x1 {
+                let p = data[src_row + (x - ax) as usize];
+                if !check_alpha || p & 0xff00_0000 != 0 {
+                    out[dst_row + x as usize] = p & 0xff_ffff;
+                }
+            }
+        }
+        for &c in &win.children {
+            self.compose_child(c, ax, ay, (x0, y0, x1, y1), out, stride);
+        }
+    }
+
+    /// Present all dirty top-levels that are ready for a new frame.
+    fn present(&mut self) {
+        if self.dirty.is_empty() {
+            return;
+        }
+        let dirty: Vec<usize> = self.dirty.iter().copied().collect();
+        for id in dirty {
+            match self.windows.get(&id) {
+                Some(w) if w.mapped && w.toplevel.is_some() => {}
+                _ => {
+                    // Not visible: it will be redrawn when mapped.
+                    self.dirty.remove(&id);
+                    continue;
+                }
+            }
+            if self.present_one(id) {
+                self.dirty.remove(&id);
+            }
+        }
+    }
+
+    /// Returns true if the window was presented (or cannot be presented).
+    fn present_one(&mut self, id: usize) -> bool {
+        let (Some(qh), Some(shm)) = (self.qh.clone(), self.shm.clone()) else {
+            return true;
+        };
+        {
+            let Some(tl) = self.windows.get(&id).and_then(|w| w.toplevel.as_ref()) else {
+                return true;
+            };
+            if !tl.configured {
+                return false;
+            }
+            if let Some(t) = tl.frame_pending {
+                if t.elapsed() < FRAME_TIMEOUT {
+                    return false;
+                }
+            }
+        }
+        let Some((w, h, pixels)) = self.compose(id) else {
+            return true;
+        };
+        let compositor_version = self.compositor_version;
+        let Some(tl) = self.windows.get_mut(&id).and_then(|w| w.toplevel.as_mut()) else {
+            return true;
+        };
+        tl.buffers.retain(|b| b.width == w && b.height == h);
+        let idx = match tl
+            .buffers
+            .iter()
+            .position(|b| !b.busy.load(Ordering::Acquire))
+        {
+            Some(i) => i,
+            None if tl.buffers.len() < MAX_BUFFERS => match create_buffer(&shm, &qh, w, h) {
+                Ok(b) => {
+                    tl.buffers.push(b);
+                    tl.buffers.len() - 1
+                }
+                Err(e) => {
+                    log::error!("Wayland: failed to create shm buffer: {}", e);
+                    return true;
+                }
+            },
+            None => return false, // all buffers in use; retry later
+        };
+        let buf = &tl.buffers[idx];
+        let mut bytes = Vec::with_capacity(pixels.len() * 4);
+        for p in &pixels {
+            bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        if let Err(e) = buf.file.write_all_at(&bytes, 0) {
+            log::error!("Wayland: failed to write shm buffer: {}", e);
+            return true;
+        }
+        buf.busy.store(true, Ordering::Release);
+        tl.surface.attach(Some(&buf.buffer), 0, 0);
+        if compositor_version >= 4 {
+            tl.surface.damage_buffer(0, 0, w, h);
+        } else {
+            tl.surface.damage(0, 0, w, h);
+        }
+        tl.surface.frame(&qh, id);
+        tl.frame_pending = Some(Instant::now());
+        tl.surface.commit();
+        true
+    }
+
+    // ---- Window management helpers ----
+
+    fn create_toplevel(&mut self, id: usize) -> BackendResult<()> {
+        let (Some(compositor), Some(wm_base), Some(qh)) = (
+            self.compositor.clone(),
+            self.wm_base.clone(),
+            self.qh.clone(),
+        ) else {
+            return Err("Wayland backend not initialized".into());
+        };
+        let win = self.windows.get_mut(&id).ok_or("Window not found")?;
+        if win.toplevel.is_some() {
+            return Ok(());
+        }
+        let surface = compositor.create_surface(&qh, id);
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, id);
+        let xdg_toplevel = xdg_surface.get_toplevel(&qh, id);
+        xdg_toplevel.set_app_id("x11anywhere".to_string());
+        if !win.title.is_empty() {
+            xdg_toplevel.set_title(win.title.clone());
+        }
+        surface.commit();
+        win.toplevel = Some(Toplevel {
+            surface,
+            xdg_surface,
+            xdg_toplevel,
+            configured: false,
+            pending_size: None,
+            frame_pending: None,
+            buffers: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Forget input state referring to windows in the subtree of `id`.
+    fn forget_input_subtree(&mut self, id: usize) {
+        let in_subtree =
+            |s: &Self, w: Option<usize>| w.is_some_and(|w| s.is_ancestor_or_self(id, w));
+        if in_subtree(self, self.pointer_win) {
+            self.pointer_win = None;
+        }
+        if in_subtree(self, self.grab_win) {
+            self.grab_win = None;
+            self.buttons = 0;
+        }
+        if in_subtree(self, self.pointer_toplevel) {
+            self.pointer_toplevel = None;
+            self.current_cursor = None;
+        }
+        if in_subtree(self, self.kbd_focus) {
+            self.kbd_focus = None;
+        }
+        if self
+            .repeat
+            .as_ref()
+            .is_some_and(|r| self.is_ancestor_or_self(id, r.window))
+        {
+            self.repeat = None;
+        }
+    }
+
+    fn restack(&mut self, id: usize, top: bool) {
+        let Some(parent) = self.windows.get(&id).and_then(|w| w.parent) else {
+            return;
+        };
+        if let Some(p) = self.windows.get_mut(&parent) {
+            p.children.retain(|&c| c != id);
+            if top {
+                p.children.push(id);
+            } else {
+                p.children.insert(0, id);
+            }
+        }
+        self.mark_dirty(id);
+    }
+
+    /// Mutable canvas of a drawable; marks windows dirty.
+    fn canvas_mut(&mut self, drawable: BackendDrawable) -> BackendResult<&mut Canvas> {
+        match drawable {
+            BackendDrawable::Window(w) => {
+                if !self.windows.contains_key(&w.0) {
+                    return Err(format!("Window {} not found", w.0).into());
+                }
+                self.mark_dirty(w.0);
+                Ok(&mut self.windows.get_mut(&w.0).unwrap().canvas)
+            }
+            BackendDrawable::Pixmap(p) => self
+                .pixmaps
+                .get_mut(&p)
+                .ok_or_else(|| format!("Pixmap {} not found", p).into()),
+        }
+    }
+
+    fn canvas(&self, drawable: BackendDrawable) -> BackendResult<&Canvas> {
+        match drawable {
+            BackendDrawable::Window(w) => self
+                .windows
+                .get(&w.0)
+                .map(|w| &w.canvas)
+                .ok_or_else(|| format!("Window {} not found", w.0).into()),
+            BackendDrawable::Pixmap(p) => self
+                .pixmaps
+                .get(&p)
+                .ok_or_else(|| format!("Pixmap {} not found", p).into()),
+        }
+    }
+}
+
+fn clamp_i16(v: i32) -> i16 {
+    v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Create an anonymous shm file (unlinked right after creation).
+fn create_shm_file(size: u64) -> std::io::Result<File> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    loop {
+        let n = SHM_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("x11anywhere-wl-{}-{}", std::process::id(), n));
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => {
+                let _ = std::fs::remove_file(&path);
+                file.set_len(size)?;
+                return Ok(file);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1_000_000 => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn create_buffer(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<WlState>,
+    width: i32,
+    height: i32,
+) -> std::io::Result<ShmBuffer> {
+    let stride = width * 4;
+    let size = stride * height;
+    let file = create_shm_file(size as u64)?;
+    let pool = shm.create_pool(file.as_fd(), size, qh, ());
+    let busy = StdArc::new(AtomicBool::new(false));
+    let buffer = pool.create_buffer(
+        0,
+        width,
+        height,
+        stride,
+        wl_shm::Format::Xrgb8888,
+        qh,
+        busy.clone(),
+    );
+    Ok(ShmBuffer {
+        file,
+        pool,
+        buffer,
+        width,
+        height,
+        busy,
+    })
+}
+
+/// X cursor font name for a standard cursor (as found in Xcursor themes).
+fn cursor_name(shape: StandardCursor) -> &'static str {
+    use StandardCursor::*;
+    match shape {
+        XCursor => "X_cursor",
+        Arrow => "arrow",
+        BasedArrowDown => "based_arrow_down",
+        BasedArrowUp => "based_arrow_up",
+        Boat => "boat",
+        Bogosity => "bogosity",
+        BottomLeftCorner => "bottom_left_corner",
+        BottomRightCorner => "bottom_right_corner",
+        BottomSide => "bottom_side",
+        BottomTee => "bottom_tee",
+        BoxSpiral => "box_spiral",
+        CenterPtr => "center_ptr",
+        Circle => "circle",
+        Clock => "clock",
+        CoffeeMug => "coffee_mug",
+        Cross => "cross",
+        CrossReverse => "cross_reverse",
+        Crosshair => "crosshair",
+        DiamondCross => "diamond_cross",
+        Dot => "dot",
+        Dotbox => "dotbox",
+        DoubleArrow => "double_arrow",
+        DraftLarge => "draft_large",
+        DraftSmall => "draft_small",
+        DrapedBox => "draped_box",
+        Exchange => "exchange",
+        Fleur => "fleur",
+        Gobbler => "gobbler",
+        Gumby => "gumby",
+        Hand1 => "hand1",
+        Hand2 => "hand2",
+        Heart => "heart",
+        Icon => "icon",
+        IronCross => "iron_cross",
+        LeftPtr => "left_ptr",
+        LeftSide => "left_side",
+        LeftTee => "left_tee",
+        Leftbutton => "leftbutton",
+        LlAngle => "ll_angle",
+        LrAngle => "lr_angle",
+        Man => "man",
+        Middlebutton => "middlebutton",
+        Mouse => "mouse",
+        Pencil => "pencil",
+        Pirate => "pirate",
+        Plus => "plus",
+        QuestionArrow => "question_arrow",
+        RightPtr => "right_ptr",
+        RightSide => "right_side",
+        RightTee => "right_tee",
+        Rightbutton => "rightbutton",
+        RtlLogo => "rtl_logo",
+        Sailboat => "sailboat",
+        SbDownArrow => "sb_down_arrow",
+        SbHDoubleArrow => "sb_h_double_arrow",
+        SbLeftArrow => "sb_left_arrow",
+        SbRightArrow => "sb_right_arrow",
+        SbUpArrow => "sb_up_arrow",
+        SbVDoubleArrow => "sb_v_double_arrow",
+        Shuttle => "shuttle",
+        Sizing => "sizing",
+        Spider => "spider",
+        Spraycan => "spraycan",
+        Star => "star",
+        Target => "target",
+        Tcross => "tcross",
+        TopLeftArrow => "top_left_arrow",
+        TopLeftCorner => "top_left_corner",
+        TopRightCorner => "top_right_corner",
+        TopSide => "top_side",
+        TopTee => "top_tee",
+        Trek => "trek",
+        UlAngle => "ul_angle",
+        Umbrella => "umbrella",
+        UrAngle => "ur_angle",
+        Watch => "watch",
+        Xterm => "xterm",
+    }
+}
+
+/// Map a Linux evdev button code to an X11 button number.
+fn x_button(code: u32) -> Option<u8> {
+    match code {
+        0x110 => Some(1), // BTN_LEFT
+        0x112 => Some(2), // BTN_MIDDLE
+        0x111 => Some(3), // BTN_RIGHT
+        0x113 => Some(8), // BTN_SIDE
+        0x114 => Some(9), // BTN_EXTRA
+        0x115 => Some(9), // BTN_FORWARD
+        0x116 => Some(8), // BTN_BACK
+        _ => None,
+    }
+}
+
+/// Whether an evdev key should auto-repeat (modifiers and locks do not).
+fn key_repeats(key: u32) -> bool {
+    !matches!(
+        key,
+        29 | 42 | 54 | 56 | 58 | 69 | 70 | 97 | 100 | 125 | 126 | 127
+    )
+}
+
+// ---- Wayland event dispatch ----
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Dynamic global changes are ignored.
+    }
+}
+
+delegate_noop!(WlState: wl_compositor::WlCompositor);
+delegate_noop!(WlState: wl_shm_pool::WlShmPool);
+delegate_noop!(WlState: ignore wl_shm::WlShm);
+
+impl Dispatch<wl_buffer::WlBuffer, StdArc<AtomicBool>> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        busy: &StdArc<AtomicBool>,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            busy.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Dispatch<wl_surface::WlSurface, usize> for WlState {
+    fn event(
+        _: &mut Self,
+        _: &wl_surface::WlSurface,
+        _: wl_surface::Event,
+        _: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // Output enter/leave and preferred scale are ignored.
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, usize> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        id: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.toplevel.as_mut()) {
+                tl.frame_pending = None;
+            }
+        }
+    }
+}
+
+impl Dispatch<xdg_wm_base::XdgWmBase, ()> for WlState {
+    fn event(
+        _: &mut Self,
+        wm_base: &xdg_wm_base::XdgWmBase,
+        event: xdg_wm_base::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_wm_base::Event::Ping { serial } = event {
+            wm_base.pong(serial);
+        }
+    }
+}
+
+impl Dispatch<xdg_surface::XdgSurface, usize> for WlState {
+    fn event(
+        state: &mut Self,
+        xdg_surface: &xdg_surface::XdgSurface,
+        event: xdg_surface::Event,
+        id: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let xdg_surface::Event::Configure { serial } = event else {
+            return;
+        };
+        xdg_surface.ack_configure(serial);
+        let id = *id;
+        let Some(win) = state.windows.get_mut(&id) else {
+            return;
+        };
+        let Some(tl) = win.toplevel.as_mut() else {
+            return;
+        };
+        if tl.xdg_surface != *xdg_surface {
+            return;
+        }
+        tl.configured = true;
+        if let Some((w, h)) = tl.pending_size.take() {
+            let (cw, ch) = (win.canvas.width(), win.canvas.height());
+            if w > 0 && h > 0 && (w, h) != (cw, ch) {
+                let w = w.min(u16::MAX as i32) as u16;
+                let h = h.min(u16::MAX as i32) as u16;
+                win.canvas = win.canvas.resized(w, h, win.background);
+                let window = BackendWindow(id);
+                state.events.push_back(BackendEvent::Configure {
+                    window,
+                    x: clamp_i16(win.x),
+                    y: clamp_i16(win.y),
+                    width: w,
+                    height: h,
+                });
+                state.events.push_back(BackendEvent::Expose {
+                    window,
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                });
+            }
+        }
+        state.dirty.insert(id);
+    }
+}
+
+impl Dispatch<xdg_toplevel::XdgToplevel, usize> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &xdg_toplevel::XdgToplevel,
+        event: xdg_toplevel::Event,
+        id: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            xdg_toplevel::Event::Configure { width, height, .. } => {
+                if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.toplevel.as_mut()) {
+                    tl.pending_size = Some((width, height));
+                }
+            }
+            xdg_toplevel::Event::Close => {
+                state.events.push_back(BackendEvent::DestroyNotify {
+                    window: BackendWindow(*id),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_output::Event::Geometry {
+                physical_width,
+                physical_height,
+                ..
+            } => {
+                if state.screen_mm.is_none() && physical_width > 0 && physical_height > 0 {
+                    state.screen_mm = Some((physical_width, physical_height));
+                }
+            }
+            wl_output::Event::Mode {
+                flags: WEnum::Value(flags),
+                width,
+                height,
+                ..
+            } if flags.contains(wl_output::Mode::Current)
+                && state.screen_size.is_none()
+                && width > 0
+                && height > 0 =>
+            {
+                state.screen_size = Some((width, height));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        seat: &wl_seat::WlSeat,
+        event: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_seat::Event::Capabilities {
+            capabilities: WEnum::Value(caps),
+        } = event
+        {
+            if caps.contains(wl_seat::Capability::Pointer) {
+                if state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            } else if let Some(p) = state.pointer.take() {
+                if p.version() >= 3 {
+                    p.release();
+                }
+            }
+            if caps.contains(wl_seat::Capability::Keyboard) {
+                if state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            } else if let Some(k) = state.keyboard.take() {
+                if k.version() >= 3 {
+                    k.release();
+                }
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wl_pointer::WlPointer,
+        event: wl_pointer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } => {
+                let Some(&id) = surface.data::<usize>() else {
+                    return;
+                };
+                let is_ours = state
+                    .windows
+                    .get(&id)
+                    .and_then(|w| w.toplevel.as_ref())
+                    .is_some_and(|tl| tl.surface == surface);
+                if !is_ours {
+                    return;
+                }
+                state.pointer_serial = serial;
+                state.pointer_toplevel = Some(id);
+                state.pointer_pos = (surface_x, surface_y);
+                state.pointer_win = None;
+                state.update_pointer_window();
+                state.update_cursor(true);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                if let Some(old) = state.pointer_win.take() {
+                    if state.windows.contains_key(&old) {
+                        let (x, y) = state.pointer_local(old);
+                        state.events.push_back(BackendEvent::LeaveNotify {
+                            window: BackendWindow(old),
+                            x,
+                            y,
+                            time: state.last_time,
+                        });
+                    }
+                }
+                state.pointer_toplevel = None;
+                state.current_cursor = None;
+                // The compositor will not send the button releases to us.
+                state.buttons = 0;
+                state.grab_win = None;
+            }
+            wl_pointer::Event::Motion {
+                time,
+                surface_x,
+                surface_y,
+            } => {
+                state.last_time = time;
+                state.pointer_pos = (surface_x, surface_y);
+                if state.grab_win.is_none() {
+                    state.update_pointer_window();
+                }
+                if let Some(target) = state.pointer_target() {
+                    let (x, y) = state.pointer_local(target);
+                    state.events.push_back(BackendEvent::MotionNotify {
+                        window: BackendWindow(target),
+                        state: state.state_mask(),
+                        time,
+                        x,
+                        y,
+                    });
+                }
+            }
+            wl_pointer::Event::Button {
+                serial,
+                time,
+                button,
+                state: button_state,
+            } => {
+                state.last_time = time;
+                state.pointer_serial = serial;
+                let Some(b) = x_button(button) else {
+                    return;
+                };
+                let mask = if b <= 5 { BUTTON1_MASK << (b - 1) } else { 0 };
+                let pressed =
+                    matches!(button_state, WEnum::Value(wl_pointer::ButtonState::Pressed));
+                if pressed {
+                    state.emit_button(b, true, time);
+                    if state.grab_win.is_none() {
+                        state.grab_win = state.pointer_win;
+                    }
+                    state.buttons |= mask;
+                } else {
+                    state.emit_button(b, false, time);
+                    state.buttons &= !mask;
+                    if state.buttons == 0 {
+                        state.grab_win = None;
+                        state.update_pointer_window();
+                    }
+                }
+            }
+            wl_pointer::Event::Axis { time, axis, value } => {
+                state.last_time = time;
+                let (idx, neg, pos) = match axis {
+                    WEnum::Value(wl_pointer::Axis::VerticalScroll) => (0, 4, 5),
+                    WEnum::Value(wl_pointer::Axis::HorizontalScroll) => (1, 6, 7),
+                    _ => return,
+                };
+                state.scroll_acc[idx] += value;
+                while state.scroll_acc[idx].abs() >= SCROLL_STEP {
+                    let button = if state.scroll_acc[idx] > 0.0 {
+                        state.scroll_acc[idx] -= SCROLL_STEP;
+                        pos
+                    } else {
+                        state.scroll_acc[idx] += SCROLL_STEP;
+                        neg
+                    };
+                    state.emit_button(button, true, time);
+                    state.emit_button(button, false, time);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let Some(&id) = surface.data::<usize>() else {
+                    return;
+                };
+                if !state.windows.contains_key(&id) {
+                    return;
+                }
+                state.kbd_focus = Some(id);
+                state.events.push_back(BackendEvent::FocusIn {
+                    window: BackendWindow(id),
+                });
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.repeat = None;
+                if let Some(id) = state.kbd_focus.take() {
+                    if state.windows.contains_key(&id) {
+                        state.events.push_back(BackendEvent::FocusOut {
+                            window: BackendWindow(id),
+                        });
+                    }
+                }
+            }
+            wl_keyboard::Event::Key {
+                time,
+                key,
+                state: key_state,
+                ..
+            } => {
+                state.last_time = time;
+                let Some(target) = state.key_target() else {
+                    return;
+                };
+                match key_state {
+                    WEnum::Value(wl_keyboard::KeyState::Pressed) => {
+                        state.emit_key(target, key, true, time);
+                        if state.repeat_rate > 0 && key_repeats(key) {
+                            let now = Instant::now();
+                            state.repeat = Some(KeyRepeat {
+                                key,
+                                window: target,
+                                next: now + Duration::from_millis(state.repeat_delay.max(0) as u64),
+                                time,
+                                started: now,
+                            });
+                        }
+                    }
+                    WEnum::Value(wl_keyboard::KeyState::Released) => {
+                        if state.repeat.as_ref().is_some_and(|r| r.key == key) {
+                            state.repeat = None;
+                        }
+                        state.emit_key(target, key, false, time);
+                    }
+                    _ => {}
+                }
+            }
+            wl_keyboard::Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                ..
+            } => {
+                // With the standard xkb keymap the first 8 xkb modifier bits
+                // line up with the X11 core modifiers (Shift, Lock, Control,
+                // Mod1..Mod5).
+                state.mods = ((mods_depressed | mods_latched | mods_locked) & 0xff) as u16;
+            }
+            wl_keyboard::Event::RepeatInfo { rate, delay } => {
+                state.repeat_rate = rate;
+                state.repeat_delay = delay;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Wayland display backend.
+pub struct WaylandBackend {
+    queue: Option<EventQueue<WlState>>,
+    state: WlState,
+}
+
+impl WaylandBackend {
+    pub fn new() -> Self {
+        WaylandBackend {
+            queue: None,
+            state: WlState::new(),
+        }
+    }
+
+    /// Read and dispatch pending Wayland events without blocking, generate
+    /// key repeats and present pending frames.
+    fn pump(&mut self) -> BackendResult<()> {
+        let Some(queue) = self.queue.as_mut() else {
+            return Err("Wayland backend not initialized".into());
+        };
+        let _ = queue.flush();
+        if let Some(guard) = queue.prepare_read() {
+            match guard.read() {
+                Ok(_) => {}
+                Err(wayland_client::backend::WaylandError::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(format!("Wayland connection error: {}", e).into()),
+            }
+        }
+        queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| format!("Wayland dispatch error: {}", e))?;
+        self.state.tick_repeat();
+        self.state.present();
+        let _ = queue.flush();
+        Ok(())
+    }
+
+    fn draw_spans<F: FnOnce(&mut SpanBuf)>(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        f: F,
+    ) -> BackendResult<()> {
+        let canvas = self.state.canvas_mut(drawable)?;
+        let mut spans = canvas.span_buf();
+        f(&mut spans);
+        canvas.paint(&mut spans, gc.function, gc.foreground);
+        Ok(())
+    }
+}
+
+impl Default for WaylandBackend {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Backend for WaylandBackend {
+    fn init(&mut self) -> BackendResult<()> {
+        let conn = Connection::connect_to_env()
+            .map_err(|e| format!("Failed to connect to Wayland compositor: {}", e))?;
+        let (globals, mut queue) = registry_queue_init::<WlState>(&conn)
+            .map_err(|e| format!("Failed to get Wayland globals: {}", e))?;
+        let qh = queue.handle();
+
+        let compositor: wl_compositor::WlCompositor = globals
+            .bind(&qh, 1..=4, ())
+            .map_err(|e| format!("wl_compositor not available: {}", e))?;
+        let shm: wl_shm::WlShm = globals
+            .bind(&qh, 1..=1, ())
+            .map_err(|e| format!("wl_shm not available: {}", e))?;
+        let wm_base: xdg_wm_base::XdgWmBase = globals
+            .bind(&qh, 1..=2, ())
+            .map_err(|e| format!("xdg_wm_base not available: {}", e))?;
+        let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
+        for global in globals.contents().clone_list() {
+            if global.interface == "wl_output" {
+                let _: wl_output::WlOutput =
+                    globals
+                        .registry()
+                        .bind(global.name, global.version.min(2), &qh, ());
+            }
+        }
+
+        self.state.compositor_version = compositor.version();
+        self.state.compositor = Some(compositor);
+        self.state.shm = Some(shm);
+        self.state.wm_base = Some(wm_base);
+        self.state.seat = seat;
+        self.state.conn = Some(conn);
+        self.state.qh = Some(qh);
+
+        // Receive output modes and seat capabilities.
+        for _ in 0..2 {
+            queue
+                .roundtrip(&mut self.state)
+                .map_err(|e| format!("Wayland roundtrip failed: {}", e))?;
+        }
+        self.queue = Some(queue);
+        log::info!(
+            "Wayland backend initialized (screen {:?}, pointer: {}, keyboard: {})",
+            self.state.screen_size,
+            self.state.pointer.is_some(),
+            self.state.keyboard.is_some()
+        );
+        Ok(())
+    }
+
+    fn get_screen_info(&self) -> BackendResult<ScreenInfo> {
+        let (w, h) = self.state.screen_size.unwrap_or((1920, 1080));
+        // Default to 96 DPI when the output reports no physical size.
+        let (mw, mh) = self
+            .state
+            .screen_mm
+            .unwrap_or((w * 254 / 960, h * 254 / 960));
+        Ok(ScreenInfo {
+            width: w.clamp(1, u16::MAX as i32) as u16,
+            height: h.clamp(1, u16::MAX as i32) as u16,
+            width_mm: mw.clamp(1, u16::MAX as i32) as u16,
+            height_mm: mh.clamp(1, u16::MAX as i32) as u16,
+            root_visual: VisualID::new(VISUAL_ID),
+            root_depth: 24,
+            white_pixel: 0xffffff,
+            black_pixel: 0x000000,
+        })
+    }
+
+    fn get_visuals(&self) -> BackendResult<Vec<VisualInfo>> {
+        Ok(vec![VisualInfo {
+            visual_id: VisualID::new(VISUAL_ID),
+            class: 4, // TrueColor
+            bits_per_rgb: 8,
+            colormap_entries: 256,
+            red_mask: 0xff0000,
+            green_mask: 0x00ff00,
+            blue_mask: 0x0000ff,
+        }])
+    }
+
+    fn create_window(&mut self, params: WindowParams) -> BackendResult<BackendWindow> {
+        let id = self.state.alloc_id();
+        let parent = params
+            .parent
+            .map(|p| p.0)
+            .filter(|p| self.state.windows.contains_key(p));
+        let input_only = params.class == WindowClass::InputOnly;
+        let canvas = match params.background_pixel {
+            Some(bg) if !input_only => Canvas::filled(params.width, params.height, 24, bg),
+            _ => Canvas::new(params.width, params.height, 24),
+        };
+        self.state.windows.insert(
+            id,
+            Win {
+                parent,
+                children: Vec::new(),
+                x: params.x as i32,
+                y: params.y as i32,
+                border_width: params.border_width as i32,
+                canvas,
+                background: params.background_pixel,
+                mapped: false,
+                input_only,
+                title: String::new(),
+                cursor: BackendCursor::NONE,
+                toplevel: None,
+            },
+        );
+        if let Some(p) = parent {
+            if let Some(pw) = self.state.windows.get_mut(&p) {
+                pw.children.push(id);
+            }
+        }
+        Ok(BackendWindow(id))
+    }
+
+    fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        let id = window.0;
+        if !self.state.windows.contains_key(&id) {
+            return Ok(());
+        }
+        self.state.forget_input_subtree(id);
+        let parent = self.state.windows.get(&id).and_then(|w| w.parent);
+        if let Some(p) = parent {
+            self.state.mark_dirty(p);
+            if let Some(pw) = self.state.windows.get_mut(&p) {
+                pw.children.retain(|&c| c != id);
+            }
+        }
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(w) = self.state.windows.remove(&cur) {
+                stack.extend(w.children.iter().copied());
+                // Dropping `w` destroys its Wayland objects, if any.
+            }
+            self.state.dirty.remove(&cur);
+        }
+        Ok(())
+    }
+
+    fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        let id = window.0;
+        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        win.mapped = true;
+        if win.parent.is_none() {
+            self.state.create_toplevel(id)?;
+        }
+        self.state.mark_dirty(id);
+        self.state.update_pointer_window();
+        Ok(())
+    }
+
+    fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        let id = window.0;
+        if !self.state.windows.contains_key(&id) {
+            return Ok(());
+        }
+        self.state.forget_input_subtree(id);
+        let win = self.state.windows.get_mut(&id).unwrap();
+        win.mapped = false;
+        win.toplevel = None;
+        self.state.mark_dirty(id);
+        self.state.update_pointer_window();
+        Ok(())
+    }
+
+    fn configure_window(
+        &mut self,
+        window: BackendWindow,
+        config: WindowConfig,
+    ) -> BackendResult<()> {
+        let id = window.0;
+        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        if let Some(x) = config.x {
+            win.x = x as i32;
+        }
+        if let Some(y) = config.y {
+            win.y = y as i32;
+        }
+        if let Some(bw) = config.border_width {
+            win.border_width = bw as i32;
+        }
+        if config.width.is_some() || config.height.is_some() {
+            let w = config.width.unwrap_or(win.canvas.width() as u16);
+            let h = config.height.unwrap_or(win.canvas.height() as u16);
+            if (w as i32, h as i32) != (win.canvas.width(), win.canvas.height()) {
+                let fill = if win.input_only { None } else { win.background };
+                win.canvas = win.canvas.resized(w, h, fill);
+            }
+        }
+        match config.stack_mode {
+            Some(StackMode::Above) | Some(StackMode::TopIf) => self.state.restack(id, true),
+            Some(StackMode::Below) | Some(StackMode::BottomIf) => self.state.restack(id, false),
+            _ => {}
+        }
+        self.state.mark_dirty(id);
+        self.state.update_pointer_window();
+        Ok(())
+    }
+
+    fn raise_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        self.state.restack(window.0, true);
+        Ok(())
+    }
+
+    fn lower_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        self.state.restack(window.0, false);
+        Ok(())
+    }
+
+    fn set_window_title(&mut self, window: BackendWindow, title: &str) -> BackendResult<()> {
+        let win = self
+            .state
+            .windows
+            .get_mut(&window.0)
+            .ok_or("Window not found")?;
+        win.title = title.to_string();
+        if let Some(tl) = &win.toplevel {
+            tl.xdg_toplevel.set_title(title.to_string());
+        }
+        Ok(())
+    }
+
+    fn clear_area(
+        &mut self,
+        window: BackendWindow,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> BackendResult<()> {
+        let id = window.0;
+        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        let Some(bg) = win.background else {
+            return Ok(());
+        };
+        let (x, y) = (x as i32, y as i32);
+        let w = if width == 0 {
+            win.canvas.width() - x
+        } else {
+            width as i32
+        };
+        let h = if height == 0 {
+            win.canvas.height() - y
+        } else {
+            height as i32
+        };
+        win.canvas.fill_rect(x, y, w, h, GCFunction::Copy, bg);
+        self.state.mark_dirty(id);
+        Ok(())
+    }
+
+    fn draw_rectangle(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> BackendResult<()> {
+        self.draw_spans(drawable, gc, |s| {
+            s.rect_outline(
+                x as i32,
+                y as i32,
+                width as i32,
+                height as i32,
+                gc.line_width,
+            )
+        })
+    }
+
+    fn fill_rectangle(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> BackendResult<()> {
+        self.draw_spans(drawable, gc, |s| {
+            s.rect(x as i32, y as i32, width as i32, height as i32)
+        })
+    }
+
+    fn draw_line(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x1: i16,
+        y1: i16,
+        x2: i16,
+        y2: i16,
+    ) -> BackendResult<()> {
+        self.draw_spans(drawable, gc, |s| {
+            s.polyline(
+                &[(x1 as i32, y1 as i32), (x2 as i32, y2 as i32)],
+                gc.line_width,
+                gc.cap_style,
+                gc.join_style,
+            )
+        })
+    }
+
+    fn draw_lines(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[Point],
+    ) -> BackendResult<()> {
+        let pts: Vec<(i32, i32)> = points.iter().map(|p| (p.x as i32, p.y as i32)).collect();
+        self.draw_spans(drawable, gc, |s| {
+            s.polyline(&pts, gc.line_width, gc.cap_style, gc.join_style)
+        })
+    }
+
+    fn draw_points(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[Point],
+    ) -> BackendResult<()> {
+        self.draw_spans(drawable, gc, |s| {
+            for p in points {
+                s.point(p.x as i32, p.y as i32);
+            }
+        })
+    }
+
+    fn draw_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.draw_spans(drawable, gc, |s| s.text(x as i32, y as i32, text))
+    }
+
+    fn draw_arcs(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        arcs: &[Arc],
+    ) -> BackendResult<()> {
+        for arc in arcs {
+            self.draw_spans(drawable, gc, |s| {
+                s.arc_outline(arc, gc.line_width, gc.cap_style)
+            })?;
+        }
+        Ok(())
+    }
+
+    fn fill_arcs(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        arcs: &[Arc],
+    ) -> BackendResult<()> {
+        for arc in arcs {
+            self.draw_spans(drawable, gc, |s| s.arc_fill(arc))?;
+        }
+        Ok(())
+    }
+
+    fn fill_polygon(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[Point],
+    ) -> BackendResult<()> {
+        let contour: Vec<(f64, f64)> = points.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+        let winding = gc.fill_rule == FillRule::Winding;
+        self.draw_spans(drawable, gc, |s| s.polygon(&[contour], winding))
+    }
+
+    fn fill_trapezoids(
+        &mut self,
+        drawable: BackendDrawable,
+        color: u32,
+        trapezoids: &[RenderTrapezoid],
+    ) -> BackendResult<()> {
+        let canvas = self.state.canvas_mut(drawable)?;
+        let mut spans = canvas.span_buf();
+        let fx = |v: i32| v as f64 / 65536.0;
+        for t in trapezoids {
+            if t.bottom <= t.top {
+                continue;
+            }
+            let lt = interpolate_x(t.left_x1, t.left_y1, t.left_x2, t.left_y2, t.top);
+            let lb = interpolate_x(t.left_x1, t.left_y1, t.left_x2, t.left_y2, t.bottom);
+            let rt = interpolate_x(t.right_x1, t.right_y1, t.right_x2, t.right_y2, t.top);
+            let rb = interpolate_x(t.right_x1, t.right_y1, t.right_x2, t.right_y2, t.bottom);
+            let contour = vec![
+                (fx(lt), fx(t.top)),
+                (fx(rt), fx(t.top)),
+                (fx(rb), fx(t.bottom)),
+                (fx(lb), fx(t.bottom)),
+            ];
+            spans.polygon(&[contour], true);
+        }
+        canvas.blend(&mut spans, color);
+        Ok(())
+    }
+
+    fn copy_area(
+        &mut self,
+        src: BackendDrawable,
+        dst: BackendDrawable,
+        gc: &BackendGC,
+        src_x: i16,
+        src_y: i16,
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
+    ) -> BackendResult<()> {
+        let (sx, sy, w, h, dx, dy) = {
+            let s = self.state.canvas(src)?;
+            clip_copy(
+                s.width(),
+                s.height(),
+                src_x as i32,
+                src_y as i32,
+                width as i32,
+                height as i32,
+                dst_x as i32,
+                dst_y as i32,
+            )
+        };
+        if w <= 0 || h <= 0 {
+            return Ok(());
+        }
+        let pixels = self.state.canvas(src)?.read_region(sx, sy, w, h);
+        self.state
+            .canvas_mut(dst)?
+            .write_region(dx, dy, w, h, &pixels, gc.function);
+        Ok(())
+    }
+
+    fn create_pixmap(&mut self, width: u16, height: u16, depth: u8) -> BackendResult<usize> {
+        let id = self.state.alloc_id();
+        self.state
+            .pixmaps
+            .insert(id, Canvas::new(width, height, depth));
+        Ok(id)
+    }
+
+    fn free_pixmap(&mut self, pixmap: usize) -> BackendResult<()> {
+        self.state.pixmaps.remove(&pixmap);
+        Ok(())
+    }
+
+    fn put_image(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
+        depth: u8,
+        format: u8,
+        data: &[u8],
+    ) -> BackendResult<()> {
+        let canvas = self.state.canvas_mut(drawable)?;
+        let (w, h) = (width as i32, height as i32);
+        let (x, y) = (dst_x as i32, dst_y as i32);
+        let f = gc.function;
+        match (format, depth) {
+            // XYBitmap: 1 bits use the foreground, 0 bits the background
+            (0, _) => {
+                canvas.put_bitmap(x, y, w, h, data, 32, gc.foreground, Some(gc.background), f)
+            }
+            // Single-plane images carry pixel values directly
+            (1, 1) | (2, 1) => canvas.put_bitmap(x, y, w, h, data, 32, 1, Some(0), f),
+            // XYPixmap: one bitmap plane per bit, most significant first
+            (1, d) => {
+                let stride = (w as usize).div_ceil(32) * 4;
+                let plane_size = stride * h as usize;
+                let mut pixels = vec![0u32; (w * h) as usize];
+                for plane in 0..d as usize {
+                    let bit = d as usize - 1 - plane;
+                    let base = plane * plane_size;
+                    for row in 0..h as usize {
+                        for col in 0..w as usize {
+                            let idx = base + row * stride + col / 8;
+                            if data.get(idx).is_some_and(|b| b & (1 << (col % 8)) != 0) {
+                                pixels[row * w as usize + col] |= 1 << bit;
+                            }
+                        }
+                    }
+                }
+                canvas.write_region(x, y, w, h, &pixels, f);
+            }
+            // ZPixmap
+            (2, d) => {
+                let bpp = match d {
+                    2..=8 => 1,
+                    9..=16 => 2,
+                    _ => 4,
+                };
+                let stride = (w as usize * bpp).div_ceil(4) * 4;
+                let mut pixels = Vec::with_capacity((w * h) as usize);
+                for row in 0..h as usize {
+                    for col in 0..w as usize {
+                        let off = row * stride + col * bpp;
+                        let p = match data.get(off..off + bpp) {
+                            Some(b) => b
+                                .iter()
+                                .rev()
+                                .fold(0u32, |acc, &byte| (acc << 8) | byte as u32),
+                            None => 0,
+                        };
+                        pixels.push(p);
+                    }
+                }
+                canvas.write_region(x, y, w, h, &pixels, f);
+            }
+            _ => return Err(format!("Unknown image format: {}", format).into()),
+        }
+        Ok(())
+    }
+
+    fn get_image(
+        &mut self,
+        drawable: BackendDrawable,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+        plane_mask: u32,
+        format: u8,
+    ) -> BackendResult<(u8, u32, Vec<u8>)> {
+        let canvas = self.state.canvas(drawable)?;
+        let depth = canvas.depth();
+        let visual = match drawable {
+            BackendDrawable::Window(_) => VISUAL_ID,
+            BackendDrawable::Pixmap(_) => 0,
+        };
+        let (w, h) = (width as usize, height as usize);
+        let pixels = canvas.read_region(x as i32, y as i32, w as i32, h as i32);
+        let bitmap_stride = w.div_ceil(32) * 4;
+        let mut data = Vec::new();
+        if format == 2 && depth != 1 {
+            for p in pixels {
+                data.extend_from_slice(&(p & plane_mask).to_le_bytes());
+            }
+        } else {
+            // XYPixmap (or depth-1 ZPixmap): one bitmap per selected plane,
+            // most significant plane first.
+            for bit in (0..depth as u32).rev() {
+                if format != 2 && plane_mask & (1 << bit) == 0 {
+                    continue;
+                }
+                let mut plane = vec![0u8; bitmap_stride * h];
+                for row in 0..h {
+                    for col in 0..w {
+                        if pixels[row * w + col] & (1 << bit) != 0 {
+                            plane[row * bitmap_stride + col / 8] |= 1 << (col % 8);
+                        }
+                    }
+                }
+                data.extend_from_slice(&plane);
+            }
+        }
+        Ok((depth, visual, data))
+    }
+
+    fn create_standard_cursor(
+        &mut self,
+        cursor_shape: StandardCursor,
+    ) -> BackendResult<BackendCursor> {
+        let id = self.state.next_cursor;
+        self.state.next_cursor += 1;
+        self.state
+            .cursor_names
+            .insert(id, cursor_name(cursor_shape));
+        Ok(BackendCursor(id))
+    }
+
+    fn free_cursor(&mut self, cursor: BackendCursor) -> BackendResult<()> {
+        self.state.cursor_names.remove(&cursor.0);
+        Ok(())
+    }
+
+    fn set_window_cursor(
+        &mut self,
+        window: BackendWindow,
+        cursor: BackendCursor,
+    ) -> BackendResult<()> {
+        if let Some(w) = self.state.windows.get_mut(&window.0) {
+            w.cursor = cursor;
+        }
+        if self
+            .state
+            .pointer_win
+            .is_some_and(|p| self.state.is_ancestor_or_self(window.0, p))
+        {
+            self.state.update_cursor(false);
+        }
+        Ok(())
+    }
+
+    fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {
+        self.pump()?;
+        Ok(self.state.events.drain(..).collect())
+    }
+
+    fn flush(&mut self) -> BackendResult<()> {
+        self.state.present();
+        if let Some(queue) = &self.queue {
+            let _ = queue.flush();
+        }
+        Ok(())
+    }
+
+    fn wait_for_event(&mut self) -> BackendResult<BackendEvent> {
+        loop {
+            if let Some(ev) = self.state.events.pop_front() {
+                return Ok(ev);
+            }
+            self.pump()?;
+            if let Some(ev) = self.state.events.pop_front() {
+                return Ok(ev);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend_with_windows() -> (WaylandBackend, BackendWindow, BackendWindow) {
+        let mut b = WaylandBackend::new();
+        let top = b
+            .create_window(WindowParams {
+                parent: None,
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+                border_width: 0,
+                class: WindowClass::InputOutput,
+                background_pixel: Some(0xffffff),
+                event_mask: 0,
+            })
+            .unwrap();
+        let child = b
+            .create_window(WindowParams {
+                parent: Some(top),
+                x: 10,
+                y: 20,
+                width: 30,
+                height: 30,
+                border_width: 1,
+                class: WindowClass::InputOutput,
+                background_pixel: Some(0xff0000),
+                event_mask: 0,
+            })
+            .unwrap();
+        (b, top, child)
+    }
+
+    #[test]
+    fn compose_children_into_toplevel() {
+        let (mut b, top, child) = backend_with_windows();
+        // Unmapped child is not composited
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[25 * 100 + 15], 0xffffff);
+        b.state.windows.get_mut(&child.0).unwrap().mapped = true;
+        let (w, h, px) = b.state.compose(top.0).unwrap();
+        assert_eq!((w, h), (100, 100));
+        // Child content starts at (x + border, y + border)
+        assert_eq!(px[21 * 100 + 11], 0xff0000);
+        assert_eq!(px[20 * 100 + 10], 0xffffff);
+        assert_eq!(px[50 * 100 + 40], 0xff0000);
+        assert_eq!(px[51 * 100 + 41], 0xffffff);
+    }
+
+    #[test]
+    fn hit_test_and_origin() {
+        let (mut b, top, child) = backend_with_windows();
+        assert_eq!(b.state.hit_test(top.0, 15, 25), top.0);
+        b.state.windows.get_mut(&child.0).unwrap().mapped = true;
+        assert_eq!(b.state.hit_test(top.0, 15, 25), child.0);
+        assert_eq!(b.state.hit_test(top.0, 5, 5), top.0);
+        assert_eq!(b.state.surface_origin(child.0), (11, 21));
+    }
+
+    #[test]
+    fn drawing_and_image_roundtrip() {
+        let (mut b, top, _) = backend_with_windows();
+        let gc = BackendGC {
+            foreground: 0x123456,
+            ..Default::default()
+        };
+        let d = BackendDrawable::Window(top);
+        b.fill_rectangle(d, &gc, 5, 5, 2, 2).unwrap();
+        let (depth, visual, data) = b.get_image(d, 5, 5, 2, 2, !0, 2).unwrap();
+        assert_eq!(depth, 24);
+        assert_eq!(visual, VISUAL_ID);
+        assert_eq!(&data[0..4], &[0x56, 0x34, 0x12, 0x00]);
+        assert_eq!(data.len(), 16);
+
+        // Put the image into a pixmap and copy it back somewhere else
+        let pix = b.create_pixmap(4, 4, 24).unwrap();
+        let pd = BackendDrawable::Pixmap(pix);
+        b.put_image(pd, &BackendGC::default(), 2, 2, 1, 1, 24, 2, &data)
+            .unwrap();
+        b.copy_area(pd, d, &BackendGC::default(), 0, 0, 4, 4, 50, 50)
+            .unwrap();
+        let (_, _, back) = b.get_image(d, 51, 51, 1, 1, !0, 2).unwrap();
+        assert_eq!(back, vec![0x56, 0x34, 0x12, 0x00]);
+        assert!(b.state.dirty.contains(&top.0));
+    }
+
+    #[test]
+    fn destroy_removes_subtree() {
+        let (mut b, top, child) = backend_with_windows();
+        b.destroy_window(top).unwrap();
+        assert!(!b.state.windows.contains_key(&top.0));
+        assert!(!b.state.windows.contains_key(&child.0));
+    }
+
+    #[test]
+    fn restack_children() {
+        let (mut b, top, child) = backend_with_windows();
+        let second = b
+            .create_window(WindowParams {
+                parent: Some(top),
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 5,
+                border_width: 0,
+                class: WindowClass::InputOutput,
+                background_pixel: None,
+                event_mask: 0,
+            })
+            .unwrap();
+        assert_eq!(b.state.windows[&top.0].children, vec![child.0, second.0]);
+        b.raise_window(child).unwrap();
+        assert_eq!(b.state.windows[&top.0].children, vec![second.0, child.0]);
+        b.lower_window(child).unwrap();
+        assert_eq!(b.state.windows[&top.0].children, vec![child.0, second.0]);
+    }
+}
