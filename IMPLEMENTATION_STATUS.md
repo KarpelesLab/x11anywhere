@@ -244,30 +244,30 @@ This document tracks the implementation status of X11 protocol features across d
 |-----------|--------|---------|-------|
 | BIG-REQUESTS | ✅ Implemented | - | Enable returns max 4MB request size |
 | COMPOSITE | 🟡 Partial | 0.4 | QueryVersion, Redirect/Unredirect, NameWindowPixmap, GetOverlayWindow |
-| DAMAGE | 🟡 Partial | 1.1 | QueryVersion, Create, Destroy, Subtract (no-op tracking) |
+| DAMAGE | ✅ Implemented | 1.1 | Create/Destroy/Subtract/Add with real damage regions; DamageNotify for Raw/Delta/BoundingBox/NonEmpty levels from core drawing (listener hook), ShmPutImage and RENDER Trapezoids; damage on child windows reported to ancestors |
 | DPMS | ❌ Not Implemented | - | Display Power Management Signaling |
 | DRI2 | ❌ Not Implemented | - | Direct Rendering Infrastructure 2 |
 | DRI3 | ❌ Not Implemented | - | Direct Rendering Infrastructure 3 |
 | GLX | ❌ Not Implemented | - | OpenGL for X11 |
-| MIT-SHM | 🟡 Stub | 1.2 | QueryVersion only; no actual shared memory |
+| MIT-SHM | ✅ Implemented (Unix) | 1.1 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage/CreatePixmap. Shared pixmaps not advertised: CreatePixmap copies the segment at creation. No AttachFd (1.2). Not registered on non-Unix |
 | Present | ❌ Not Implemented | - | Vsynced presentation |
 | RANDR | 🟡 Partial | 1.5 | QueryVersion, GetScreenResources, GetOutputInfo, GetCrtcInfo, Gamma, Providers |
 | Record | ❌ Not Implemented | - | Input recording/playback |
 | RENDER | 🟡 Partial | 0.11 | QueryVersion, QueryPictFormats, QueryFilters, Pictures, SolidFill, Trapezoids |
 | Resource (XRes) | ❌ Not Implemented | - | Resource usage tracking |
 | Screensaver | ❌ Not Implemented | - | Screen saver control |
-| SHAPE | 🟡 Stub | 1.1 | QueryVersion only |
+| SHAPE | ✅ Implemented | 1.1 | All requests; server-side Bounding/Clip/Input regions, per-client ShapeNotify. Native windows are not shaped by backends and input shapes are not used for hit-testing |
 | SYNC | 🟡 Partial | 3.1 | Initialize, Counters, Alarms, Fences, Priority |
 | XEvIE | ❌ Not Implemented | - | Event Interception Extension (deprecated) |
 | XF86-DRI | ❌ Not Implemented | - | XFree86 Direct Rendering |
 | XF86-VidMode | ❌ Not Implemented | - | XFree86 Video Mode |
-| XFIXES | 🟡 Partial | 5.0 | QueryVersion, Region ops, Cursor ops, Selection input, Pointer barriers |
+| XFIXES | 🟡 Partial | 5.0 | Regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client (`ExtState::cursor_hidden()`, backend hiding TBD); selection/cursor input and barriers still stubs |
 | Xinerama | ❌ Not Implemented | - | Multi-monitor logical screen |
-| XInput | ❌ Not Implemented | - | Extended input devices (XI2) |
-| XKB | 🟡 Stub | 1.0 | UseExtension only |
+| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST. No raw events, grabs always succeed, no device properties |
+| XKB | ✅ Implemented | 1.0 | UseExtension, SelectEvents, GetState, LatchLockState, GetControls, GetMap (all parts, partial ranges), GetCompatMap, GetIndicatorState/Map, GetNamedIndicator, GetNames, PerClientFlags, GetDeviceInfo, ListComponents, GetKbdByName (not loaded), GetGeometry (not found). Keymap derived from core GetKeyboardMapping; StateNotify/IndicatorStateNotify on modifier changes. Set* requests are accepted and ignored |
 | XPrint | ❌ Not Implemented | - | X Print Service (deprecated) |
 | XSELinux | ❌ Not Implemented | - | SELinux security labeling |
-| XTest | ❌ Not Implemented | - | Input event synthesis |
+| XTEST | ✅ Implemented | 2.2 | GetVersion, CompareCursor, FakeInput (key/button/motion, absolute and relative) injected through the core input path (grabs, focus, propagation, crossing events) plus XI2 delivery, GrabControl |
 | Xv | ❌ Not Implemented | - | Video extension |
 | XvMC | ❌ Not Implemented | - | Video Motion Compensation |
 
@@ -276,15 +276,15 @@ This document tracks the implementation status of X11 protocol features across d
 **High Priority** (commonly required by modern applications):
 - [ ] RENDER - Full implementation (alpha blending, gradients, glyphs)
 - [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes)
-- [ ] XInput - XI2 for modern input handling
+- [x] XInput - XI2 for modern input handling (partial - devices, selections, events)
 - [x] RANDR - Screen configuration queries (partial - resources, outputs, CRTCs, gamma, providers)
 - [x] SYNC - Synchronization fences (partial - counters, alarms, fences, priority)
 
 **Medium Priority** (useful for specific use cases):
-- [ ] MIT-SHM - Shared memory for faster image transfers
+- [x] MIT-SHM - Shared memory for faster image transfers (Unix)
 - [ ] COMPOSITE - Off-screen rendering for compositing WMs
-- [ ] DAMAGE - Efficient damage tracking
-- [ ] XTest - Input injection for testing/automation
+- [x] DAMAGE - Efficient damage tracking
+- [x] XTest - Input injection for testing/automation
 - [ ] Xinerama - Multi-monitor support
 
 **Low Priority** (specialized or deprecated):
