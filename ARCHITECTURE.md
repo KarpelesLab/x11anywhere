@@ -276,7 +276,6 @@ Minimize dependencies:
 - **Platform-specific only when needed**: Feature flags for backend deps
 
 Core dependencies:
-- `byteorder`: For protocol byte order handling
 - `nix`: Unix socket and file descriptor handling (Unix only)
 - `windows-sys`: Windows APIs (Windows only)
 - `cocoa` / `core-graphics`: macOS APIs (macOS only)

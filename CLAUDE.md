@@ -75,7 +75,7 @@ All backends implement the `Backend` trait (`src/backend/trait.rs`) which define
 - Font operations: list system fonts, query metrics
 
 Backend files:
-- `src/backend/x11.rs` - Uses x11rb crate to connect to existing X server
+- `src/backend/x11.rs` - Speaks the X11 wire protocol directly to an existing X server
 - `src/backend/macos.rs` - FFI to Swift module (compiled separately)
 - `src/backend/windows.rs` - Win32/GDI via windows-sys
 - `src/backend/null.rs` - No-op backend for testing

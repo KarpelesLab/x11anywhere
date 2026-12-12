@@ -11,7 +11,6 @@ categories = ["gui", "network-programming"]
 
 [dependencies]
 # Core dependencies (always needed)
-byteorder = "1.5"
 log = "0.4"
 env_logger = "0.11"
 
@@ -19,7 +18,6 @@ env_logger = "0.11"
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["socket", "net", "uio"] }
 libc = "0.2"  # SysV shared memory for MIT-SHM
-x11rb = { version = "0.13", optional = true, default-features = false, features = ["allow-unsafe-code"] }
 
 # Wayland backend (pure-Rust protocol implementation, no libwayland needed).
 # Not built on macOS, which has no Wayland compositor.
@@ -47,12 +45,12 @@ windows-sys = { version = "0.52", optional = true, features = [
 [features]
 # Default: enable all backends - platform-specific dependencies will only compile on their platforms
 # - Linux/BSD: gets X11 + Wayland (both useful)
-# - macOS: gets macOS native (x11rb won't link without XQuartz)
+# - macOS: gets macOS native
 # - Windows: gets Windows native (Unix deps won't compile)
 default = ["backend-x11", "backend-wayland", "backend-macos", "backend-windows"]
 
 # Individual backend features
-backend-x11 = ["x11rb"]
+backend-x11 = []  # speaks the X11 wire protocol itself (no client library)
 backend-wayland = ["wayland-client", "wayland-protocols", "wayland-cursor"]
 backend-macos = []  # Swift module compiled separately
 backend-windows = ["windows-sys"]
