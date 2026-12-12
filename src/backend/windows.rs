@@ -24,6 +24,46 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const WINDOW_CLASS_NAME: &str = "X11AnywhereWindow";
 
+/// X11 borders of child windows, (hwnd, width, 0xRRGGBB): read by
+/// `wnd_proc`, which keeps the border in the non-client area
+static BORDERS: std::sync::Mutex<Vec<(HWND, i32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Pointer hidden (XFIXES HideCursor): `wnd_proc` sets a null cursor
+static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Border (width, pixel) of a window drawn by `wnd_proc`, if any
+fn border_of(hwnd: HWND) -> Option<(i32, u32)> {
+    BORDERS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.0 == hwnd)
+        .map(|b| (b.1, b.2))
+        .filter(|b| b.0 > 0)
+}
+
+/// Set (or remove, with None) the border `wnd_proc` draws for a window
+fn set_border_entry(hwnd: HWND, border: Option<(i32, u32)>) {
+    let mut borders = BORDERS.lock().unwrap();
+    borders.retain(|b| b.0 != hwnd);
+    if let Some((width, pixel)) = border {
+        borders.push((hwnd, width, pixel));
+    }
+}
+
+/// Client (interior) rectangle of a child window whose window rectangle is
+/// `outer` and whose X11 border is `border` pixels wide
+fn inset_rect(outer: RECT, border: i32) -> RECT {
+    let left = outer.left + border;
+    let top = outer.top + border;
+    RECT {
+        left,
+        top,
+        right: (outer.right - border).max(left),
+        bottom: (outer.bottom - border).max(top),
+    }
+}
+
 /// Convert Rust string to wide string for Windows APIs
 fn to_wide_string(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(once(0)).collect()
@@ -366,6 +406,16 @@ struct WindowData {
     mouse_inside: bool,
     /// Current cursor for this window
     cursor: HCURSOR,
+    /// Parent window (None = top-level)
+    parent: Option<usize>,
+    /// X11 position: outer (border) corner, relative to the parent's
+    /// interior for child windows, screen coordinates for top-levels
+    x: i32,
+    y: i32,
+    /// X11 border width and pixel (drawn for child windows only; top-level
+    /// windows get the native frame)
+    border_width: u16,
+    border_pixel: u32,
 }
 
 pub struct WindowsBackend {
@@ -415,6 +465,9 @@ pub struct WindowsBackend {
 
     /// Debug mode flag
     debug: bool,
+
+    /// Pointer hidden via set_cursor_visible(false)
+    cursor_hidden: bool,
 }
 
 impl WindowsBackend {
@@ -437,6 +490,7 @@ impl WindowsBackend {
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
+            cursor_hidden: false,
         }
     }
 
@@ -507,6 +561,47 @@ impl WindowsBackend {
                 }
                 EndPaint(hwnd, &ps);
                 0
+            }
+            // Child windows keep their X11 border in the non-client area
+            WM_NCCALCSIZE => match border_of(hwnd) {
+                Some((bw, _)) if lparam != 0 => {
+                    // For wparam TRUE, NCCALCSIZE_PARAMS starts with rgrc[0]
+                    let rect = lparam as *mut RECT;
+                    *rect = inset_rect(*rect, bw);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+            WM_NCPAINT => match border_of(hwnd) {
+                Some((bw, pixel)) => {
+                    let dc = GetWindowDC(hwnd);
+                    if dc != 0 {
+                        let mut wr: RECT = mem::zeroed();
+                        GetWindowRect(hwnd, &mut wr);
+                        let full = RECT {
+                            left: 0,
+                            top: 0,
+                            right: wr.right - wr.left,
+                            bottom: wr.bottom - wr.top,
+                        };
+                        let inner = inset_rect(full, bw);
+                        ExcludeClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
+                        let (r, g, b) = color_to_rgb(pixel);
+                        let brush = CreateSolidBrush(rgb(r, g, b));
+                        FillRect(dc, &full, brush);
+                        DeleteObject(brush);
+                        ReleaseDC(hwnd, dc);
+                    }
+                    0
+                }
+                None => DefWindowProcW(hwnd, msg, wparam, lparam),
+            },
+            WM_SETCURSOR
+                if CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+                    && (lparam & 0xffff) as u32 == HTCLIENT =>
+            {
+                SetCursor(0);
+                1
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
@@ -1290,6 +1385,53 @@ impl WindowsBackend {
         });
     }
 
+    /// Resize a window's backing store bitmap, keeping its contents (new
+    /// areas are white, like a fresh window)
+    unsafe fn resize_backing_store(&mut self, window: BackendWindow, width: u16, height: u16) {
+        let Some(data) = self.windows.get_mut(&window.0) else {
+            return;
+        };
+        if (data.width, data.height) == (width, height) {
+            return;
+        }
+        let new_bitmap = CreateCompatibleBitmap(data.hdc, width as i32, height as i32);
+        if new_bitmap == 0 {
+            return;
+        }
+        let tmp_dc = CreateCompatibleDC(data.hdc);
+        if tmp_dc == 0 {
+            DeleteObject(new_bitmap);
+            return;
+        }
+        let tmp_old = SelectObject(tmp_dc, new_bitmap);
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        };
+        FillRect(tmp_dc, &all, GetStockObject(WHITE_BRUSH) as HBRUSH);
+        BitBlt(
+            tmp_dc,
+            0,
+            0,
+            (data.width.min(width)) as i32,
+            (data.height.min(height)) as i32,
+            data.mem_dc,
+            0,
+            0,
+            SRCCOPY,
+        );
+        SelectObject(tmp_dc, tmp_old);
+        DeleteDC(tmp_dc);
+        // Swap the new bitmap into the window's memory DC
+        SelectObject(data.mem_dc, new_bitmap);
+        DeleteObject(data.mem_bitmap);
+        data.mem_bitmap = new_bitmap;
+        data.width = width;
+        data.height = height;
+    }
+
     /// Point every window using `old` at `new` (after a cursor is rebuilt)
     unsafe fn replace_window_cursor(&mut self, old: HCURSOR, new: HCURSOR) {
         for data in self.windows.values_mut() {
@@ -1374,22 +1516,41 @@ impl Backend for WindowsBackend {
             let class_name = to_wide_string(WINDOW_CLASS_NAME);
             let window_name = to_wide_string("X11 Window");
 
-            // Determine window style
-            let style = WS_OVERLAPPEDWINDOW;
-            let ex_style = WS_EX_APPWINDOW;
-
-            // Calculate the actual window size needed to achieve the desired client area size
-            // X11 window dimensions are for the client area, but Windows CreateWindowExW
-            // uses the total window size including title bar and borders
-            let mut rect = RECT {
-                left: 0,
-                top: 0,
-                right: params.width as i32,
-                bottom: params.height as i32,
+            // Subwindows are native child windows (outer size includes the
+            // X11 border); windows of the root are top-level windows
+            let parent = params
+                .parent
+                .map(|p| p.0)
+                .filter(|p| self.windows.contains_key(p));
+            let parent_hwnd = parent.map(|p| self.windows[&p].hwnd).unwrap_or(0);
+            let bw = params.border_width as i32;
+            let border_pixel = params.border_pixel.unwrap_or(0) & 0xff_ffff;
+            let (style, ex_style, window_width, window_height) = if parent.is_some() {
+                (
+                    WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                    0,
+                    params.width as i32 + 2 * bw,
+                    params.height as i32 + 2 * bw,
+                )
+            } else {
+                // X11 window dimensions are for the client area, but
+                // CreateWindowExW uses the total size including the frame
+                let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+                let ex_style = WS_EX_APPWINDOW;
+                let mut rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: params.width as i32,
+                    bottom: params.height as i32,
+                };
+                AdjustWindowRectEx(&mut rect, style, 0, ex_style);
+                (
+                    style,
+                    ex_style,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                )
             };
-            AdjustWindowRectEx(&mut rect, style, 0, ex_style);
-            let window_width = rect.right - rect.left;
-            let window_height = rect.bottom - rect.top;
 
             // Create the window
             let hwnd = CreateWindowExW(
@@ -1401,7 +1562,7 @@ impl Backend for WindowsBackend {
                 params.y as i32,
                 window_width,
                 window_height,
-                0,
+                parent_hwnd,
                 0,
                 self.hinstance,
                 ptr::null(),
@@ -1409,6 +1570,19 @@ impl Backend for WindowsBackend {
 
             if hwnd == 0 {
                 return Err("Failed to create window".into());
+            }
+            if parent.is_some() && bw > 0 {
+                // Recompute the client area now that the border is known
+                set_border_entry(hwnd, Some((bw, border_pixel)));
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                );
             }
 
             // Get device context for drawing
@@ -1464,6 +1638,11 @@ impl Backend for WindowsBackend {
                     height: params.height,
                     mouse_inside: false,
                     cursor: default_cursor,
+                    parent,
+                    x: params.x as i32,
+                    y: params.y as i32,
+                    border_width: params.border_width,
+                    border_pixel,
                 },
             );
 
@@ -1480,6 +1659,7 @@ impl Backend for WindowsBackend {
                 DeleteDC(data.mem_dc);
                 // Clear GWLP_USERDATA before destroying
                 SetWindowLongPtrW(data.hwnd, GWLP_USERDATA, 0);
+                set_border_entry(data.hwnd, None);
                 ReleaseDC(data.hwnd, data.hdc);
                 DestroyWindow(data.hwnd);
             }
@@ -1516,48 +1696,59 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hwnd = self.get_hwnd(window)?;
+            let data = self.get_window_data(window)?;
+            let is_child = data.parent.is_some();
+            let new_client_width = config.width.filter(|&w| w > 0).unwrap_or(data.width);
+            let new_client_height = config.height.filter(|&h| h > 0).unwrap_or(data.height);
+            let bw = config.border_width.unwrap_or(data.border_width) as i32;
 
-            // Get current window rect if we need to preserve some values
-            let mut window_rect: RECT = mem::zeroed();
-            GetWindowRect(hwnd, &mut window_rect);
-
-            // Get current client rect to calculate current client area size
-            let mut client_rect: RECT = mem::zeroed();
-            GetClientRect(hwnd, &mut client_rect);
-            let current_client_width = (client_rect.right - client_rect.left) as u16;
-            let current_client_height = (client_rect.bottom - client_rect.top) as u16;
-
-            let x = config.x.unwrap_or(window_rect.left as i16) as i32;
-            let y = config.y.unwrap_or(window_rect.top as i16) as i32;
-
-            // Calculate new window size accounting for frame
-            let new_client_width = config.width.unwrap_or(current_client_width);
-            let new_client_height = config.height.unwrap_or(current_client_height);
-
-            // Adjust for window frame to get total window size
-            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-            let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-            let mut adjust_rect = RECT {
-                left: 0,
-                top: 0,
-                right: new_client_width as i32,
-                bottom: new_client_height as i32,
+            let (x, y, width, height) = if is_child {
+                // Child windows: X11 coordinates are parent-relative and the
+                // window rectangle includes the border
+                let x = config.x.map_or(data.x, |v| v as i32);
+                let y = config.y.map_or(data.y, |v| v as i32);
+                set_border_entry(hwnd, Some((bw, data.border_pixel)));
+                (
+                    x,
+                    y,
+                    new_client_width as i32 + 2 * bw,
+                    new_client_height as i32 + 2 * bw,
+                )
+            } else {
+                let mut window_rect: RECT = mem::zeroed();
+                GetWindowRect(hwnd, &mut window_rect);
+                let x = config.x.map_or(window_rect.left, |v| v as i32);
+                let y = config.y.map_or(window_rect.top, |v| v as i32);
+                // Adjust for the window frame to get the total window size
+                let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+                let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+                let mut adjust_rect = RECT {
+                    left: 0,
+                    top: 0,
+                    right: new_client_width as i32,
+                    bottom: new_client_height as i32,
+                };
+                AdjustWindowRectEx(&mut adjust_rect, style, 0, ex_style);
+                (
+                    x,
+                    y,
+                    adjust_rect.right - adjust_rect.left,
+                    adjust_rect.bottom - adjust_rect.top,
+                )
             };
-            AdjustWindowRectEx(&mut adjust_rect, style, 0, ex_style);
-            let width = adjust_rect.right - adjust_rect.left;
-            let height = adjust_rect.bottom - adjust_rect.top;
 
-            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
             SetWindowPos(hwnd, 0, x, y, width, height, flags);
 
-            // Update stored dimensions (client area dimensions)
+            self.resize_backing_store(window, new_client_width, new_client_height);
             if let Some(data) = self.windows.get_mut(&window.0) {
-                if let Some(w) = config.width {
-                    data.width = w;
+                if config.x.is_some() || is_child {
+                    data.x = x;
                 }
-                if let Some(h) = config.height {
-                    data.height = h;
+                if config.y.is_some() || is_child {
+                    data.y = y;
                 }
+                data.border_width = bw as u16;
             }
 
             Ok(())
@@ -2618,6 +2809,129 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        unsafe {
+            let hwnd = self.get_hwnd(window)?;
+            let parent = match new_parent {
+                Some(p) => Some((p.0, self.get_hwnd(p)?)),
+                None => None,
+            };
+            let data = self.get_window_data(window)?;
+            let (w, h) = (data.width as i32, data.height as i32);
+            let bw = data.border_width as i32;
+            let pixel = data.border_pixel;
+            let (x, y) = (x as i32, y as i32);
+            let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let flags = SWP_NOACTIVATE | SWP_FRAMECHANGED;
+            match parent {
+                Some((_, parent_hwnd)) => {
+                    // Become a child: WS_CHILD must be set before SetParent
+                    let style = (style & !(WS_OVERLAPPEDWINDOW | WS_POPUP))
+                        | WS_CHILD
+                        | WS_CLIPSIBLINGS
+                        | WS_CLIPCHILDREN;
+                    SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, 0);
+                    SetParent(hwnd, parent_hwnd);
+                    set_border_entry(hwnd, Some((bw, pixel)));
+                    SetWindowPos(hwnd, HWND_TOP, x, y, w + 2 * bw, h + 2 * bw, flags);
+                }
+                None => {
+                    // Become a top-level window with a native frame: WS_CHILD
+                    // is cleared after SetParent
+                    SetParent(hwnd, 0);
+                    set_border_entry(hwnd, None);
+                    let style = (style & !(WS_CHILD | WS_POPUP | WS_CLIPSIBLINGS))
+                        | WS_OVERLAPPEDWINDOW
+                        | WS_CLIPCHILDREN;
+                    SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+                    SetWindowLongW(hwnd, GWL_EXSTYLE, WS_EX_APPWINDOW as i32);
+                    let mut rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: h,
+                    };
+                    AdjustWindowRectEx(&mut rect, style, 0, WS_EX_APPWINDOW);
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOP,
+                        x,
+                        y,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        flags,
+                    );
+                }
+            }
+            if let Some(data) = self.windows.get_mut(&window.0) {
+                data.parent = parent.map(|p| p.0);
+                data.x = x;
+                data.y = y;
+            }
+            Ok(())
+        }
+    }
+
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        unsafe {
+            let hwnd = self.get_hwnd(window)?;
+            let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
+            data.border_width = width;
+            if let Some(p) = pixel {
+                data.border_pixel = p & 0xff_ffff;
+            }
+            if data.parent.is_none() {
+                // Top-level windows keep the native frame
+                return Ok(());
+            }
+            let bw = width as i32;
+            set_border_entry(hwnd, Some((bw, data.border_pixel)));
+            SetWindowPos(
+                hwnd,
+                0,
+                data.x,
+                data.y,
+                data.width as i32 + 2 * bw,
+                data.height as i32 + 2 * bw,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            RedrawWindow(hwnd, ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
+            Ok(())
+        }
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        if self.cursor_hidden != visible {
+            return Ok(());
+        }
+        self.cursor_hidden = !visible;
+        CURSOR_HIDDEN.store(!visible, std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            // ShowCursor keeps a display count: one call per state change
+            ShowCursor(visible as i32);
+            if !visible && self.windows.values().any(|d| d.mouse_inside) {
+                SetCursor(0);
+            } else if visible {
+                if let Some(d) = self.windows.values().find(|d| d.mouse_inside) {
+                    SetCursor(d.cursor);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> BackendResult<()> {
         unsafe {
             // Flush GDI queue to ensure all drawing operations are complete
@@ -3359,6 +3673,35 @@ mod raster_tests {
         assert_eq!(bounding_box(std::iter::empty()), None);
         let img = [1, 2, 3, 4, 5, 6, 7, 8, 9];
         assert_eq!(sub_rect(&img, 3, 1, 1, 2, 2), vec![5, 6, 8, 9]);
+    }
+
+    #[test]
+    fn border_inset_clamps() {
+        let r = inset_rect(
+            RECT {
+                left: 10,
+                top: 20,
+                right: 50,
+                bottom: 30,
+            },
+            3,
+        );
+        assert_eq!((r.left, r.top, r.right, r.bottom), (13, 23, 47, 27));
+        let r = inset_rect(
+            RECT {
+                left: 0,
+                top: 0,
+                right: 4,
+                bottom: 4,
+            },
+            3,
+        );
+        assert_eq!((r.left, r.top, r.right, r.bottom), (3, 3, 3, 3));
+        set_border_entry(7, Some((2, 0xff)));
+        assert_eq!(border_of(7), Some((2, 0xff)));
+        set_border_entry(7, Some((0, 0xff)));
+        assert_eq!(border_of(7), None);
+        set_border_entry(7, None);
     }
 
     #[test]
