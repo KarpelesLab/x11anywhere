@@ -198,7 +198,22 @@ fn handle_client<S: TimeoutStream>(
         sequence_number = sequence_number.wrapping_add(1);
 
         let opcode = header[0];
-        let length = u16::from_le_bytes([header[2], header[3]]) as usize * 4;
+        let mut length = u16::from_le_bytes([header[2], header[3]]) as usize * 4;
+        // BIG-REQUESTS: a zero length is followed by a 32-bit length
+        // (counting the 8-byte header); the data starts after it
+        if length == 0 {
+            let mut ext = [0u8; 4];
+            if stream.read_exact(&mut ext).is_err() {
+                log::info!("Client {} disconnected", client_id);
+                break;
+            }
+            length = (u32::from_le_bytes(ext) as usize * 4).saturating_sub(4);
+            // Beyond the maximum announced by BigReqEnable
+            if length > 0x100000 * 4 {
+                log::warn!("Client {} sent an oversized request", client_id);
+                break;
+            }
+        }
 
         log::debug!(
             "Received opcode {} (length {}, seq {})",
