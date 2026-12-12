@@ -35,13 +35,14 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| CreateWindow | ✅ | ✅ | ✅ | 🟡 | CreateWindowExW on Windows, NSWindow on macOS; `WindowParams::border_pixel` carries CWBorderPixel |
-| DestroyWindow | ✅ | ✅ | ✅ | 🟡 | DestroyWindow on Windows, close on macOS |
+| CreateWindow | ✅ | ✅ | ✅ | 🟡 | X11: CreateWindow upstream incl. CWBorderPixel; Windows: top-level CreateWindowExW, subwindows as WS_CHILD windows; macOS: NSWindow (subwindows draw into the top-level buffer) |
+| DestroyWindow | ✅ | ✅ | ✅ | 🟡 | DestroyWindow upstream / on Windows, close on macOS |
 | MapWindow (show) | ✅ | ✅ | ✅ | 🟡 | ShowWindow on Windows, makeKeyAndOrderFront on macOS |
-| UnmapWindow (hide) | ✅ | ✅ | ✅ | 🟡 | ShowWindow(SW_HIDE) on Windows, orderOut on macOS |
-| ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos on Windows, setFrame on macOS; border-width changes also call `Backend::set_window_border` |
-| ReparentWindow | ✅ | ✅ | ✅ | ✅ | Opcode 7; server-side parent tracking, ReparentNotify; passed to `Backend::reparent_window` (default no-op; no native backend implements it yet) |
+| UnmapWindow (hide) | ✅ | ✅ | ✅ | 🟡 | UnmapWindow upstream, ShowWindow(SW_HIDE) on Windows, orderOut on macOS |
+| ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | ConfigureWindow upstream (x/y/size/border width), SetWindowPos on Windows (backing store resized), setFrame on macOS; border-width changes also call `Backend::set_window_border` |
+| ReparentWindow | ✅ | ✅ | ✅ | ✅ | Opcode 7; server-side parent tracking, ReparentNotify; `Backend::reparent_window`: X11 ReparentWindow upstream; Windows SetParent with WS_CHILD ↔ top-level style switch; macOS moves child windows between top-level buffers and creates/destroys NSWindows; Wayland moves windows in the composited tree (child ↔ xdg_toplevel) |
 | ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor, border-pixel (→ `Backend::set_window_border`) |
+| Window borders | ✅ | 🟡 | 🟡 | ✅ | `Backend::set_window_border`: X11 border pixel/width upstream; Windows paints child borders in the non-client area (WM_NCCALCSIZE/WM_NCPAINT); macOS paints child borders into the parent buffer on map/configure/change; Wayland composites child borders (outside width/height). Top-level windows use the native frame on Windows/macOS/Wayland. Border pixmaps are not supported (unset border pixel = black) |
 | GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; real class, map state, override-redirect, all/your event masks, do-not-propagate, gravity |
 | GetGeometry | ✅ | ✅ | ✅ | ✅ | Server-side; returns window/drawable geometry |
 | QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy (other clients' windows hidden under window_isolation) |
@@ -67,7 +68,8 @@ This document tracks the implementation status of X11 protocol features across d
 | PolyArc | ✅ | ✅ | ✅ | 🟡 | Arc/Pie on Windows, CGContext ellipse transforms on macOS |
 | PolyFillArc | ✅ | ✅ | ✅ | 🟡 | Pie on Windows, CGContext arcs on macOS |
 | CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt with the GC's ROP3 on Windows (clipped to source/destination bitmaps; partial plane mask via DIB merge); macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
-| CopyPlane | ✅ | ✅ | ✅ | 🟡 | Opcode 63 handler; treated as 1-plane CopyArea |
+| CopyPlane | ✅ | ✅ | ✅ | ✅ | Opcode 63: bit-plane validated (BadValue), source clipped to its drawable; `Backend::copy_plane` default = GetImage + plane extraction + XYBitmap PutImage (foreground/background through GC function, plane mask, clip); X11: CopyPlane upstream. GraphicsExposure/NoExposure as for CopyArea |
+| GraphicsExposure / NoExposure | ✅ | ✅ | ✅ | ✅ | Sent to the requesting client after CopyArea/CopyPlane when the GC has graphics-exposures: destination areas whose source lies outside the source drawable or is clipped by its ancestors (window obscuring by siblings is not tracked) |
 | ImageText8 | ✅ | ✅ | ✅ | 🟡 | X11: drawn with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); Windows: GC font (GDI font from the XLFD via backend::xlfd), ascent+descent x extent background box, baseline-aligned TextOutW (raster ops / plane mask by compositing box and glyph coverage); macOS: GC font (Core Text font from the XLFD), background box and baseline glyphs in one GC pass (CTLineDraw) |
 | ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported; X11: sent upstream as ImageText16 when beyond Latin-1 |
 | PutImage | ✅ | ✅ | ✅ | 🟡 | Windows and macOS share backend::ximage: all formats (XYBitmap with GC fg/bg, XYPixmap, ZPixmap; depth 24 = 32bpp BGRX as announced) decoded in Rust. Windows: SetDIBitsToDevice (32bpp DIB) for Copy, composited for other functions / partial plane mask; macOS: drawn with GC function/plane mask/clip |
@@ -285,7 +287,7 @@ This document tracks the implementation status of X11 protocol features across d
 
 **High Priority** (commonly required by modern applications):
 - [ ] RENDER - Full implementation (alpha blending, gradients, glyphs)
-- [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes)
+- [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes); HideCursor/ShowCursor reach `Backend::set_cursor_visible` (X11: XFIXES upstream or invisible-cursor fallback; Windows: ShowCursor + null WM_SETCURSOR cursor; macOS: NSCursor.hide/unhide; Wayland: null wl_pointer cursor)
 - [x] XInput - XI2 for modern input handling (partial - devices, selections, events)
 - [x] RANDR - Screen configuration queries (partial - resources, outputs, CRTCs, gamma, providers)
 - [x] SYNC - Synchronization fences (partial - counters, alarms, fences, priority)
@@ -327,6 +329,8 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ PutImage (opcode 72)
   - ✅ GetImage (opcode 73)
   - ✅ CopyArea (opcode 62)
+  - ✅ CopyPlane (opcode 63) - forwarded upstream
+  - ✅ ReparentWindow / ConfigureWindow / UnmapWindow / DestroyWindow, border pixel and width, XFIXES Hide/ShowCursor - forwarded upstream
   - ✅ ImageText8 (opcode 76) - with the GC font (ImageText16 beyond Latin-1)
   - ✅ OpenFont (opcode 45) - mirrored upstream so text uses the requested font
   - ✅ CloseFont (opcode 46)
@@ -432,7 +436,7 @@ This document tracks the implementation status of X11 protocol features across d
     cursors (CreateCursor / RecolorCursor) rendered into ARGB `wl_shm` cursor buffers
 - **Known Limitations**:
   - Built-in 5x7 bitmap font only (8px advance, matches default server font metrics)
-  - Window borders not drawn: `Backend::set_window_border` is not implemented by this backend
+  - Window borders are drawn for child windows only (top-level borders belong to the compositor)
   - Top-level window positions are compositor-controlled (X11 x/y ignored)
   - Override-redirect: honoured at CreateWindow only (changing it later via
     ChangeWindowAttributes does not re-map the surface); popups take no input grab and are
