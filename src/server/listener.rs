@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use super::dispatch::{error_code, PassiveGrab, WindowAttributes, WindowChanges};
 use super::Server;
 use crate::protocol::setup::{SetupRequest, SetupResponse};
 
@@ -105,20 +106,19 @@ fn handle_client<S: TimeoutStream>(
     let setup_request = SetupRequest::parse(&mut stream)?;
     log::debug!("Setup request: {:?}", setup_request);
 
-    // Send setup response
-    let setup_response = {
-        let server = server.lock().unwrap();
-        create_setup_response(&server)
-    };
-
-    send_setup_response(&mut stream, &setup_response)?;
-    log::info!("Client connected successfully");
-
-    // Register client
-    let client_id = {
+    // Register the client and send the setup response with its own
+    // resource-ID range
+    let (client_id, setup_response) = {
         let mut server = server.lock().unwrap();
-        server.register_client()
+        let client_id = server.register_client();
+        (client_id, create_setup_response(&server, client_id))
     };
+
+    if let Err(e) = send_setup_response(&mut stream, &setup_response) {
+        server.lock().unwrap().disconnect_client(client_id);
+        return Err(e);
+    }
+    log::info!("Client {} connected successfully", client_id);
 
     // Sequence number counter - starts at 0, increments with each request
     // Note: The first request after connection has sequence 1
@@ -126,44 +126,51 @@ fn handle_client<S: TimeoutStream>(
 
     // Set read timeout for event polling
     // 10ms allows responsive event delivery while still processing requests quickly
-    stream.set_read_timeout(Some(Duration::from_millis(10)))?;
+    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(10))) {
+        server.lock().unwrap().disconnect_client(client_id);
+        return Err(e.into());
+    }
 
-    // Helper function to send pending events to the client
-    // The sequence_number is the client's current request sequence - events use this
+    // Helper function to send this client's queued events.
+    // Returns Ok(false) if the client was killed (KillClient) and must be disconnected.
     fn send_pending_events<W: Write>(
         stream: &mut W,
         server: &Arc<Mutex<Server>>,
+        client_id: u32,
         client_sequence: u16,
-    ) -> std::io::Result<()> {
-        // Poll for new events and send any pending events
-        let events_by_window = {
+    ) -> std::io::Result<bool> {
+        let events = {
             let mut server = server.lock().unwrap();
+            if server.is_client_killed(client_id) {
+                return Ok(false);
+            }
             server.poll_and_queue_events();
-            server.take_all_pending_events()
+            server.take_client_events(client_id)
         };
 
-        // Flatten events from all windows and send them
-        // Patch the sequence number in each event (bytes 2-3) to match the client's sequence
-        for (_window, events) in events_by_window {
-            for mut event_data in events {
-                // X11 events are 32 bytes, sequence number is at bytes 2-3 (little-endian)
-                if event_data.len() >= 4 {
-                    let seq_bytes = client_sequence.to_le_bytes();
-                    event_data[2] = seq_bytes[0];
-                    event_data[3] = seq_bytes[1];
-                }
-                stream.write_all(&event_data)?;
+        // Patch the sequence number (bytes 2-3) to the client's last request
+        for mut event_data in events {
+            if event_data.len() >= 4 {
+                event_data[2..4].copy_from_slice(&client_sequence.to_le_bytes());
             }
+            stream.write_all(&event_data)?;
         }
-        Ok(())
+        Ok(true)
     }
 
     // Handle requests in a loop
     loop {
         // First, poll and send any pending events to this client
-        if let Err(e) = send_pending_events(&mut stream, &server, sequence_number) {
-            log::warn!("Client {} event send error: {}", client_id, e);
-            break;
+        match send_pending_events(&mut stream, &server, client_id, sequence_number) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::info!("Client {} killed by KillClient", client_id);
+                break;
+            }
+            Err(e) => {
+                log::warn!("Client {} event send error: {}", client_id, e);
+                break;
+            }
         }
 
         // Read request header (4 bytes minimum)
@@ -178,6 +185,13 @@ fn handle_client<S: TimeoutStream>(
                 log::info!("Client {} disconnected", client_id);
                 break;
             }
+        }
+
+        // Deliver events queued (e.g. by other clients) while we were blocked
+        // in read, so they precede any reply to this request
+        if let Err(e) = send_pending_events(&mut stream, &server, client_id, sequence_number) {
+            log::warn!("Client {} event send error: {}", client_id, e);
+            break;
         }
 
         // Increment sequence number for each request received
@@ -218,35 +232,55 @@ fn handle_client<S: TimeoutStream>(
             }
         }
 
+        // Security policy pre-check (e.g. GetImage on other clients' windows)
+        let denied = server
+            .lock()
+            .unwrap()
+            .check_request_policy(client_id, opcode, &request_data);
+        if let Some(code) = denied {
+            if send_x_error(&mut stream, code, sequence_number, 0, opcode).is_err() {
+                break;
+            }
+            continue;
+        }
+
         // Handle X11 protocol requests - wrap in closure to handle errors gracefully
         let handle_result: Result<(), Box<dyn Error + Send + Sync>> = (|| {
             match opcode {
-                1 => {
-                    handle_create_window(&mut stream, &header, &request_data, &server)?;
-                    // Track window for cleanup on disconnect
-                    if request_data.len() >= 4 {
-                        let wid = u32::from_le_bytes([
-                            request_data[0],
-                            request_data[1],
-                            request_data[2],
-                            request_data[3],
-                        ]);
-                        log::debug!("Tracking window 0x{:08x} for client {}", wid, client_id);
-                        let mut server = server.lock().unwrap();
-                        server.track_window(client_id, wid);
-                    }
-                }
-                2 => handle_change_window_attributes(&mut stream, &header, &request_data, &server)?,
-                3 => handle_get_window_attributes(&mut stream, &header, &request_data, &server)?,
+                1 => handle_create_window(&mut stream, &header, &request_data, &server, client_id)?,
+                2 => handle_change_window_attributes(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
+                3 => handle_get_window_attributes(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 4 => handle_destroy_window(&mut stream, &header, &request_data, &server)?,
                 5 => handle_destroy_subwindows(&mut stream, &header, &request_data, &server)?,
                 6 => handle_change_save_set(&mut stream, &header, &request_data, &server)?,
-                7 => handle_reparent_window(&mut stream, &header, &request_data, &server)?,
-                8 => handle_map_window(&mut stream, &header, &request_data, &server)?,
-                9 => handle_map_subwindows(&mut stream, &header, &request_data, &server)?,
+                7 => {
+                    handle_reparent_window(&mut stream, &header, &request_data, &server, client_id)?
+                }
+                8 => handle_map_window(&mut stream, &header, &request_data, &server, client_id)?,
+                9 => {
+                    handle_map_subwindows(&mut stream, &header, &request_data, &server, client_id)?
+                }
                 10 => handle_unmap_window(&mut stream, &header, &request_data, &server)?,
                 11 => handle_unmap_subwindows(&mut stream, &header, &request_data, &server)?,
-                12 => handle_configure_window(&mut stream, &header, &request_data, &server)?,
+                12 => handle_configure_window(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 13 => handle_circulate_window(&mut stream, &header, &request_data, &server)?,
                 14 => handle_get_geometry(&mut stream, &header, &request_data, &server)?,
                 15 => handle_query_tree(&mut stream, &header, &request_data, &server)?,
@@ -256,24 +290,48 @@ fn handle_client<S: TimeoutStream>(
                 19 => handle_delete_property(&mut stream, &header, &request_data, &server)?,
                 20 => handle_get_property(&mut stream, &header, &request_data, &server)?,
                 21 => handle_list_properties(&mut stream, &header, &request_data, &server)?,
-                22 => handle_set_selection_owner(&mut stream, &header, &request_data, &server)?,
+                22 => handle_set_selection_owner(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 23 => handle_get_selection_owner(&mut stream, &header, &request_data, &server)?,
-                24 => handle_convert_selection(&mut stream, &header, &request_data, &server)?,
-                25 => handle_send_event(&mut stream, &header, &request_data, &server)?,
-                26 => handle_grab_pointer(&mut stream, &header, &request_data, &server)?,
-                27 => handle_ungrab_pointer(&mut stream, &header, &request_data, &server)?,
-                28 => handle_grab_server(&mut stream, &header, &request_data, &server)?,
-                29 => handle_ungrab_server(&mut stream, &header, &request_data, &server)?,
-                30 => {
-                    handle_change_active_pointer_grab(&mut stream, &header, &request_data, &server)?
+                24 => handle_convert_selection(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
+                25 => handle_send_event(&mut stream, &header, &request_data, &server, client_id)?,
+                26 => handle_grab_pointer(&mut stream, &header, &request_data, &server, client_id)?,
+                27 => {
+                    handle_ungrab_pointer(&mut stream, &header, &request_data, &server, client_id)?
                 }
-                31 => handle_grab_button(&mut stream, &header, &request_data, &server)?,
-                32 => handle_ungrab_button(&mut stream, &header, &request_data, &server)?,
-                33 => handle_grab_keyboard(&mut stream, &header, &request_data, &server)?,
-                34 => handle_ungrab_keyboard(&mut stream, &header, &request_data, &server)?,
-                35 => handle_allow_events(&mut stream, &header, &request_data, &server)?,
-                36 => handle_grab_key(&mut stream, &header, &request_data, &server)?,
-                37 => handle_ungrab_key(&mut stream, &header, &request_data, &server)?,
+                28 => handle_grab_button(&mut stream, &header, &request_data, &server, client_id)?,
+                29 => {
+                    handle_ungrab_button(&mut stream, &header, &request_data, &server, client_id)?
+                }
+                30 => handle_change_active_pointer_grab(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
+                31 => {
+                    handle_grab_keyboard(&mut stream, &header, &request_data, &server, client_id)?
+                }
+                32 => {
+                    handle_ungrab_keyboard(&mut stream, &header, &request_data, &server, client_id)?
+                }
+                33 => handle_grab_key(&mut stream, &header, &request_data, &server, client_id)?,
+                34 => handle_ungrab_key(&mut stream, &header, &request_data, &server, client_id)?,
+                35 => handle_allow_events(&mut stream, &header, &request_data, &server, client_id)?,
+                36 => handle_grab_server(&mut stream, &header, &request_data, &server)?,
+                37 => handle_ungrab_server(&mut stream, &header, &request_data, &server)?,
                 38 => handle_query_pointer(&mut stream, &header, &request_data, &server)?,
                 39 => handle_get_motion_events(&mut stream, &header, &request_data, &server)?,
                 40 => handle_translate_coordinates(&mut stream, &header, &request_data, &server)?,
@@ -406,7 +464,13 @@ fn handle_client<S: TimeoutStream>(
                 109 => handle_change_hosts(&mut stream, &header, &request_data, &server)?,
                 110 => handle_list_hosts(&mut stream, &header, &request_data, &server)?,
                 111 => handle_set_access_control(&mut stream, &header, &request_data, &server)?,
-                112 => handle_set_close_down_mode(&mut stream, &header, &request_data, &server)?,
+                112 => handle_set_close_down_mode(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 113 => handle_kill_client(&mut stream, &header, &request_data, &server)?,
                 114 => handle_rotate_properties(&mut stream, &header, &request_data, &server)?,
                 115 => handle_force_screen_saver(&mut stream, &header, &request_data, &server)?,
@@ -457,55 +521,14 @@ fn handle_client<S: TimeoutStream>(
         }
     }
 
-    // Cleanup client resources
-    {
-        let mut server = server.lock().unwrap();
-        let cleanup_requests = server.handle_client_disconnect(client_id);
-        log::info!(
-            "Client {} disconnected, {} cleanup requests to process",
-            client_id,
-            cleanup_requests.len()
-        );
-
-        // Process cleanup requests to actually destroy windows/resources
-        for request in cleanup_requests {
-            match request {
-                crate::resources::CleanupRequest::DestroyWindow(window) => {
-                    log::debug!("Cleanup: destroying window 0x{:x}", window.id().0);
-                    if let Err(e) = server.destroy_window(window) {
-                        log::warn!("Failed to cleanup window 0x{:x}: {}", window.id().0, e);
-                    }
-                }
-                crate::resources::CleanupRequest::FreePixmap(pixmap) => {
-                    log::debug!("Cleanup: freeing pixmap 0x{:x}", pixmap.id().0);
-                    if let Err(e) = server.free_pixmap(pixmap.id().0) {
-                        log::warn!("Failed to cleanup pixmap 0x{:x}: {}", pixmap.id().0, e);
-                    }
-                }
-                crate::resources::CleanupRequest::FreeGC(gc) => {
-                    log::debug!("Cleanup: freeing GC 0x{:x}", gc.id().0);
-                    // GC cleanup is internal, no backend call needed
-                }
-                crate::resources::CleanupRequest::CloseFont(font) => {
-                    log::debug!("Cleanup: closing font 0x{:x}", font);
-                    server.close_font(font);
-                }
-                crate::resources::CleanupRequest::FreeCursor(cursor) => {
-                    log::debug!("Cleanup: freeing cursor 0x{:x}", cursor);
-                    // Cursor cleanup is internal
-                }
-                crate::resources::CleanupRequest::FreeColormap(colormap) => {
-                    log::debug!("Cleanup: freeing colormap 0x{:x}", colormap.id().0);
-                    // Colormap cleanup is internal
-                }
-            }
-        }
-    }
+    // Release the client's state and (unless retained) its resources
+    server.lock().unwrap().disconnect_client(client_id);
+    log::info!("Client {} disconnected", client_id);
 
     Ok(())
 }
 
-fn create_setup_response(server: &Server) -> SetupResponse {
+fn create_setup_response(server: &Server, client_id: u32) -> SetupResponse {
     use crate::protocol::*;
 
     // Get screen info from the backend
@@ -515,8 +538,8 @@ fn create_setup_response(server: &Server) -> SetupResponse {
         protocol_major_version: 11,
         protocol_minor_version: 0,
         release_number: 1,
-        resource_id_base: 0x02000000,
-        resource_id_mask: 0x001FFFFF,
+        resource_id_base: Server::resource_id_base_for(client_id),
+        resource_id_mask: Server::RESOURCE_ID_MASK,
         motion_buffer_size: 256,
         maximum_request_length: 65535,
         image_byte_order: ByteOrder::LSBFirst,
@@ -563,6 +586,46 @@ fn create_setup_response(server: &Server) -> SetupResponse {
     })
 }
 
+/// Sequence number of the current request (the dispatcher stores it in
+/// header bytes 2-3)
+fn request_sequence(header: &[u8]) -> u16 {
+    u16::from_le_bytes([header[2], header[3]])
+}
+
+fn rd_u32(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ])
+}
+
+fn rd_u16(data: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([data[offset], data[offset + 1]])
+}
+
+fn rd_i16(data: &[u8], offset: usize) -> i16 {
+    i16::from_le_bytes([data[offset], data[offset + 1]])
+}
+
+/// Send a core protocol error to the client
+fn send_x_error<S: Write>(
+    stream: &mut S,
+    code: u8,
+    sequence: u16,
+    bad_value: u32,
+    major_opcode: u8,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let mut error = [0u8; 32];
+    error[1] = code;
+    error[2..4].copy_from_slice(&sequence.to_le_bytes());
+    error[4..8].copy_from_slice(&bad_value.to_le_bytes());
+    error[10] = major_opcode;
+    stream.write_all(&error)?;
+    Ok(())
+}
+
 fn send_setup_response<S: Write>(
     stream: &mut S,
     response: &SetupResponse,
@@ -576,130 +639,65 @@ fn send_setup_response<S: Write>(
 
 // Request handlers with actual implementation
 fn handle_create_window<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    use crate::protocol::WindowClass;
+    use crate::protocol::{Window, WindowClass};
 
-    // Parse CreateWindow request
-    // Format: depth(1), wid(4), parent(4), x(2), y(2), width(2), height(2), border_width(2), class(2), visual(4), value-mask(4), value-list(...)
-    if data.len() < 24 {
+    // Format: wid(4), parent(4), x(2), y(2), width(2), height(2),
+    // border_width(2), class(2), visual(4), value-mask(4), value-list(...)
+    if data.len() < 28 {
         log::warn!("CreateWindow request too short");
         return Ok(());
     }
-
-    let _depth = header[1];
-    let wid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let parent = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let x = i16::from_le_bytes([data[8], data[9]]);
-    let y = i16::from_le_bytes([data[10], data[11]]);
-    let width = u16::from_le_bytes([data[12], data[13]]);
-    let height = u16::from_le_bytes([data[14], data[15]]);
-    let border_width = u16::from_le_bytes([data[16], data[17]]);
-    let class = u16::from_le_bytes([data[18], data[19]]);
-    let visual = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
-    let value_mask = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+    let sequence = request_sequence(header);
+    let wid = rd_u32(data, 0);
+    let parent = rd_u32(data, 4);
+    let x = rd_i16(data, 8);
+    let y = rd_i16(data, 10);
+    let width = rd_u16(data, 12);
+    let height = rd_u16(data, 14);
+    let border_width = rd_u16(data, 16);
+    let class = rd_u16(data, 18);
+    let visual = rd_u32(data, 20);
+    let value_mask = rd_u32(data, 24);
+    let attrs = WindowAttributes::parse(value_mask, &data[28..]);
 
     log::debug!(
-        "CreateWindow: wid=0x{:x}, parent=0x{:x}, {}x{} at ({},{})",
+        "CreateWindow: wid=0x{:x}, parent=0x{:x}, {}x{} at ({},{}), attrs={:?}",
         wid,
         parent,
         width,
         height,
         x,
-        y
-    );
-
-    // Parse value list - must iterate through all bits in order
-    // CreateWindow value-mask bits:
-    // 0: background-pixmap, 1: background-pixel, 2: border-pixmap, 3: border-pixel,
-    // 4: bit-gravity, 5: win-gravity, 6: backing-store, 7: backing-planes,
-    // 8: backing-pixel, 9: override-redirect, 10: save-under, 11: event-mask,
-    // 12: do-not-propagate-mask, 13: colormap, 14: cursor
-    let mut background_pixel = None;
-    let mut event_mask = 0u32;
-    let mut offset = 28;
-
-    // Helper to read u32 and advance offset
-    let read_u32 = |off: &mut usize| -> Option<u32> {
-        if *off + 4 <= data.len() {
-            let val =
-                u32::from_le_bytes([data[*off], data[*off + 1], data[*off + 2], data[*off + 3]]);
-            *off += 4;
-            Some(val)
-        } else {
-            None
-        }
-    };
-
-    // Bit 0: background-pixmap
-    if value_mask & 0x00000001 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 1: background-pixel
-    if value_mask & 0x00000002 != 0 {
-        background_pixel = read_u32(&mut offset);
-    }
-    // Bit 2: border-pixmap
-    if value_mask & 0x00000004 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 3: border-pixel
-    if value_mask & 0x00000008 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 4: bit-gravity
-    if value_mask & 0x00000010 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 5: win-gravity
-    if value_mask & 0x00000020 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 6: backing-store
-    if value_mask & 0x00000040 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 7: backing-planes
-    if value_mask & 0x00000080 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 8: backing-pixel
-    if value_mask & 0x00000100 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 9: override-redirect
-    if value_mask & 0x00000200 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 10: save-under
-    if value_mask & 0x00000400 != 0 {
-        read_u32(&mut offset); // Skip
-    }
-    // Bit 11: event-mask
-    if value_mask & 0x00000800 != 0 {
-        event_mask = read_u32(&mut offset).unwrap_or(0);
-    }
-
-    log::debug!(
-        "CreateWindow value_mask=0x{:x}, event_mask=0x{:x}",
-        value_mask,
-        event_mask
+        y,
+        attrs
     );
 
     let window_class = match class {
         0 => WindowClass::CopyFromParent,
         1 => WindowClass::InputOutput,
         2 => WindowClass::InputOnly,
-        _ => WindowClass::InputOutput,
+        _ => return send_x_error(stream, error_code::BAD_VALUE, sequence, class as u32, 1),
     };
 
     let mut server = server.lock().unwrap();
+    if !server.window_exists(Window::new(parent)) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, parent, 1);
+    }
+    if server.window_exists(Window::new(wid)) {
+        return send_x_error(stream, 14, sequence, wid, 1); // BadIDChoice
+    }
+    if server.window_limit_reached(client_id) {
+        return send_x_error(stream, error_code::BAD_ALLOC, sequence, 0, 1);
+    }
     server.create_window(
-        crate::protocol::Window::new(wid),
-        crate::protocol::Window::new(parent),
+        client_id,
+        Window::new(wid),
+        Window::new(parent),
         x,
         y,
         width,
@@ -707,9 +705,9 @@ fn handle_create_window<S: Write>(
         border_width,
         window_class,
         crate::protocol::VisualID::new(visual),
-        background_pixel,
-        event_mask,
+        &attrs,
     )?;
+    server.track_window(client_id, wid);
 
     Ok(())
 }
@@ -719,58 +717,23 @@ fn handle_map_window<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse MapWindow request: window(4)
     if data.len() < 4 {
         log::warn!("MapWindow request too short");
         return Ok(());
     }
-
-    let window_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let window_id = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     log::debug!("MapWindow: window=0x{:x}, seq={}", window_id, sequence);
 
     let window = crate::protocol::Window::new(window_id);
-
-    // Get window info before mapping (need dimensions for Expose event)
-    let (width, height, event_mask) = {
-        let server = server.lock().unwrap();
-        if let Some(info) = server.get_window_info(window) {
-            (info.width, info.height, info.event_mask)
-        } else {
-            // Default to reasonable size if not found
-            (100, 100, 0)
-        }
-    };
-
-    // Map the window
-    {
-        let mut server = server.lock().unwrap();
-        server.map_window(window)?;
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(window) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window_id, 8);
     }
-
-    // Send Expose event if client requested ExposureMask (0x8000 = bit 15)
-    const EXPOSURE_MASK: u32 = 0x8000;
-    if event_mask & EXPOSURE_MASK != 0 {
-        let encoder =
-            crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-        let expose_event = encoder.encode_expose_event(
-            sequence, // Use current sequence number
-            window, 0,      // x - expose entire window
-            0,      // y
-            width,  // width
-            height, // height
-            0,      // count - no more Expose events following
-        );
-        stream.write_all(&expose_event)?;
-        log::debug!(
-            "Sent Expose event for window 0x{:x} ({}x{})",
-            window_id,
-            width,
-            height
-        );
-    }
-
+    // MapNotify / Expose events are queued for the selecting clients
+    server.map_window(window, client_id)?;
     Ok(())
 }
 
@@ -779,126 +742,97 @@ fn handle_map_subwindows<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse MapSubwindows request: window(4)
     if data.len() < 4 {
         log::warn!("MapSubwindows request too short");
         return Ok(());
     }
-
-    let parent_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let parent_id = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     log::debug!("MapSubwindows: parent=0x{:x}, seq={}", parent_id, sequence);
 
     let parent = crate::protocol::Window::new(parent_id);
-
-    // Get all children and their info
-    let children_info: Vec<(crate::protocol::Window, u16, u16, u32)> = {
-        let server = server.lock().unwrap();
-        server
-            .get_children(parent)
-            .iter()
-            .filter_map(|&child| {
-                server
-                    .get_window_info(child)
-                    .map(|info| (child, info.width, info.height, info.event_mask))
-            })
-            .collect()
-    };
-
-    // Map each child window and send Expose events if needed
-    for (child, width, height, event_mask) in children_info {
-        // Map the child window
-        {
-            let mut server = server.lock().unwrap();
-            server.map_window(child)?;
-        }
-
-        // Send Expose event if child requested ExposureMask (0x8000 = bit 15)
-        const EXPOSURE_MASK: u32 = 0x8000;
-        if event_mask & EXPOSURE_MASK != 0 {
-            let encoder = crate::protocol::encoder::ProtocolEncoder::new(
-                crate::protocol::ByteOrder::LSBFirst,
-            );
-            let expose_event = encoder.encode_expose_event(
-                sequence, child, 0,      // x - expose entire window
-                0,      // y
-                width,  // width
-                height, // height
-                0,      // count - no more Expose events following
-            );
-            stream.write_all(&expose_event)?;
-            log::debug!(
-                "Sent Expose event for child window 0x{:x} ({}x{})",
-                child.id().get(),
-                width,
-                height
-            );
-        }
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(parent) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, parent_id, 9);
     }
-
+    server.map_subwindows(parent, client_id)?;
     Ok(())
 }
 
 fn handle_unmap_window<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse UnmapWindow request: window(4)
     if data.len() < 4 {
         log::warn!("UnmapWindow request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window = rd_u32(data, 0);
     log::debug!("UnmapWindow: window=0x{:x}", window);
 
     let mut server = server.lock().unwrap();
-    server.unmap_window(crate::protocol::Window::new(window))?;
-
+    let w = crate::protocol::Window::new(window);
+    if !server.window_exists(w) {
+        return send_x_error(
+            stream,
+            error_code::BAD_WINDOW,
+            request_sequence(header),
+            window,
+            10,
+        );
+    }
+    server.unmap_window(w)?;
     Ok(())
 }
 
 fn handle_destroy_window<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse DestroyWindow request: window(4)
     if data.len() < 4 {
         log::warn!("DestroyWindow request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window = rd_u32(data, 0);
     log::debug!("DestroyWindow: window=0x{:x}", window);
 
     let mut server = server.lock().unwrap();
-    server.destroy_window(crate::protocol::Window::new(window))?;
-
+    let w = crate::protocol::Window::new(window);
+    if !server.window_exists(w) {
+        return send_x_error(
+            stream,
+            error_code::BAD_WINDOW,
+            request_sequence(header),
+            window,
+            4,
+        );
+    }
+    server.destroy_window(w)?;
     Ok(())
 }
 
 fn handle_reparent_window<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ReparentWindow request: window(4), parent(4), x(2), y(2)
     if data.len() < 12 {
         log::warn!("ReparentWindow request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let parent = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let x = i16::from_le_bytes([data[8], data[9]]);
-    let y = i16::from_le_bytes([data[10], data[11]]);
-
+    let window = rd_u32(data, 0);
+    let parent = rd_u32(data, 4);
+    let x = rd_i16(data, 8);
+    let y = rd_i16(data, 10);
+    let sequence = request_sequence(header);
     log::debug!(
         "ReparentWindow: window=0x{:x}, parent=0x{:x}, x={}, y={}",
         window,
@@ -907,86 +841,78 @@ fn handle_reparent_window<S: Write>(
         y
     );
 
+    let w = crate::protocol::Window::new(window);
+    let p = crate::protocol::Window::new(parent);
     let mut server = server.lock().unwrap();
-    server.reparent_window(
-        crate::protocol::Window::new(window),
-        crate::protocol::Window::new(parent),
-        x,
-        y,
-    )?;
-
+    if !server.window_exists(w) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window, 7);
+    }
+    if !server.window_exists(p) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, parent, 7);
+    }
+    if w == server.root_window() || p == w || server.is_inferior(w, p) {
+        return send_x_error(stream, error_code::BAD_MATCH, sequence, 0, 7);
+    }
+    server.reparent_window(w, p, x, y, client_id)?;
     Ok(())
 }
 
 fn handle_destroy_subwindows<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse DestroySubwindows request: window(4)
     if data.len() < 4 {
         log::warn!("DestroySubwindows request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window = rd_u32(data, 0);
     log::debug!("DestroySubwindows: window=0x{:x}", window);
 
-    // Find all child windows
-    let children: Vec<_> = {
-        let server_guard = server.lock().unwrap();
-        let parent = crate::protocol::Window::new(window);
-        server_guard
-            .window_info
-            .iter()
-            .filter(|(_, info)| info.parent == parent)
-            .map(|(w, _)| *w)
-            .collect()
-    };
-
-    // Destroy each child
-    for child in children {
-        let mut server_guard = server.lock().unwrap();
-        let _ = server_guard.destroy_window(child);
+    let parent = crate::protocol::Window::new(window);
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(parent) {
+        return send_x_error(
+            stream,
+            error_code::BAD_WINDOW,
+            request_sequence(header),
+            window,
+            5,
+        );
     }
-
+    // Children are destroyed in bottom-to-top stacking order
+    for child in server.get_children(parent) {
+        server.destroy_window(child)?;
+    }
     Ok(())
 }
 
 fn handle_unmap_subwindows<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse UnmapSubwindows request: window(4)
     if data.len() < 4 {
         log::warn!("UnmapSubwindows request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window = rd_u32(data, 0);
     log::debug!("UnmapSubwindows: window=0x{:x}", window);
 
-    // Find all child windows
-    let children: Vec<_> = {
-        let server_guard = server.lock().unwrap();
-        let parent = crate::protocol::Window::new(window);
-        server_guard
-            .window_info
-            .iter()
-            .filter(|(_, info)| info.parent == parent)
-            .map(|(w, _)| *w)
-            .collect()
-    };
-
-    // Unmap each child
-    for child in children {
-        let mut server_guard = server.lock().unwrap();
-        let _ = server_guard.unmap_window(child);
+    let parent = crate::protocol::Window::new(window);
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(parent) {
+        return send_x_error(
+            stream,
+            error_code::BAD_WINDOW,
+            request_sequence(header),
+            window,
+            11,
+        );
     }
-
+    server.unmap_subwindows(parent)?;
     Ok(())
 }
 
@@ -1051,64 +977,54 @@ fn handle_circulate_window<S: Write>(
 }
 
 fn handle_configure_window<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ConfigureWindow request: window(4), value-mask(2), pad(2), values(...)
-    if data.len() < 4 {
+    // Format: window(4), value-mask(2), pad(2), values(...)
+    if data.len() < 8 {
         log::warn!("ConfigureWindow request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let _unused = header[1]; // mask is sometimes in header but we use data
-
-    // ConfigureWindow has mask in data
-    let value_mask = if data.len() >= 6 {
-        u16::from_le_bytes([data[4], data[5]])
-    } else {
-        0
-    };
-
+    let window = rd_u32(data, 0);
+    let value_mask = rd_u16(data, 4);
+    let changes = WindowChanges::parse(value_mask, &data[8..]);
+    let sequence = request_sequence(header);
     log::debug!(
-        "ConfigureWindow: window=0x{:x}, mask=0x{:x}",
+        "ConfigureWindow: window=0x{:x}, mask=0x{:x}, changes={:?}",
         window,
-        value_mask
+        value_mask,
+        changes
     );
 
-    // Parse values based on mask
-    let mut offset = 8; // Skip window(4), mask(2), pad(2)
-    let mut x: Option<i16> = None;
-    let mut y: Option<i16> = None;
-    let mut width: Option<u16> = None;
-    let mut height: Option<u16> = None;
-
-    // Bit 0: x
-    if value_mask & 0x0001 != 0 && offset + 4 <= data.len() {
-        x = Some(i16::from_le_bytes([data[offset], data[offset + 1]]));
-        offset += 4; // Values are padded to 4 bytes
-    }
-    // Bit 1: y
-    if value_mask & 0x0002 != 0 && offset + 4 <= data.len() {
-        y = Some(i16::from_le_bytes([data[offset], data[offset + 1]]));
-        offset += 4;
-    }
-    // Bit 2: width
-    if value_mask & 0x0004 != 0 && offset + 4 <= data.len() {
-        width = Some(u16::from_le_bytes([data[offset], data[offset + 1]]));
-        offset += 4;
-    }
-    // Bit 3: height
-    if value_mask & 0x0008 != 0 && offset + 4 <= data.len() {
-        height = Some(u16::from_le_bytes([data[offset], data[offset + 1]]));
-        // offset += 4;
-    }
-
+    let w = crate::protocol::Window::new(window);
     let mut server = server.lock().unwrap();
-    server.configure_window(crate::protocol::Window::new(window), x, y, width, height)?;
-
+    if !server.window_exists(w) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window, 12);
+    }
+    if let Some(sibling) = changes.sibling {
+        if !server.window_exists(sibling) {
+            return send_x_error(
+                stream,
+                error_code::BAD_WINDOW,
+                sequence,
+                sibling.id().get(),
+                12,
+            );
+        }
+        if changes.stack_mode.is_none()
+            || sibling == w
+            || server.parent_of(sibling) != server.parent_of(w)
+        {
+            return send_x_error(stream, error_code::BAD_MATCH, sequence, 0, 12);
+        }
+    }
+    if changes.width == Some(0) || changes.height == Some(0) {
+        return send_x_error(stream, error_code::BAD_VALUE, sequence, 0, 12);
+    }
+    server.configure_window(w, &changes, client_id)?;
     Ok(())
 }
 
@@ -2204,118 +2120,39 @@ fn handle_list_extensions<S: Write>(
 }
 
 fn handle_change_window_attributes<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ChangeWindowAttributes request
     // Format: window(4), value-mask(4), value-list(...)
     if data.len() < 8 {
         log::warn!("ChangeWindowAttributes request too short");
         return Ok(());
     }
-
-    let window_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let value_mask = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-
+    let window_id = rd_u32(data, 0);
+    let value_mask = rd_u32(data, 4);
+    let attrs = WindowAttributes::parse(value_mask, &data[8..]);
+    let sequence = request_sequence(header);
     log::debug!(
-        "ChangeWindowAttributes: window=0x{:x}, value_mask=0x{:x}",
+        "ChangeWindowAttributes: window=0x{:x}, value_mask=0x{:x}, attrs={:?}",
         window_id,
-        value_mask
+        value_mask,
+        attrs
     );
 
-    // Parse value list - values appear in bit order
-    // Window attribute bits:
-    // 0: background-pixmap, 1: background-pixel, 2: border-pixmap, 3: border-pixel,
-    // 4: bit-gravity, 5: win-gravity, 6: backing-store, 7: backing-planes,
-    // 8: backing-pixel, 9: override-redirect, 10: save-under, 11: event-mask,
-    // 12: do-not-propagate-mask, 13: colormap, 14: cursor
-    let mut event_mask = None;
-    let mut cursor = None;
-    let mut offset = 8;
-
-    // Helper to read u32 and advance offset
-    let read_u32 = |data: &[u8], off: &mut usize| -> Option<u32> {
-        if *off + 4 <= data.len() {
-            let val =
-                u32::from_le_bytes([data[*off], data[*off + 1], data[*off + 2], data[*off + 3]]);
-            *off += 4;
-            Some(val)
-        } else {
-            None
-        }
-    };
-
-    // Bit 0: background-pixmap
-    if value_mask & 0x00000001 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 1: background-pixel
-    if value_mask & 0x00000002 != 0 {
-        read_u32(data, &mut offset); // Skip (could be used for background)
-    }
-    // Bit 2: border-pixmap
-    if value_mask & 0x00000004 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 3: border-pixel
-    if value_mask & 0x00000008 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 4: bit-gravity
-    if value_mask & 0x00000010 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 5: win-gravity
-    if value_mask & 0x00000020 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 6: backing-store
-    if value_mask & 0x00000040 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 7: backing-planes
-    if value_mask & 0x00000080 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 8: backing-pixel
-    if value_mask & 0x00000100 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 9: override-redirect
-    if value_mask & 0x00000200 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 10: save-under
-    if value_mask & 0x00000400 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 11: event-mask
-    if value_mask & 0x00000800 != 0 {
-        event_mask = read_u32(data, &mut offset);
-    }
-    // Bit 12: do-not-propagate-mask
-    if value_mask & 0x00001000 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 13: colormap
-    if value_mask & 0x00002000 != 0 {
-        read_u32(data, &mut offset); // Skip
-    }
-    // Bit 14: cursor
-    if value_mask & 0x00004000 != 0 {
-        cursor = read_u32(data, &mut offset);
-    }
-
     let window = crate::protocol::Window::new(window_id);
-
-    // Apply the changes
-    {
-        let mut server = server.lock().unwrap();
-        server.change_window_attributes(window, event_mask, cursor)?;
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(window) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window_id, 2);
     }
-
+    if let Some(mask) = attrs.event_mask {
+        if !server.check_event_mask_access(window, client_id, mask) {
+            return send_x_error(stream, error_code::BAD_ACCESS, sequence, 0, 2);
+        }
+    }
+    server.apply_window_attributes(window, client_id, &attrs)?;
     Ok(())
 }
 
@@ -2324,44 +2161,51 @@ fn handle_get_window_attributes<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GetWindowAttributes request: window(4)
+    use crate::protocol::types::BackingStore;
+
     if data.len() < 4 {
         log::warn!("GetWindowAttributes request too short");
         return Ok(());
     }
-
-    let window_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window_id = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     log::debug!("GetWindowAttributes: window=0x{:x}", window_id);
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let window = crate::protocol::Window::new(window_id);
+    let server = server.lock().unwrap();
+    let Some(info) = server.get_window_info(window) else {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window_id, 3);
+    };
+    let backing_store = match info.backing_store {
+        1 => BackingStore::WhenMapped,
+        2 => BackingStore::Always,
+        _ => BackingStore::NotUseful,
+    };
+    let your_event_mask = info.client_masks.get(&client_id).copied().unwrap_or(0);
 
-    let _server = server.lock().unwrap();
-
-    // Return default attributes for the window
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
     let reply = encoder.encode_get_window_attributes_reply(
         sequence,
-        crate::protocol::types::VisualID::new(0x21), // Default visual
-        crate::protocol::types::WindowClass::InputOutput,
-        0, // bit_gravity: Forget
-        crate::protocol::types::BackingStore::NotUseful,
+        server.get_screen_info().root_visual,
+        info.class,
+        info.bit_gravity,
+        info.win_gravity,
+        backing_store,
         0xFFFFFFFF, // backing_planes
         0,          // backing_pixel
-        false,      // save_under
-        true,       // map_is_installed
-        crate::protocol::types::MapState::Viewable,
-        false,                                       // override_redirect
-        crate::protocol::types::Colormap::new(0x20), // Default colormap
-        0xFFFFFFFF,                                  // all_event_masks
-        0xFFFFFFFF,                                  // your_event_mask
-        0,                                           // do_not_propagate_mask
+        info.save_under,
+        true, // map_is_installed (single TrueColor colormap)
+        server.map_state(window),
+        info.override_redirect,
+        crate::protocol::types::Colormap::new(info.colormap),
+        info.event_mask,
+        your_event_mask,
+        info.do_not_propagate_mask as u16,
     );
-
     stream.write_all(&reply)?;
-
     Ok(())
 }
 
@@ -2824,32 +2668,28 @@ fn handle_get_atom_name<S: Write>(
 }
 
 fn handle_change_property<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ChangeProperty request: mode(1 in header), window(4), property(4), type(4), format(1), pad(3), data_length(4), data(n)
+    // Format: mode(header), window(4), property(4), type(4), format(1), pad(3),
+    // data_length(4), data(n)
     if data.len() < 20 {
         log::warn!("ChangeProperty request too short");
         return Ok(());
     }
-
     let mode = header[1];
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let property = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let type_ = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+    let window = rd_u32(data, 0);
+    let property = rd_u32(data, 4);
+    let type_ = rd_u32(data, 8);
     let format = data[12];
-    let data_length = u32::from_le_bytes([data[16], data[17], data[18], data[19]]) as usize;
-
-    // Calculate actual byte length based on format
+    let data_length = rd_u32(data, 16) as usize;
     let byte_length = match format {
-        8 => data_length,
         16 => data_length * 2,
         32 => data_length * 4,
         _ => data_length,
     };
-
     let prop_data_end = (20 + byte_length).min(data.len());
     let prop_data = data[20..prop_data_end].to_vec();
 
@@ -2864,47 +2704,54 @@ fn handle_change_property<S: Write>(
     );
 
     let mut server = server.lock().unwrap();
-    server.change_property(
+    if let Err(code) = server.change_property(
         crate::protocol::Window::new(window),
         crate::protocol::Atom::new(property),
         crate::protocol::Atom::new(type_),
         format,
         mode,
         prop_data,
-    );
-
-    // No reply for ChangeProperty
+    ) {
+        let bad = if code == error_code::BAD_WINDOW {
+            window
+        } else {
+            0
+        };
+        return send_x_error(stream, code, request_sequence(header), bad, 18);
+    }
     Ok(())
 }
 
 fn handle_delete_property<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse DeleteProperty request: window(4), property(4)
     if data.len() < 8 {
         log::warn!("DeleteProperty request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let property = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-
+    let window = rd_u32(data, 0);
+    let property = rd_u32(data, 4);
     log::debug!(
         "DeleteProperty: window=0x{:x}, property=0x{:x}",
         window,
         property
     );
 
+    let w = crate::protocol::Window::new(window);
     let mut server = server.lock().unwrap();
-    server.delete_property(
-        crate::protocol::Window::new(window),
-        crate::protocol::Atom::new(property),
-    );
-
-    // No reply for DeleteProperty
+    if !server.window_exists(w) {
+        return send_x_error(
+            stream,
+            error_code::BAD_WINDOW,
+            request_sequence(header),
+            window,
+            19,
+        );
+    }
+    server.delete_property(w, crate::protocol::Atom::new(property));
     Ok(())
 }
 
@@ -2914,58 +2761,60 @@ fn handle_get_property<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GetProperty request: delete(1 in header), window(4), property(4), type(4), long_offset(4), long_length(4)
+    // Format: delete(header), window(4), property(4), type(4), long_offset(4), long_length(4)
     if data.len() < 20 {
         log::warn!("GetProperty request too short");
         return Ok(());
     }
-
     let delete = header[1] != 0;
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let property = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let type_ = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-    let long_offset = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
-    let long_length = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-
+    let window = rd_u32(data, 0);
+    let property = rd_u32(data, 4);
+    let type_ = rd_u32(data, 8);
+    let long_offset = rd_u32(data, 12);
+    let long_length = rd_u32(data, 16);
+    let sequence = request_sequence(header);
     log::debug!(
-        "GetProperty: window=0x{:x}, property=0x{:x}, type=0x{:x}, delete={}",
+        "GetProperty: window=0x{:x}, property=0x{:x}, type=0x{:x}, offset={}, length={}, delete={}",
         window,
         property,
         type_,
+        long_offset,
+        long_length,
         delete
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    let server = server.lock().unwrap();
-
-    // Get property value
-    let (format, prop_type, value) = if let Some(prop) = server.get_property(
+    let mut server = server.lock().unwrap();
+    match server.get_property_request(
         crate::protocol::Window::new(window),
         crate::protocol::Atom::new(property),
-        if type_ == 0 {
-            None
-        } else {
-            Some(crate::protocol::Atom::new(type_))
-        },
+        crate::protocol::Atom::new(type_),
         long_offset,
         long_length,
         delete,
     ) {
-        (prop.format, prop.type_, prop.data.clone())
-    } else {
-        (0, crate::protocol::Atom::new(0), Vec::new())
-    };
-
-    // Encode and send reply
-    let encoder =
-        crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-    let reply = encoder.encode_get_property_reply(sequence, format, prop_type, 0, &value);
-
-    stream.write_all(&reply)?;
-
-    Ok(())
+        Ok(reply) => {
+            let encoder = crate::protocol::encoder::ProtocolEncoder::new(
+                crate::protocol::ByteOrder::LSBFirst,
+            );
+            let bytes = encoder.encode_get_property_reply(
+                sequence,
+                reply.format,
+                reply.type_,
+                reply.bytes_after,
+                &reply.data,
+            );
+            stream.write_all(&bytes)?;
+            Ok(())
+        }
+        Err(code) => {
+            let bad = if code == error_code::BAD_WINDOW {
+                window
+            } else {
+                long_offset
+            };
+            send_x_error(stream, code, sequence, bad, 20)
+        }
+    }
 }
 
 fn handle_list_properties<S: Write>(
@@ -3010,21 +2859,20 @@ fn handle_list_properties<S: Write>(
 }
 
 fn handle_set_selection_owner<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse SetSelectionOwner request: owner(4), selection(4), time(4)
+    // Format: owner(4), selection(4), time(4)
     if data.len() < 12 {
         log::warn!("SetSelectionOwner request too short");
         return Ok(());
     }
-
-    let owner = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let selection = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let time = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-
+    let owner = rd_u32(data, 0);
+    let selection = rd_u32(data, 4);
+    let time = rd_u32(data, 8);
     log::debug!(
         "SetSelectionOwner: owner=0x{:x}, selection=0x{:x}, time={}",
         owner,
@@ -3033,13 +2881,14 @@ fn handle_set_selection_owner<S: Write>(
     );
 
     let mut server = server.lock().unwrap();
-    server.set_selection_owner(
-        crate::protocol::Atom::new(selection),
+    if let Err(code) = server.set_selection_owner(
+        client_id,
         crate::protocol::Window::new(owner),
+        crate::protocol::Atom::new(selection),
         time,
-    );
-
-    // No reply for SetSelectionOwner
+    ) {
+        return send_x_error(stream, code, request_sequence(header), owner, 22);
+    }
     Ok(())
 }
 
@@ -3077,23 +2926,22 @@ fn handle_get_selection_owner<S: Write>(
 }
 
 fn handle_convert_selection<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ConvertSelection request: requestor(4), selection(4), target(4), property(4), time(4)
+    // Format: requestor(4), selection(4), target(4), property(4), time(4)
     if data.len() < 20 {
         log::warn!("ConvertSelection request too short");
         return Ok(());
     }
-
-    let requestor = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let selection = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let target = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-    let property = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
-    let time = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-
+    let requestor = rd_u32(data, 0);
+    let selection = rd_u32(data, 4);
+    let target = rd_u32(data, 8);
+    let property = rd_u32(data, 12);
+    let time = rd_u32(data, 16);
     log::debug!(
         "ConvertSelection: requestor=0x{:x}, selection=0x{:x}, target=0x{:x}, property=0x{:x}, time={}",
         requestor,
@@ -3103,80 +2951,102 @@ fn handle_convert_selection<S: Write>(
         time
     );
 
-    // ConvertSelection has no reply - the selection owner should send a SelectionNotify event
-    // For now, we just log the request without sending events
-    // A full implementation would notify the selection owner and have it respond
-
+    // The owner receives SelectionRequest; without an owner the requestor
+    // gets SelectionNotify with property None.
+    let mut server = server.lock().unwrap();
+    if let Err(code) = server.convert_selection(
+        client_id,
+        crate::protocol::Window::new(requestor),
+        crate::protocol::Atom::new(selection),
+        crate::protocol::Atom::new(target),
+        crate::protocol::Atom::new(property),
+        time,
+    ) {
+        return send_x_error(stream, code, request_sequence(header), requestor, 24);
+    }
     Ok(())
 }
 
 fn handle_send_event<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse SendEvent request: propagate(1 in header), destination(4), event-mask(4), event(32)
+    // Format: propagate(header), destination(4), event-mask(4), event(32)
     if data.len() < 40 {
         log::warn!("SendEvent request too short");
         return Ok(());
     }
-
     let propagate = header[1] != 0;
-    let destination = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let event_mask = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let event_code = data[8];
-
+    let destination = rd_u32(data, 0);
+    let event_mask = rd_u32(data, 4);
+    let mut event = [0u8; 32];
+    event.copy_from_slice(&data[8..40]);
     log::debug!(
         "SendEvent: propagate={}, destination=0x{:x}, event_mask=0x{:x}, event_code={}",
         propagate,
         destination,
         event_mask,
-        event_code
+        event[0]
     );
 
-    // For now, we just acknowledge the request without actually sending the event
-    // A full implementation would forward the event to the destination window's client
-    // This is commonly used for clipboard/selection protocols (SelectionNotify, etc.)
-
+    let mut server = server.lock().unwrap();
+    if let Err(code) = server.send_event(client_id, propagate, destination, event_mask, event) {
+        let bad = if code == error_code::BAD_WINDOW {
+            destination
+        } else {
+            event[0] as u32
+        };
+        return send_x_error(stream, code, request_sequence(header), bad, 25);
+    }
     Ok(())
 }
 
 fn handle_set_input_focus<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse SetInputFocus request: revert_to(1 in header), focus(4), time(4)
+    // Format: revert_to(header), focus(4), time(4)
     if data.len() < 8 {
         log::warn!("SetInputFocus request too short");
         return Ok(());
     }
-
     let revert_to = header[1];
-    let focus = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let time = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-
+    let focus = rd_u32(data, 0);
+    let time = rd_u32(data, 4);
+    let sequence = request_sequence(header);
     log::debug!(
         "SetInputFocus: focus=0x{:x}, revert_to={}, time={}",
         focus,
         revert_to,
         time
     );
+    if revert_to > 2 {
+        return send_x_error(
+            stream,
+            error_code::BAD_VALUE,
+            sequence,
+            revert_to as u32,
+            42,
+        );
+    }
 
     let mut server = server.lock().unwrap();
-    // Handle special focus values:
-    // 0 = None (discard keyboard events)
-    // 1 = PointerRoot (focus follows pointer)
-    let focus_window = match focus {
-        0 => crate::protocol::Window::NONE,
-        1 => crate::protocol::Window::new(1), // PointerRoot → use root
-        _ => crate::protocol::Window::new(focus),
-    };
+    // 0 = None, 1 = PointerRoot; anything else must be a viewable window
+    let focus_window = crate::protocol::Window::new(focus);
+    if focus > 1 {
+        if !server.window_exists(focus_window) {
+            return send_x_error(stream, error_code::BAD_WINDOW, sequence, focus, 42);
+        }
+        if !server.is_viewable(focus_window) {
+            return send_x_error(stream, error_code::BAD_MATCH, sequence, 0, 42);
+        }
+    }
     server.set_input_focus(focus_window, revert_to);
-
-    // No reply for SetInputFocus
     Ok(())
 }
 
@@ -3351,61 +3221,37 @@ fn handle_query_pointer<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse QueryPointer request: window(4)
     if data.len() < 4 {
         log::warn!("QueryPointer request too short");
         return Ok(());
     }
-
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let window = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     log::debug!("QueryPointer: window=0x{:x}", window);
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
     let server = server.lock().unwrap();
-    let root = server.root_window();
-    let (pointer_x, pointer_y, pointer_window) = server.get_pointer_position();
-
-    // Compute window-local coordinates
     let win = crate::protocol::Window::new(window);
-    let (win_x, win_y) = if win == root {
-        (pointer_x, pointer_y)
-    } else {
-        // Translate root coords to window-local coords
-        let (_, _, child) = server.translate_coordinates(root, win, pointer_x, pointer_y);
-        let _ = child;
-        let (dx, dy, _) = server.translate_coordinates(root, win, pointer_x, pointer_y);
-        (dx, dy)
-    };
-
-    // Find child of queried window that contains the pointer
-    let child = if pointer_window == win {
-        crate::protocol::Window::NONE
-    } else {
-        // Check if pointer_window is a child of the queried window
-        server
-            .get_children(win)
-            .into_iter()
-            .find(|&c| c == pointer_window)
-            .unwrap_or(crate::protocol::Window::NONE)
-    };
+    if !server.window_exists(win) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window, 38);
+    }
+    let root = server.root_window();
+    let (pointer_x, pointer_y, _) = server.get_pointer_position();
+    let (win_x, win_y, child) = server.translate_coordinates(root, win, pointer_x, pointer_y);
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
     let reply = encoder.encode_query_pointer_reply(
-        sequence, true,      // same_screen
-        root,      // root
-        child,     // child
-        pointer_x, // root_x
-        pointer_y, // root_y
-        win_x,     // win_x
-        win_y,     // win_y
-        0,         // mask (no buttons pressed)
+        sequence,
+        true,
+        root,
+        child,
+        pointer_x,
+        pointer_y,
+        win_x,
+        win_y,
+        server.pointer_state(),
     );
-
     stream.write_all(&reply)?;
-
     Ok(())
 }
 
@@ -3454,17 +3300,16 @@ fn handle_translate_coordinates<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse TranslateCoordinates request: src_window(4), dst_window(4), src_x(2), src_y(2)
+    // Format: src_window(4), dst_window(4), src_x(2), src_y(2)
     if data.len() < 12 {
         log::warn!("TranslateCoordinates request too short");
         return Ok(());
     }
-
-    let src_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let dst_window = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let src_x = i16::from_le_bytes([data[8], data[9]]);
-    let src_y = i16::from_le_bytes([data[10], data[11]]);
-
+    let src_window = rd_u32(data, 0);
+    let dst_window = rd_u32(data, 4);
+    let src_x = rd_i16(data, 8);
+    let src_y = rd_i16(data, 10);
+    let sequence = request_sequence(header);
     log::debug!(
         "TranslateCoordinates: src=0x{:x}, dst=0x{:x}, ({},{})",
         src_window,
@@ -3473,26 +3318,20 @@ fn handle_translate_coordinates<S: Write>(
         src_y
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
     let server = server.lock().unwrap();
-
     let src_win = crate::protocol::Window::new(src_window);
     let dst_win = crate::protocol::Window::new(dst_window);
+    for (w, id) in [(src_win, src_window), (dst_win, dst_window)] {
+        if !server.window_exists(w) {
+            return send_x_error(stream, error_code::BAD_WINDOW, sequence, id, 40);
+        }
+    }
     let (dst_x, dst_y, child) = server.translate_coordinates(src_win, dst_win, src_x, src_y);
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-    let reply = encoder.encode_translate_coordinates_reply(
-        sequence, true,  // same_screen
-        child, // child
-        dst_x, // dst_x
-        dst_y, // dst_y
-    );
-
+    let reply = encoder.encode_translate_coordinates_reply(sequence, true, child, dst_x, dst_y);
     stream.write_all(&reply)?;
-
     Ok(())
 }
 
@@ -3523,18 +3362,22 @@ fn handle_grab_pointer<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GrabPointer request
+    // Format: owner_events(header), grab_window(4), event_mask(2),
+    // pointer_mode(1), keyboard_mode(1), confine_to(4), cursor(4), time(4)
     if data.len() < 20 {
         log::warn!("GrabPointer request too short");
         return Ok(());
     }
-
     let owner_events = header[1] != 0;
-    let grab_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let event_mask = u16::from_le_bytes([data[4], data[5]]);
-
+    let grab_window = rd_u32(data, 0);
+    let event_mask = rd_u16(data, 4) as u32;
+    let confine_to = rd_u32(data, 8);
+    let cursor = rd_u32(data, 12);
+    let time = rd_u32(data, 16);
+    let sequence = request_sequence(header);
     log::debug!(
         "GrabPointer: window=0x{:x}, owner_events={}, event_mask=0x{:x}",
         grab_window,
@@ -3542,16 +3385,24 @@ fn handle_grab_pointer<S: Write>(
         event_mask
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    // Return Success (0)
+    let mut server = server.lock().unwrap();
+    for id in [grab_window, confine_to] {
+        if id != 0 && !server.window_exists(crate::protocol::Window::new(id)) {
+            return send_x_error(stream, error_code::BAD_WINDOW, sequence, id, 26);
+        }
+    }
+    let status = server.grab_pointer(
+        client_id,
+        crate::protocol::Window::new(grab_window),
+        owner_events,
+        event_mask,
+        crate::protocol::Window::new(confine_to),
+        cursor,
+        time,
+    );
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-    let reply = encoder.encode_grab_pointer_reply(sequence, 0); // Success
-
-    stream.write_all(&reply)?;
-
+    stream.write_all(&encoder.encode_grab_pointer_reply(sequence, status))?;
     Ok(())
 }
 
@@ -3559,38 +3410,46 @@ fn handle_ungrab_pointer<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse UngrabPointer request: time(4)
-    let time = if data.len() >= 4 {
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-    } else {
-        0
-    };
-
+    let time = if data.len() >= 4 { rd_u32(data, 0) } else { 0 };
     log::debug!("UngrabPointer: time={}", time);
-
-    // No reply for UngrabPointer
+    server.lock().unwrap().ungrab_pointer(client_id, time);
     Ok(())
 }
 
 fn handle_grab_button<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Format: owner_events(header), grab_window(4), event_mask(2),
+    // pointer_mode(1), keyboard_mode(1), confine_to(4), cursor(4),
+    // button(1), pad(1), modifiers(2)
     if data.len() < 20 {
         log::warn!("GrabButton request too short");
         return Ok(());
     }
-
-    let grab_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let button = data[10];
-
-    log::debug!("GrabButton: window=0x{:x}, button={}", grab_window, button);
-
-    // No reply for GrabButton
+    let grab = PassiveGrab {
+        client: client_id,
+        window: crate::protocol::Window::new(rd_u32(data, 0)),
+        detail: data[16],
+        modifiers: rd_u16(data, 18),
+        owner_events: header[1] != 0,
+        event_mask: rd_u16(data, 4) as u32,
+        pointer_mode: data[6],
+        keyboard_mode: data[7],
+        confine_to: crate::protocol::Window::new(rd_u32(data, 8)),
+        cursor: rd_u32(data, 12),
+    };
+    log::debug!("GrabButton: {:?}", grab);
+    let window_id = grab.window.id().get();
+    if let Err(code) = server.lock().unwrap().grab_button(grab) {
+        return send_x_error(stream, code, request_sequence(header), window_id, 28);
+    }
     Ok(())
 }
 
@@ -3598,22 +3457,28 @@ fn handle_ungrab_button<S: Write>(
     _stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Format: button(header), grab_window(4), modifiers(2)
+    if data.len() < 6 {
+        return Ok(());
+    }
     let button = header[1];
-    let grab_window = if data.len() >= 4 {
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-    } else {
-        0
-    };
-
+    let grab_window = rd_u32(data, 0);
+    let modifiers = rd_u16(data, 4);
     log::debug!(
-        "UngrabButton: button={}, window=0x{:x}",
+        "UngrabButton: button={}, window=0x{:x}, modifiers=0x{:x}",
         button,
-        grab_window
+        grab_window,
+        modifiers
     );
-
-    // No reply for UngrabButton
+    server.lock().unwrap().ungrab_button(
+        client_id,
+        crate::protocol::Window::new(grab_window),
+        button,
+        modifiers,
+    );
     Ok(())
 }
 
@@ -3621,33 +3486,33 @@ fn handle_grab_keyboard<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GrabKeyboard request
-    if data.len() < 12 {
+    // Format: owner_events(header), grab_window(4), time(4), pointer_mode(1), keyboard_mode(1)
+    if data.len() < 8 {
         log::warn!("GrabKeyboard request too short");
         return Ok(());
     }
-
     let owner_events = header[1] != 0;
-    let grab_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-
+    let grab_window = rd_u32(data, 0);
+    let time = rd_u32(data, 4);
+    let sequence = request_sequence(header);
     log::debug!(
         "GrabKeyboard: window=0x{:x}, owner_events={}",
         grab_window,
         owner_events
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    // Return Success (0)
+    let mut server = server.lock().unwrap();
+    let window = crate::protocol::Window::new(grab_window);
+    if !server.window_exists(window) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, grab_window, 31);
+    }
+    let status = server.grab_keyboard(client_id, window, owner_events, time);
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-    let reply = encoder.encode_grab_keyboard_reply(sequence, 0); // Success
-
-    stream.write_all(&reply)?;
-
+    stream.write_all(&encoder.encode_grab_keyboard_reply(sequence, status))?;
     Ok(())
 }
 
@@ -3655,110 +3520,99 @@ fn handle_ungrab_keyboard<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse UngrabKeyboard request: time(4)
-    let time = if data.len() >= 4 {
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-    } else {
-        0
-    };
-
+    let time = if data.len() >= 4 { rd_u32(data, 0) } else { 0 };
     log::debug!("UngrabKeyboard: time={}", time);
-
-    // No reply for UngrabKeyboard
+    server.lock().unwrap().ungrab_keyboard(client_id, time);
     Ok(())
 }
 
 fn handle_allow_events<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse AllowEvents request: mode(1 in header), time(4)
+    // Format: mode(header), time(4)
     let mode = header[1];
-    let time = if data.len() >= 4 {
-        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
-    } else {
-        0
-    };
-
-    let mode_str = match mode {
-        0 => "AsyncPointer",
-        1 => "SyncPointer",
-        2 => "ReplayPointer",
-        3 => "AsyncKeyboard",
-        4 => "SyncKeyboard",
-        5 => "ReplayKeyboard",
-        6 => "AsyncBoth",
-        7 => "SyncBoth",
-        _ => "Unknown",
-    };
-
-    log::debug!("AllowEvents: mode={} ({}), time={}", mode, mode_str, time);
-
-    // No reply for AllowEvents
-    // This releases frozen events from grab operations
+    let time = if data.len() >= 4 { rd_u32(data, 0) } else { 0 };
+    log::debug!("AllowEvents: mode={}, time={}", mode, time);
+    if mode > 7 {
+        return send_x_error(
+            stream,
+            error_code::BAD_VALUE,
+            request_sequence(header),
+            mode as u32,
+            35,
+        );
+    }
+    server.lock().unwrap().allow_events(client_id, mode);
     Ok(())
 }
 
 fn handle_grab_key<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GrabKey request: owner_events(1 in header), grab_window(4), modifiers(2), key(1), pointer_mode(1), keyboard_mode(1)
-    if data.len() < 8 {
+    // Format: owner_events(header), grab_window(4), modifiers(2), key(1),
+    // pointer_mode(1), keyboard_mode(1)
+    if data.len() < 9 {
         log::warn!("GrabKey request too short");
         return Ok(());
     }
-
-    let owner_events = header[1] != 0;
-    let grab_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let modifiers = u16::from_le_bytes([data[4], data[5]]);
-    let key = data[6];
-    let pointer_mode = data[7];
-    let keyboard_mode = if data.len() > 8 { data[8] } else { 0 };
-
-    log::debug!(
-        "GrabKey: owner_events={}, grab_window=0x{:x}, modifiers=0x{:x}, key={}, pointer_mode={}, keyboard_mode={}",
-        owner_events,
-        grab_window,
-        modifiers,
-        key,
-        pointer_mode,
-        keyboard_mode
-    );
-
-    // No reply for GrabKey
-    // A full implementation would register this key grab
+    let grab = PassiveGrab {
+        client: client_id,
+        window: crate::protocol::Window::new(rd_u32(data, 0)),
+        detail: data[6],
+        modifiers: rd_u16(data, 4),
+        owner_events: header[1] != 0,
+        event_mask: 0,
+        pointer_mode: data[7],
+        keyboard_mode: data[8],
+        confine_to: crate::protocol::Window::NONE,
+        cursor: 0,
+    };
+    log::debug!("GrabKey: {:?}", grab);
+    let window_id = grab.window.id().get();
+    if let Err(code) = server.lock().unwrap().grab_key(grab) {
+        return send_x_error(stream, code, request_sequence(header), window_id, 33);
+    }
     Ok(())
 }
 
 fn handle_ungrab_key<S: Write>(
     _stream: &mut S,
-    _header: &[u8],
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse UngrabKey request: key(1 in header), grab_window(4), modifiers(2)
+    // Format: key(header), grab_window(4), modifiers(2)
     if data.len() < 6 {
         log::warn!("UngrabKey request too short");
         return Ok(());
     }
-
-    let grab_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let modifiers = u16::from_le_bytes([data[4], data[5]]);
-
+    let key = header[1];
+    let grab_window = rd_u32(data, 0);
+    let modifiers = rd_u16(data, 4);
     log::debug!(
-        "UngrabKey: grab_window=0x{:x}, modifiers=0x{:x}",
+        "UngrabKey: key={}, grab_window=0x{:x}, modifiers=0x{:x}",
+        key,
         grab_window,
         modifiers
     );
-
-    // No reply for UngrabKey
+    server.lock().unwrap().ungrab_key(
+        client_id,
+        crate::protocol::Window::new(grab_window),
+        key,
+        modifiers,
+    );
     Ok(())
 }
 
@@ -4478,21 +4332,27 @@ fn handle_change_active_pointer_grab<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Format: cursor(4), time(4), event_mask(2)
     if data.len() < 10 {
         log::warn!("ChangeActivePointerGrab request too short");
         return Ok(());
     }
-    let cursor = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let time = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let event_mask = u16::from_le_bytes([data[8], data[9]]);
+    let cursor = rd_u32(data, 0);
+    let time = rd_u32(data, 4);
+    let event_mask = rd_u16(data, 8) as u32;
     log::debug!(
         "ChangeActivePointerGrab: cursor=0x{:x}, time={}, event_mask=0x{:x}",
         cursor,
         time,
         event_mask
     );
+    server
+        .lock()
+        .unwrap()
+        .change_active_pointer_grab(client_id, event_mask, cursor, time);
     Ok(())
 }
 
@@ -4978,48 +4838,82 @@ fn handle_set_access_control<S: Write>(
 }
 
 fn handle_set_close_down_mode<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     _data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // 0 = Destroy, 1 = RetainPermanent, 2 = RetainTemporary
     let mode = header[1];
-    log::debug!("SetCloseDownMode: mode={}", mode);
+    log::debug!("SetCloseDownMode: client={}, mode={}", client_id, mode);
+    if mode > 2 {
+        return send_x_error(
+            stream,
+            error_code::BAD_VALUE,
+            request_sequence(header),
+            mode as u32,
+            112,
+        );
+    }
+    server.lock().unwrap().set_close_down_mode(client_id, mode);
     Ok(())
 }
 
 fn handle_kill_client<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if data.len() < 4 {
         return Ok(());
     }
-    let resource = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+    let resource = rd_u32(data, 0);
     log::debug!("KillClient: resource=0x{:x}", resource);
+    if let Err(code) = server.lock().unwrap().kill_client(resource) {
+        return send_x_error(stream, code, request_sequence(header), resource, 113);
+    }
     Ok(())
 }
 
 fn handle_rotate_properties<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    // Format: window(4), n_props(2), delta(2), properties(4 * n)
     if data.len() < 8 {
         return Ok(());
     }
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let n_props = u16::from_le_bytes([data[4], data[5]]);
-    let delta = i16::from_le_bytes([data[6], data[7]]);
+    let window = rd_u32(data, 0);
+    let n_props = rd_u16(data, 4) as usize;
+    let delta = rd_i16(data, 6);
     log::debug!(
         "RotateProperties: window=0x{:x}, n={}, delta={}",
         window,
         n_props,
         delta
     );
+    if data.len() < 8 + 4 * n_props {
+        return send_x_error(stream, 16, request_sequence(header), 0, 114); // BadLength
+    }
+    let atoms: Vec<crate::protocol::Atom> = (0..n_props)
+        .map(|i| crate::protocol::Atom::new(rd_u32(data, 8 + 4 * i)))
+        .collect();
+    if let Err(code) = server.lock().unwrap().rotate_properties(
+        crate::protocol::Window::new(window),
+        &atoms,
+        delta,
+    ) {
+        let bad = if code == error_code::BAD_WINDOW {
+            window
+        } else {
+            0
+        };
+        return send_x_error(stream, code, request_sequence(header), bad, 114);
+    }
     Ok(())
 }
 
@@ -5263,5 +5157,253 @@ mod gc_request_tests {
 
         handle_free_cursor(&mut out, &[95, 0, 0, 0], &words(&[0x700]), &server).unwrap();
         assert!(out.is_empty());
+    }
+}
+
+/// End-to-end tests of core requests over a real socket pair, with two
+/// clients talking to the same server (null backend).
+#[cfg(all(test, unix))]
+mod core_request_tests {
+    use super::*;
+    use std::io::Read;
+
+    struct TestClient {
+        stream: UnixStream,
+        resource_base: u32,
+        root: u32,
+    }
+
+    impl TestClient {
+        fn connect(server: &Arc<Mutex<Server>>) -> TestClient {
+            let (mut ours, theirs) = UnixStream::pair().unwrap();
+            let server = Arc::clone(server);
+            thread::spawn(move || {
+                let _ = handle_client(theirs, server);
+            });
+            ours.write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap();
+            let mut head = [0u8; 8];
+            ours.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], 1, "setup failed");
+            let extra = u16::from_le_bytes([head[6], head[7]]) as usize * 4;
+            let mut body = vec![0u8; extra];
+            ours.read_exact(&mut body).unwrap();
+            let resource_base = rd_u32(&body, 4);
+            let vendor_len = rd_u16(&body, 16) as usize;
+            let formats = body[21] as usize;
+            let screen = 32 + vendor_len.div_ceil(4) * 4 + formats * 8;
+            let root = rd_u32(&body, screen);
+            ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            TestClient {
+                stream: ours,
+                resource_base,
+                root,
+            }
+        }
+
+        fn request(&mut self, opcode: u8, detail: u8, body: &[u8]) {
+            let mut req = vec![opcode, detail, 0, 0];
+            req.extend_from_slice(body);
+            while req.len() % 4 != 0 {
+                req.push(0);
+            }
+            let len = (req.len() / 4) as u16;
+            req[2..4].copy_from_slice(&len.to_le_bytes());
+            self.stream.write_all(&req).unwrap();
+        }
+
+        /// Read the next 32-byte packet (event, error or reply header)
+        fn next(&mut self) -> [u8; 32] {
+            let mut buf = [0u8; 32];
+            self.stream.read_exact(&mut buf).unwrap();
+            if buf[0] == 1 {
+                // Skip any reply payload
+                let extra = rd_u32(&buf, 4) as usize * 4;
+                let mut rest = vec![0u8; extra];
+                self.stream.read_exact(&mut rest).unwrap();
+            }
+            buf
+        }
+
+        fn create_window(&mut self, id: u32, event_mask: u32) {
+            let mut body = Vec::new();
+            body.extend_from_slice(&id.to_le_bytes());
+            body.extend_from_slice(&self.root.to_le_bytes());
+            body.extend_from_slice(&[0, 0, 0, 0]); // x, y
+            body.extend_from_slice(&100u16.to_le_bytes());
+            body.extend_from_slice(&100u16.to_le_bytes());
+            body.extend_from_slice(&0u16.to_le_bytes()); // border
+            body.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
+            body.extend_from_slice(&0u32.to_le_bytes()); // visual
+            body.extend_from_slice(&0x800u32.to_le_bytes()); // event-mask
+            body.extend_from_slice(&event_mask.to_le_bytes());
+            self.request(1, 0, &body);
+        }
+
+        /// Round trip (GetInputFocus) so earlier requests are processed
+        fn sync(&mut self) -> Vec<[u8; 32]> {
+            self.request(43, 0, &[]);
+            let mut events = Vec::new();
+            loop {
+                let packet = self.next();
+                if packet[0] == 1 {
+                    return events;
+                }
+                events.push(packet);
+            }
+        }
+    }
+
+    fn test_server() -> Arc<Mutex<Server>> {
+        let backend = Box::new(crate::backend::null::NullBackend::new());
+        Arc::new(Mutex::new(Server::new(backend).unwrap()))
+    }
+
+    #[test]
+    fn clients_get_distinct_resource_ranges() {
+        let server = test_server();
+        let a = TestClient::connect(&server);
+        let b = TestClient::connect(&server);
+        assert_ne!(a.resource_base, b.resource_base);
+        assert_eq!(a.root, b.root);
+        assert_eq!(a.root, super::super::dispatch::ROOT_WINDOW_ID);
+    }
+
+    #[test]
+    fn selection_transfer_between_clients() {
+        let server = test_server();
+        let mut a = TestClient::connect(&server);
+        let mut b = TestClient::connect(&server);
+        let wa = a.resource_base | 1;
+        let wb = b.resource_base | 1;
+        a.create_window(wa, 0);
+        b.create_window(wb, 0);
+        a.sync();
+        b.sync();
+
+        // A owns PRIMARY
+        let mut body = Vec::new();
+        body.extend_from_slice(&wa.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        a.request(22, 0, &body);
+        a.sync();
+
+        // B asks for it
+        let mut body = Vec::new();
+        body.extend_from_slice(&wb.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes()); // PRIMARY
+        body.extend_from_slice(&31u32.to_le_bytes()); // STRING
+        body.extend_from_slice(&39u32.to_le_bytes()); // property
+        body.extend_from_slice(&0u32.to_le_bytes());
+        b.request(24, 0, &body);
+        b.sync();
+
+        // A receives SelectionRequest
+        let events = a.sync();
+        let request = events
+            .iter()
+            .find(|e| e[0] == 30)
+            .expect("SelectionRequest");
+        assert_eq!(rd_u32(request, 8), wa);
+        assert_eq!(rd_u32(request, 12), wb);
+
+        // A answers with SendEvent(SelectionNotify) to B's window
+        let mut notify = [0u8; 32];
+        notify[0] = 31;
+        notify[8..12].copy_from_slice(&wb.to_le_bytes());
+        notify[12..16].copy_from_slice(&1u32.to_le_bytes());
+        notify[16..20].copy_from_slice(&31u32.to_le_bytes());
+        notify[20..24].copy_from_slice(&39u32.to_le_bytes());
+        let mut body = Vec::new();
+        body.extend_from_slice(&wb.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&notify);
+        a.request(25, 0, &body);
+        a.sync();
+
+        let events = b.sync();
+        let got = events
+            .iter()
+            .find(|e| e[0] == 31 | 0x80)
+            .expect("synthetic SelectionNotify");
+        assert_eq!(rd_u32(got, 8), wb);
+        assert_eq!(rd_u32(got, 20), 39);
+
+        // B takes ownership: A gets SelectionClear
+        let mut body = Vec::new();
+        body.extend_from_slice(&wb.to_le_bytes());
+        body.extend_from_slice(&1u32.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        b.request(22, 0, &body);
+        b.sync();
+        let events = a.sync();
+        assert!(events.iter().any(|e| e[0] == 29 && rd_u32(e, 8) == wa));
+    }
+
+    #[test]
+    fn property_notify_and_map_events_reach_other_clients() {
+        let server = test_server();
+        let mut a = TestClient::connect(&server);
+        let mut b = TestClient::connect(&server);
+        // B watches the root for substructure changes and properties
+        let mut body = Vec::new();
+        body.extend_from_slice(&b.root.to_le_bytes());
+        body.extend_from_slice(&0x800u32.to_le_bytes());
+        body.extend_from_slice(&(0x80000u32 | 0x400000).to_le_bytes());
+        b.request(2, 0, &body);
+        b.sync();
+
+        let wa = a.resource_base | 1;
+        a.create_window(wa, 0x8000); // Exposure
+        a.request(8, 0, &wa.to_le_bytes()); // MapWindow
+        let events = a.sync();
+        assert!(events.iter().any(|e| e[0] == 12 && rd_u32(e, 4) == wa));
+
+        // ChangeProperty on root
+        let mut body = Vec::new();
+        body.extend_from_slice(&b.root.to_le_bytes());
+        body.extend_from_slice(&23u32.to_le_bytes()); // RESOURCE_MANAGER
+        body.extend_from_slice(&31u32.to_le_bytes()); // STRING
+        body.extend_from_slice(&[8, 0, 0, 0]);
+        body.extend_from_slice(&2u32.to_le_bytes());
+        body.extend_from_slice(b"hi");
+        a.request(18, 0, &body);
+        a.sync();
+
+        let events = b.sync();
+        let codes: Vec<u8> = events.iter().map(|e| e[0]).collect();
+        assert!(codes.contains(&16), "CreateNotify missing: {:?}", codes);
+        assert!(codes.contains(&19), "MapNotify missing: {:?}", codes);
+        assert!(codes.contains(&28), "PropertyNotify missing: {:?}", codes);
+    }
+
+    #[test]
+    fn grab_keyboard_gets_a_reply_and_errors_are_reported() {
+        let server = test_server();
+        server
+            .lock()
+            .unwrap()
+            .set_security_policy(crate::security::SecurityPolicy::permissive());
+        let mut a = TestClient::connect(&server);
+        let wa = a.resource_base | 1;
+        a.create_window(wa, 0);
+        a.request(8, 0, &wa.to_le_bytes());
+        a.sync();
+        // GrabKeyboard (opcode 31) must produce a reply
+        let mut body = Vec::new();
+        body.extend_from_slice(&wa.to_le_bytes());
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&[1, 1, 0, 0]);
+        a.request(31, 0, &body);
+        let reply = a.next();
+        assert_eq!((reply[0], reply[1]), (1, 0));
+
+        // MapWindow on a missing window: BadWindow
+        a.request(8, 0, &0x0123_4567u32.to_le_bytes());
+        let error = a.next();
+        assert_eq!((error[0], error[1]), (0, 3));
+        assert_eq!(rd_u32(&error, 4), 0x0123_4567);
+        assert_eq!(error[10], 8);
     }
 }

@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod client;
+pub mod dispatch;
 pub mod extensions;
 pub mod listener;
 
@@ -43,8 +44,10 @@ pub struct PropertyValue {
 pub struct SelectionInfo {
     /// The window that owns this selection
     pub owner: Window,
-    /// Timestamp when ownership was acquired
+    /// Timestamp when ownership was acquired (last-change time)
     pub time: u32,
+    /// Client that owns the selection (0 = none / server)
+    pub client: u32,
 }
 
 /// Font information for QueryFont replies
@@ -104,10 +107,63 @@ pub struct WindowInfo {
     pub y: i16,
     /// Border width
     pub border_width: u16,
-    /// Event mask (which events this window is interested in)
+    /// Union of all clients' event masks on this window (all-event-masks)
     pub event_mask: u32,
     /// Parent window
     pub parent: Window,
+    /// Client that created the window (0 = server, e.g. the root window)
+    pub owner: u32,
+    /// Window class (InputOutput / InputOnly)
+    pub class: WindowClass,
+    /// Whether the window is mapped (it is viewable only if all ancestors are mapped too)
+    pub mapped: bool,
+    /// override-redirect attribute
+    pub override_redirect: bool,
+    /// do-not-propagate-mask attribute
+    pub do_not_propagate_mask: u32,
+    /// Per-client event selections: client id -> event mask
+    pub client_masks: HashMap<u32, u32>,
+    /// bit-gravity attribute
+    pub bit_gravity: u8,
+    /// win-gravity attribute
+    pub win_gravity: u8,
+    /// backing-store attribute (0=NotUseful, 1=WhenMapped, 2=Always)
+    pub backing_store: u8,
+    /// save-under attribute
+    pub save_under: bool,
+    /// Colormap attribute
+    pub colormap: u32,
+}
+
+impl WindowInfo {
+    /// Create window metadata with X11 default attributes
+    pub fn new(parent: Window, x: i16, y: i16, width: u16, height: u16, border_width: u16) -> Self {
+        WindowInfo {
+            width,
+            height,
+            x,
+            y,
+            border_width,
+            event_mask: 0,
+            parent,
+            owner: 0,
+            class: WindowClass::InputOutput,
+            mapped: false,
+            override_redirect: false,
+            do_not_propagate_mask: 0,
+            client_masks: HashMap::new(),
+            bit_gravity: 0,
+            win_gravity: 1,
+            backing_store: 0,
+            save_under: false,
+            colormap: 0x20,
+        }
+    }
+
+    /// Recompute the all-event-masks union from the per-client selections
+    pub fn recompute_event_mask(&mut self) {
+        self.event_mask = self.client_masks.values().fold(0, |acc, m| acc | m);
+    }
 }
 
 /// Pixmap metadata for geometry queries
@@ -202,12 +258,6 @@ pub struct Server {
     /// Security policy
     security_policy: SecurityPolicy,
 
-    /// Pending events per window: Window -> Vec<encoded 32-byte events>
-    pending_events: HashMap<Window, Vec<Vec<u8>>>,
-
-    /// Event sequence number counter
-    event_sequence: u16,
-
     /// Currently focused window
     focused_window: Window,
 
@@ -225,6 +275,48 @@ pub struct Server {
 
     /// Last known window the pointer is in
     last_pointer_window: Window,
+
+    /// Stacking order of children per parent (bottom-most first)
+    children: HashMap<Window, Vec<Window>>,
+
+    /// Per-client queues of encoded 32-byte events awaiting delivery
+    client_events: HashMap<u32, Vec<Vec<u8>>>,
+
+    /// Currently connected clients
+    live_clients: std::collections::HashSet<u32>,
+
+    /// Clients that were killed via KillClient and must disconnect
+    killed_clients: std::collections::HashSet<u32>,
+
+    /// Close-down mode per client (0=Destroy, 1=RetainPermanent, 2=RetainTemporary)
+    close_down_modes: HashMap<u32, u8>,
+
+    /// Disconnected clients whose resources were retained: client id -> close-down mode
+    retained_clients: HashMap<u32, u8>,
+
+    /// Active pointer grab (explicit, passive or implicit)
+    pointer_grab: Option<dispatch::ActiveGrab>,
+
+    /// Active keyboard grab (explicit or passive)
+    keyboard_grab: Option<dispatch::ActiveGrab>,
+
+    /// Passive button grabs (GrabButton)
+    button_grabs: Vec<dispatch::PassiveGrab>,
+
+    /// Passive key grabs (GrabKey)
+    key_grabs: Vec<dispatch::PassiveGrab>,
+
+    /// Last known pointer button/modifier state (SETofKEYBUTMASK)
+    pointer_state: u16,
+
+    /// Focus saved when a native top-level lost focus, restored when it regains it
+    focus_saved: HashMap<Window, Window>,
+
+    /// Server start instant (for server timestamps)
+    start_instant: std::time::Instant,
+
+    /// Most recent timestamp seen (backend events or server clock)
+    last_time: u32,
 }
 
 impl Server {
@@ -233,8 +325,9 @@ impl Server {
         // Initialize backend
         backend.init()?;
 
-        // Create root window
-        let root_window = Window::new(1); // Root is always ID 1
+        // Create root window. The ID must not collide with the special values
+        // PointerRoot/InputFocus (1) and PointerWindow/None (0).
+        let root_window = Window::new(dispatch::ROOT_WINDOW_ID);
 
         let mut server = Server {
             backend,
@@ -258,15 +351,33 @@ impl Server {
             selections: HashMap::new(),
             resource_tracker: ResourceTracker::new(),
             security_policy: SecurityPolicy::default(),
-            pending_events: HashMap::new(),
-            event_sequence: 0,
-            focused_window: root_window,
+            focused_window: dispatch::POINTER_ROOT,
             focus_revert_to: 1, // PointerRoot
             cursors: HashMap::new(),
             last_pointer_x: 0,
             last_pointer_y: 0,
             last_pointer_window: root_window,
+            children: HashMap::new(),
+            client_events: HashMap::new(),
+            live_clients: std::collections::HashSet::new(),
+            killed_clients: std::collections::HashSet::new(),
+            close_down_modes: HashMap::new(),
+            retained_clients: HashMap::new(),
+            pointer_grab: None,
+            keyboard_grab: None,
+            button_grabs: Vec::new(),
+            key_grabs: Vec::new(),
+            pointer_state: 0,
+            focus_saved: HashMap::new(),
+            start_instant: std::time::Instant::now(),
+            last_time: 0,
         };
+
+        // Root window metadata: always mapped, covers the whole screen
+        let screen = server.get_screen_info();
+        let mut root_info = WindowInfo::new(Window::NONE, 0, 0, screen.width, screen.height, 0);
+        root_info.mapped = true;
+        server.window_info.insert(root_window, root_info);
 
         // Register predefined atoms
         server.init_predefined_atoms();
@@ -418,7 +529,10 @@ impl Server {
 
     /// Change a property on a window
     ///
-    /// mode: 0=Replace, 1=Prepend, 2=Append
+    /// mode: 0=Replace, 1=Prepend, 2=Append. Generates PropertyNotify(NewValue)
+    /// to clients selecting PropertyChangeMask on the window.
+    /// Returns Err(X11 error code) on failure (BadMatch for a type/format mismatch
+    /// on Prepend/Append, BadValue for a bad mode/format, BadWindow).
     pub fn change_property(
         &mut self,
         window: Window,
@@ -427,12 +541,29 @@ impl Server {
         format: u8,
         mode: u8,
         data: Vec<u8>,
-    ) {
+    ) -> Result<(), u8> {
+        if !self.window_info.contains_key(&window) {
+            return Err(dispatch::error_code::BAD_WINDOW);
+        }
+        if !matches!(format, 8 | 16 | 32) || mode > 2 {
+            return Err(dispatch::error_code::BAD_VALUE);
+        }
         let window_props = self.properties.entry(window).or_default();
 
-        match mode {
-            0 => {
-                // Replace
+        match (mode, window_props.get_mut(&property)) {
+            (1, Some(existing)) | (2, Some(existing)) => {
+                if existing.type_ != type_ || existing.format != format {
+                    return Err(dispatch::error_code::BAD_MATCH);
+                }
+                if mode == 1 {
+                    let mut new_data = data;
+                    new_data.extend_from_slice(&existing.data);
+                    existing.data = new_data;
+                } else {
+                    existing.data.extend_from_slice(&data);
+                }
+            }
+            _ => {
                 window_props.insert(
                     property,
                     PropertyValue {
@@ -442,43 +573,13 @@ impl Server {
                     },
                 );
             }
-            1 => {
-                // Prepend
-                if let Some(existing) = window_props.get_mut(&property) {
-                    let mut new_data = data;
-                    new_data.extend_from_slice(&existing.data);
-                    existing.data = new_data;
-                } else {
-                    window_props.insert(
-                        property,
-                        PropertyValue {
-                            type_,
-                            format,
-                            data,
-                        },
-                    );
-                }
-            }
-            2 => {
-                // Append
-                if let Some(existing) = window_props.get_mut(&property) {
-                    existing.data.extend_from_slice(&data);
-                } else {
-                    window_props.insert(
-                        property,
-                        PropertyValue {
-                            type_,
-                            format,
-                            data,
-                        },
-                    );
-                }
-            }
-            _ => {} // Invalid mode, ignore
         }
+
+        self.send_property_notify(window, property, dispatch::PROPERTY_NEW_VALUE);
+        Ok(())
     }
 
-    /// Get a property from a window
+    /// Get a property from a window (no side effects)
     ///
     /// Returns None if the property doesn't exist
     pub fn get_property(
@@ -494,9 +595,16 @@ impl Server {
     }
 
     /// Delete a property from a window
+    ///
+    /// Generates PropertyNotify(Deleted) if the property existed.
     pub fn delete_property(&mut self, window: Window, property: Atom) {
-        if let Some(window_props) = self.properties.get_mut(&window) {
-            window_props.remove(&property);
+        let existed = self
+            .properties
+            .get_mut(&window)
+            .map(|props| props.remove(&property).is_some())
+            .unwrap_or(false);
+        if existed {
+            self.send_property_notify(window, property, dispatch::PROPERTY_DELETED);
         }
     }
 
@@ -506,37 +614,6 @@ impl Server {
             .get(&window)
             .map(|props| props.keys().copied().collect())
             .unwrap_or_default()
-    }
-
-    /// Set the owner of a selection
-    ///
-    /// If owner is Window(0), the selection owner is cleared.
-    /// Returns the previous owner (if any) for sending SelectionClear events.
-    pub fn set_selection_owner(
-        &mut self,
-        selection: Atom,
-        owner: Window,
-        time: u32,
-    ) -> Option<Window> {
-        // Check time - if time is older than current ownership, ignore
-        if let Some(current) = self.selections.get(&selection) {
-            if time != 0 && current.time != 0 && time < current.time {
-                return None;
-            }
-        }
-
-        let previous_owner = self.selections.get(&selection).map(|s| s.owner);
-
-        if owner == Window::NONE {
-            // Clear selection
-            self.selections.remove(&selection);
-        } else {
-            // Set new owner
-            self.selections
-                .insert(selection, SelectionInfo { owner, time });
-        }
-
-        previous_owner
     }
 
     /// Get the current owner of a selection
@@ -664,12 +741,162 @@ impl Server {
 
     /// Register a new client and return its ID
     pub fn register_client(&mut self) -> u32 {
-        self.resource_tracker.register_client()
+        let client_id = self.resource_tracker.register_client();
+        self.live_clients.insert(client_id);
+        self.close_down_modes.remove(&client_id);
+        self.killed_clients.remove(&client_id);
+        client_id
     }
 
     /// Unregister a client and generate cleanup requests
     pub fn unregister_client(&mut self, client_id: u32) -> Vec<crate::resources::CleanupRequest> {
         self.resource_tracker.unregister_client(client_id)
+    }
+
+    /// Resource ID base handed to a client in the connection setup.
+    ///
+    /// Each client gets a distinct 21-bit range so XIDs of different clients
+    /// never collide. Client 1 gets 0x02000000 (historical value).
+    pub fn resource_id_base_for(client_id: u32) -> u32 {
+        ((client_id + 15) & 0xFF) << 21
+    }
+
+    /// Mask for client-chosen resource IDs (see `resource_id_base_for`)
+    pub const RESOURCE_ID_MASK: u32 = 0x001F_FFFF;
+
+    /// Whether the client was killed by KillClient and must be disconnected
+    pub fn is_client_killed(&self, client_id: u32) -> bool {
+        self.killed_clients.contains(&client_id)
+    }
+
+    /// Record the close-down mode of a client (SetCloseDownMode)
+    pub fn set_close_down_mode(&mut self, client_id: u32, mode: u8) {
+        self.close_down_modes.insert(client_id, mode);
+    }
+
+    /// Get the close-down mode of a client (0=Destroy by default)
+    pub fn close_down_mode(&self, client_id: u32) -> u8 {
+        self.close_down_modes.get(&client_id).copied().unwrap_or(0)
+    }
+
+    /// Handle a client connection closing.
+    ///
+    /// Releases selections, grabs and event selections of the client. Its
+    /// resources are destroyed unless the close-down mode is RetainPermanent
+    /// or RetainTemporary (and the client was not killed), in which case they
+    /// are kept until a KillClient request targets them.
+    pub fn disconnect_client(&mut self, client_id: u32) {
+        self.release_client_state(client_id);
+        let mode = self.close_down_modes.remove(&client_id).unwrap_or(0);
+        let killed = self.killed_clients.remove(&client_id);
+        if mode != 0 && !killed {
+            log::info!(
+                "Client {} disconnected with close-down mode {}, retaining resources",
+                client_id,
+                mode
+            );
+            self.retained_clients.insert(client_id, mode);
+        } else {
+            self.cleanup_client_resources(client_id);
+        }
+    }
+
+    /// Destroy every resource created by a client
+    pub fn cleanup_client_resources(&mut self, client_id: u32) {
+        let cleanup_requests = self.unregister_client(client_id);
+        log::info!(
+            "Client {}: {} cleanup requests to process",
+            client_id,
+            cleanup_requests.len()
+        );
+        for request in cleanup_requests {
+            match request {
+                crate::resources::CleanupRequest::DestroyWindow(window) => {
+                    if let Err(e) = self.destroy_window(window) {
+                        log::warn!("Failed to cleanup window 0x{:x}: {}", window.id().0, e);
+                    }
+                }
+                crate::resources::CleanupRequest::FreePixmap(pixmap) => {
+                    if let Err(e) = self.free_pixmap(pixmap.id().0) {
+                        log::warn!("Failed to cleanup pixmap 0x{:x}: {}", pixmap.id().0, e);
+                    }
+                }
+                crate::resources::CleanupRequest::FreeGC(gc) => {
+                    self.gcs.remove(&gc);
+                }
+                crate::resources::CleanupRequest::CloseFont(font) => {
+                    self.close_font(font);
+                }
+                crate::resources::CleanupRequest::FreeCursor(cursor) => {
+                    if let Err(e) = self.free_cursor(cursor) {
+                        log::warn!("Failed to cleanup cursor 0x{:x}: {}", cursor, e);
+                    }
+                }
+                crate::resources::CleanupRequest::FreeColormap(_) => {
+                    // TrueColor colormaps have no server-side state
+                }
+            }
+        }
+    }
+
+    /// KillClient: forcibly close the client owning `resource`.
+    ///
+    /// resource 0 (AllTemporary) destroys the resources of all clients that
+    /// disconnected in RetainTemporary mode. Returns Err(BadValue) if no
+    /// client owns the resource.
+    pub fn kill_client(&mut self, resource: u32) -> Result<(), u8> {
+        if resource == 0 {
+            let temporary: Vec<u32> = self
+                .retained_clients
+                .iter()
+                .filter(|(_, &mode)| mode == 2)
+                .map(|(&c, _)| c)
+                .collect();
+            for client in temporary {
+                self.retained_clients.remove(&client);
+                self.cleanup_client_resources(client);
+            }
+            return Ok(());
+        }
+
+        let owner = self.resource_owner(resource);
+        match owner {
+            Some(client) if self.retained_clients.remove(&client).is_some() => {
+                self.cleanup_client_resources(client);
+                Ok(())
+            }
+            Some(client) if self.live_clients.contains(&client) => {
+                log::info!(
+                    "KillClient: resource 0x{:x} -> disconnecting client {}",
+                    resource,
+                    client
+                );
+                self.killed_clients.insert(client);
+                Ok(())
+            }
+            _ => Err(dispatch::error_code::BAD_VALUE),
+        }
+    }
+
+    /// Find the client owning a resource ID
+    pub fn resource_owner(&self, resource: u32) -> Option<u32> {
+        if let Some(info) = self.window_info.get(&Window::new(resource)) {
+            if info.owner != 0 {
+                return Some(info.owner);
+            }
+        }
+        if let Some(client) = self.resource_tracker.owner_of(resource) {
+            return Some(client);
+        }
+        // Fall back to the client's resource-ID range
+        let index = (resource >> 21) & 0xFF;
+        if index >= 16 {
+            let client = index - 15;
+            if self.live_clients.contains(&client) || self.retained_clients.contains_key(&client) {
+                return Some(client);
+            }
+        }
+        None
     }
 
     /// Track a request for resource management
@@ -712,44 +939,51 @@ impl Server {
         self.security_policy = policy;
     }
 
-    /// Handle a request from a client with resource tracking and security checks
+    /// Apply security policy checks and resource limits to a parsed request,
+    /// then record it for resource tracking.
+    ///
+    /// The wire-level dispatcher (`listener.rs`) executes requests itself and
+    /// enforces the same policy through `check_request_policy` (pre-dispatch
+    /// errors) and inside the grab / SendEvent handlers; this entry point
+    /// serves callers that work with parsed `Request` values.
     pub fn handle_request(
         &mut self,
         client_id: u32,
         request: &Request,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Track the request for resource management
-        self.resource_tracker.track_request(client_id, request);
-
-        // Apply security policy checks
         self.check_security_policy(client_id, request)?;
-
-        // Apply resource limits
-        self.check_resource_limits(client_id)?;
-
-        // TODO: Actually process the request with the backend
-        // For now, this is just tracking and security - actual request handling
-        // will be implemented by the backend-specific server implementations
-
+        if matches!(request, Request::CreateWindow(_) | Request::CreatePixmap(_)) {
+            self.check_resource_limits(client_id)?;
+        }
+        self.resource_tracker.track_request(client_id, request);
         Ok(())
     }
 
-    /// Check if a request violates the security policy
+    /// Check if a parsed request violates the security policy
     fn check_security_policy(
         &self,
-        _client_id: u32,
-        _request: &Request,
+        client_id: u32,
+        request: &Request,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // TODO: Implement security checks when more request types are parsed
-        // This will check for:
-        // - Screen capture (GetImage) if !allow_screen_capture
-        // - Keyboard grabs (GrabKeyboard) if !allow_keyboard_grabs
-        // - Pointer grabs (GrabPointer) if !allow_pointer_grabs
-        // - Synthetic events (SendEvent) if !allow_synthetic_events
-        //
-        // For now, all requests are allowed since the parser doesn't support these yet
+        match request {
+            Request::GetImage(req)
+                if self.screen_capture_denied(client_id, req.drawable.id().get()) =>
+            {
+                Err(format!(
+                    "Client {} denied screen capture of drawable 0x{:x}",
+                    client_id,
+                    req.drawable.id().get()
+                )
+                .into())
+            }
+            _ => Ok(()),
+        }
+    }
 
-        Ok(())
+    /// Has the client reached the window limit of the security policy?
+    pub fn window_limit_reached(&self, client_id: u32) -> bool {
+        let max = self.security_policy.max_windows_per_client;
+        max > 0 && self.resource_tracker.get_resource_counts(client_id).windows >= max
     }
 
     /// Check if client has exceeded resource limits
@@ -781,160 +1015,9 @@ impl Server {
         Ok(())
     }
 
-    /// Cleanup resources when a client disconnects
-    pub fn handle_client_disconnect(
-        &mut self,
-        client_id: u32,
-    ) -> Vec<crate::resources::CleanupRequest> {
-        self.unregister_client(client_id)
-    }
-
-    /// Create a window
-    #[allow(clippy::too_many_arguments)]
-    pub fn create_window(
-        &mut self,
-        window: Window,
-        parent: Window,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-        border_width: u16,
-        class: WindowClass,
-        _visual: VisualID,
-        background_pixel: Option<u32>,
-        event_mask: u32,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Get parent backend window (root or existing window)
-        let parent_backend = if parent == self.root_window {
-            self.root_backend_window
-        } else {
-            self.windows.get(&parent).copied()
-        };
-
-        let params = crate::backend::WindowParams {
-            parent: parent_backend,
-            x,
-            y,
-            width,
-            height,
-            border_width,
-            class,
-            background_pixel,
-            event_mask,
-        };
-
-        let backend_window = self.backend.create_window(params)?;
-        log::info!(
-            "Created window 0x{:08x} -> backend {:?}",
-            window.id().0,
-            backend_window
-        );
-        self.windows.insert(window, backend_window);
-        self.backend_to_x11.insert(backend_window, window);
-        log::debug!("Windows map now has {} entries", self.windows.len());
-
-        // Store window metadata for event dispatching and geometry queries
-        self.window_info.insert(
-            window,
-            WindowInfo {
-                width,
-                height,
-                x,
-                y,
-                border_width,
-                event_mask,
-                parent,
-            },
-        );
-
-        // Store root backend window if this is the root
-        if window == self.root_window && self.root_backend_window.is_none() {
-            self.root_backend_window = Some(backend_window);
-        }
-
-        Ok(())
-    }
-
-    /// Map a window (make it visible)
-    pub fn map_window(&mut self, window: Window) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if let Some(&backend_window) = self.windows.get(&window) {
-            self.backend.map_window(backend_window)?;
-        }
-        Ok(())
-    }
-
     /// Get window info (dimensions, event_mask, etc.)
     pub fn get_window_info(&self, window: Window) -> Option<&WindowInfo> {
         self.window_info.get(&window)
-    }
-
-    /// Change window attributes (event_mask, cursor, etc.)
-    pub fn change_window_attributes(
-        &mut self,
-        window: Window,
-        event_mask: Option<u32>,
-        cursor: Option<u32>,
-    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Update event mask if specified
-        if let Some(mask) = event_mask {
-            if let Some(info) = self.window_info.get_mut(&window) {
-                info.event_mask = mask;
-                log::debug!(
-                    "Changed window 0x{:x} event_mask to 0x{:x}",
-                    window.id().get(),
-                    mask
-                );
-            }
-        }
-
-        // Update cursor if specified
-        if let Some(cursor_id) = cursor {
-            let backend_cursor = if cursor_id == 0 {
-                BackendCursor::NONE
-            } else if let Some(&bc) = self.cursors.get(&cursor_id) {
-                bc
-            } else {
-                log::debug!(
-                    "Window 0x{:x} cursor 0x{:x} not in cursor map, ignoring",
-                    window.id().get(),
-                    cursor_id
-                );
-                return Ok(());
-            };
-
-            if let Some(&backend_window) = self.windows.get(&window) {
-                self.backend
-                    .set_window_cursor(backend_window, backend_cursor)?;
-                log::debug!(
-                    "Set window 0x{:x} cursor to 0x{:x}",
-                    window.id().get(),
-                    cursor_id
-                );
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Get all child windows of a parent window
-    pub fn get_children(&self, parent: Window) -> Vec<Window> {
-        self.window_info
-            .iter()
-            .filter(|(_, info)| info.parent == parent)
-            .map(|(window, _)| *window)
-            .collect()
-    }
-
-    /// Set the input focus to a window
-    pub fn set_input_focus(&mut self, focus: Window, revert_to: u8) {
-        log::debug!(
-            "Setting input focus to 0x{:x}, revert_to={}",
-            focus.id().get(),
-            revert_to
-        );
-        self.focused_window = focus;
-        self.focus_revert_to = revert_to;
     }
 
     /// Get the current input focus
@@ -1111,65 +1194,6 @@ impl Server {
         Ok(())
     }
 
-    /// Translate coordinates from one window's coordinate space to another
-    ///
-    /// Returns (dst_x, dst_y, child_window) where child_window is the child
-    /// of dst_window that contains the point, or Window::NONE if none.
-    pub fn translate_coordinates(
-        &self,
-        src_window: Window,
-        dst_window: Window,
-        src_x: i16,
-        src_y: i16,
-    ) -> (i16, i16, Window) {
-        // Convert src coords to root coords by walking up the parent chain
-        let (root_x, root_y) = self.window_to_root_coords(src_window, src_x, src_y);
-
-        // Convert root coords to dst coords by walking up dst parent chain
-        let (dst_off_x, dst_off_y) = self.window_to_root_coords(dst_window, 0, 0);
-        let dst_x = root_x - dst_off_x;
-        let dst_y = root_y - dst_off_y;
-
-        // Find child of dst_window that contains the point
-        let child = self.find_child_at(dst_window, dst_x, dst_y);
-
-        (dst_x, dst_y, child)
-    }
-
-    /// Convert window-local coordinates to root coordinates
-    fn window_to_root_coords(&self, window: Window, x: i16, y: i16) -> (i16, i16) {
-        let mut abs_x = x;
-        let mut abs_y = y;
-        let mut current = window;
-
-        while current != self.root_window && current != Window::NONE {
-            if let Some(info) = self.window_info.get(&current) {
-                abs_x += info.x;
-                abs_y += info.y;
-                current = info.parent;
-            } else {
-                break;
-            }
-        }
-
-        (abs_x, abs_y)
-    }
-
-    /// Find the child of parent_window that contains the point (x, y)
-    fn find_child_at(&self, parent: Window, x: i16, y: i16) -> Window {
-        for (win, info) in &self.window_info {
-            if info.parent == parent
-                && x >= info.x
-                && y >= info.y
-                && x < info.x + info.width as i16
-                && y < info.y + info.height as i16
-            {
-                return *win;
-            }
-        }
-        Window::NONE
-    }
-
     /// Update the tracked pointer position
     pub fn update_pointer_position(&mut self, x: i16, y: i16, window: Window) {
         self.last_pointer_x = x;
@@ -1184,124 +1208,6 @@ impl Server {
             self.last_pointer_y,
             self.last_pointer_window,
         )
-    }
-
-    /// Find a child window (or the window itself) that wants events with the given mask.
-    /// This implements X11 event propagation - events go to the deepest child that wants them.
-    /// Returns the window to deliver the event to and its event_mask.
-    fn find_window_for_event(&self, window: Window, required_mask: u32) -> Option<(Window, u32)> {
-        // First check if any child window wants this event (search children first for deeper propagation)
-        let children = self.get_children(window);
-        for child in children {
-            if let Some(result) = self.find_window_for_event(child, required_mask) {
-                return Some(result);
-            }
-        }
-
-        // Then check if this window itself wants the event
-        if let Some(info) = self.window_info.get(&window) {
-            if info.event_mask & required_mask != 0 {
-                return Some((window, info.event_mask));
-            }
-        }
-
-        None
-    }
-
-    /// Unmap a window (hide it)
-    pub fn unmap_window(&mut self, window: Window) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if let Some(&backend_window) = self.windows.get(&window) {
-            self.backend.unmap_window(backend_window)?;
-        }
-        Ok(())
-    }
-
-    /// Destroy a window
-    pub fn destroy_window(&mut self, window: Window) -> Result<(), Box<dyn Error + Send + Sync>> {
-        log::debug!(
-            "destroy_window called for window 0x{:08x}, windows map has {} entries",
-            window.id().0,
-            self.windows.len()
-        );
-        if let Some(&backend_window) = self.windows.get(&window) {
-            log::info!(
-                "Destroying window 0x{:08x} -> backend {:?}",
-                window.id().0,
-                backend_window
-            );
-            self.backend.destroy_window(backend_window)?;
-            self.windows.remove(&window);
-            self.backend_to_x11.remove(&backend_window);
-            log::debug!("Window destroyed and removed from map");
-        } else {
-            log::warn!("Window 0x{:08x} not found in windows map!", window.id().0);
-        }
-        Ok(())
-    }
-
-    /// Reparent a window to a new parent
-    pub fn reparent_window(
-        &mut self,
-        window: Window,
-        parent: Window,
-        x: i16,
-        y: i16,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        // Update the window's parent in window_info
-        if let Some(info) = self.window_info.get_mut(&window) {
-            info.parent = parent;
-            log::debug!(
-                "Reparented window 0x{:x} to parent 0x{:x} at ({}, {})",
-                window.id().get(),
-                parent.id().get(),
-                x,
-                y
-            );
-        }
-        // Note: Actual reparenting in the backend would require additional
-        // backend support. For now, we track the logical parent relationship.
-        // This is sufficient for most X11 clients that use reparenting for
-        // window manager integration.
-        Ok(())
-    }
-
-    /// Configure a window (resize/move)
-    pub fn configure_window(
-        &mut self,
-        window: Window,
-        x: Option<i16>,
-        y: Option<i16>,
-        width: Option<u16>,
-        height: Option<u16>,
-    ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        if let Some(&backend_window) = self.windows.get(&window) {
-            let config = crate::backend::WindowConfig {
-                x,
-                y,
-                width,
-                height,
-                border_width: None,
-                stack_mode: None,
-            };
-            self.backend.configure_window(backend_window, config)?;
-
-            // Update window_info with new geometry
-            if let Some(info) = self.window_info.get_mut(&window) {
-                if let Some(new_x) = x {
-                    info.x = new_x;
-                }
-                if let Some(new_y) = y {
-                    info.y = new_y;
-                }
-                if let Some(new_width) = width {
-                    info.width = new_width;
-                }
-                if let Some(new_height) = height {
-                    info.height = new_height;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Map an X11 pixmap ID to its backend pixmap handle
@@ -2169,533 +2075,5 @@ impl Server {
         self.backend.flush()?;
 
         Ok(())
-    }
-
-    /// Poll backend events and queue them for delivery to clients
-    pub fn poll_and_queue_events(&mut self) {
-        use crate::backend::BackendEvent;
-        use crate::protocol::Timestamp;
-
-        // Poll events from backend
-        let events = match self.backend.poll_events() {
-            Ok(events) => events,
-            Err(e) => {
-                log::warn!("Failed to poll backend events: {:?}", e);
-                return;
-            }
-        };
-
-        for event in events {
-            // Map backend window to X11 window
-            let x11_window = match &event {
-                BackendEvent::KeyPress { window, .. }
-                | BackendEvent::KeyRelease { window, .. }
-                | BackendEvent::ButtonPress { window, .. }
-                | BackendEvent::ButtonRelease { window, .. }
-                | BackendEvent::MotionNotify { window, .. }
-                | BackendEvent::FocusIn { window }
-                | BackendEvent::FocusOut { window }
-                | BackendEvent::EnterNotify { window, .. }
-                | BackendEvent::LeaveNotify { window, .. }
-                | BackendEvent::Expose { window, .. }
-                | BackendEvent::Configure { window, .. }
-                | BackendEvent::DestroyNotify { window }
-                | BackendEvent::MapNotify { window }
-                | BackendEvent::UnmapNotify { window } => {
-                    if let Some(&x11_win) = self.backend_to_x11.get(window) {
-                        x11_win
-                    } else {
-                        log::debug!("Received event for unknown backend window {:?}", window);
-                        continue;
-                    }
-                }
-            };
-
-            // Get window info for event mask checking
-            let (event_mask, _width, _height) =
-                if let Some(info) = self.window_info.get(&x11_window) {
-                    (info.event_mask, info.width, info.height)
-                } else {
-                    log::debug!(
-                        "No window info for X11 window 0x{:x}",
-                        x11_window.id().get()
-                    );
-                    continue;
-                };
-
-            // Track pointer position from events that carry coordinates
-            match &event {
-                BackendEvent::MotionNotify { x, y, .. }
-                | BackendEvent::ButtonPress { x, y, .. }
-                | BackendEvent::ButtonRelease { x, y, .. }
-                | BackendEvent::EnterNotify { x, y, .. } => {
-                    self.last_pointer_x = *x;
-                    self.last_pointer_y = *y;
-                    self.last_pointer_window = x11_window;
-                }
-                _ => {}
-            }
-
-            // Increment sequence number
-            self.event_sequence = self.event_sequence.wrapping_add(1);
-            let seq = self.event_sequence;
-
-            // Convert backend event to X11 wire format (32 bytes)
-            let encoded = match event {
-                BackendEvent::KeyPress {
-                    keycode,
-                    state,
-                    time,
-                    x,
-                    y,
-                    ..
-                } => {
-                    // Find window that wants KeyPress events (bit 0 = 0x0001)
-                    // Use event propagation to find child windows that want this event
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x0001) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants KeyPress starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    log::debug!(
-                        "KeyPress propagated from 0x{:x} to 0x{:x}",
-                        x11_window.id().get(),
-                        target_window.id().get()
-                    );
-                    Self::encode_key_event(
-                        2, // KeyPress event code
-                        keycode,
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        target_window,
-                        Window::new(0), // child
-                        x,
-                        y,
-                        x,
-                        y,
-                        state,
-                        true,
-                    )
-                }
-                BackendEvent::KeyRelease {
-                    keycode,
-                    state,
-                    time,
-                    x,
-                    y,
-                    ..
-                } => {
-                    // Find window that wants KeyRelease events (bit 1 = 0x0002)
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x0002) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants KeyRelease starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    Self::encode_key_event(
-                        3, // KeyRelease event code
-                        keycode,
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        target_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        state,
-                        true,
-                    )
-                }
-                BackendEvent::ButtonPress {
-                    button,
-                    state,
-                    time,
-                    x,
-                    y,
-                    ..
-                } => {
-                    // Find window that wants ButtonPress events (bit 2 = 0x0004)
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x0004) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants ButtonPress starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    Self::encode_key_event(
-                        4, // ButtonPress event code
-                        button,
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        target_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        state,
-                        true,
-                    )
-                }
-                BackendEvent::ButtonRelease {
-                    button,
-                    state,
-                    time,
-                    x,
-                    y,
-                    ..
-                } => {
-                    // Find window that wants ButtonRelease events (bit 3 = 0x0008)
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x0008) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants ButtonRelease starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    Self::encode_key_event(
-                        5, // ButtonRelease event code
-                        button,
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        target_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        state,
-                        true,
-                    )
-                }
-                BackendEvent::MotionNotify {
-                    state, time, x, y, ..
-                } => {
-                    // Check if window wants MotionNotify events (bit 6 = PointerMotion)
-                    if event_mask & 0x0040 == 0 {
-                        continue;
-                    }
-                    Self::encode_key_event(
-                        6, // MotionNotify event code
-                        0, // detail (Normal)
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        x11_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        state,
-                        true,
-                    )
-                }
-                BackendEvent::FocusIn { .. } => {
-                    // Find window that wants FocusChange events (bit 21 = 0x200000)
-                    // Use event propagation to find child windows that want this event
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x200000) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants FocusIn starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    log::debug!(
-                        "FocusIn propagated from 0x{:x} to 0x{:x}",
-                        x11_window.id().get(),
-                        target_window.id().get()
-                    );
-                    Self::encode_focus_event(9, 0, seq, target_window, 0) // Normal detail, Normal mode
-                }
-                BackendEvent::FocusOut { .. } => {
-                    // Find window that wants FocusChange events (bit 21 = 0x200000)
-                    // Use event propagation to find child windows that want this event
-                    let (target_window, _target_mask) =
-                        if let Some(result) = self.find_window_for_event(x11_window, 0x200000) {
-                            result
-                        } else {
-                            log::debug!(
-                                "No window wants FocusOut starting from 0x{:x}",
-                                x11_window.id().get()
-                            );
-                            continue;
-                        };
-                    log::debug!(
-                        "FocusOut propagated from 0x{:x} to 0x{:x}",
-                        x11_window.id().get(),
-                        target_window.id().get()
-                    );
-                    Self::encode_focus_event(10, 0, seq, target_window, 0)
-                }
-                BackendEvent::EnterNotify { x, y, time, .. } => {
-                    // Check if window wants EnterWindow events (bit 4)
-                    if event_mask & 0x0010 == 0 {
-                        continue;
-                    }
-                    Self::encode_enter_leave_event(
-                        7, // EnterNotify
-                        0, // detail (Ancestor)
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        x11_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        0, // state
-                        0, // mode (Normal)
-                        3, // same_screen_focus (same screen = 1, focus = 2)
-                    )
-                }
-                BackendEvent::LeaveNotify { x, y, time, .. } => {
-                    // Check if window wants LeaveWindow events (bit 5)
-                    if event_mask & 0x0020 == 0 {
-                        continue;
-                    }
-                    Self::encode_enter_leave_event(
-                        8, // LeaveNotify
-                        0,
-                        seq,
-                        Timestamp::new(time),
-                        self.root_window,
-                        x11_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        x,
-                        y,
-                        0,
-                        0,
-                        3,
-                    )
-                }
-                BackendEvent::Expose {
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } => {
-                    // Check if window wants Exposure events (bit 15)
-                    if event_mask & 0x8000 == 0 {
-                        continue;
-                    }
-                    Self::encode_expose_event(seq, x11_window, x, y, width, height, 0)
-                }
-                BackendEvent::Configure {
-                    x,
-                    y,
-                    width,
-                    height,
-                    ..
-                } => {
-                    // Update window info
-                    if let Some(info) = self.window_info.get_mut(&x11_window) {
-                        info.x = x;
-                        info.y = y;
-                        info.width = width;
-                        info.height = height;
-                    }
-                    // Check if window wants StructureNotify events (bit 17)
-                    if event_mask & 0x20000 == 0 {
-                        continue;
-                    }
-                    Self::encode_configure_notify_event(
-                        seq,
-                        x11_window,
-                        x11_window,
-                        Window::new(0),
-                        x,
-                        y,
-                        width,
-                        height,
-                        0,
-                        false,
-                    )
-                }
-                BackendEvent::DestroyNotify { .. }
-                | BackendEvent::MapNotify { .. }
-                | BackendEvent::UnmapNotify { .. } => {
-                    // These are handled elsewhere or not commonly needed
-                    continue;
-                }
-            };
-
-            log::debug!(
-                "Queuing event type {} for window 0x{:x}",
-                encoded[0],
-                x11_window.id().get()
-            );
-
-            // Queue the encoded event for the window
-            self.pending_events
-                .entry(x11_window)
-                .or_default()
-                .push(encoded);
-        }
-    }
-
-    /// Take pending events for a specific window
-    pub fn take_pending_events(&mut self, window: Window) -> Vec<Vec<u8>> {
-        self.pending_events.remove(&window).unwrap_or_default()
-    }
-
-    /// Take all pending events (for all windows owned by a client)
-    pub fn take_all_pending_events(&mut self) -> HashMap<Window, Vec<Vec<u8>>> {
-        std::mem::take(&mut self.pending_events)
-    }
-
-    // Helper to encode key/button/motion events (they share the same format)
-    #[allow(clippy::too_many_arguments)]
-    fn encode_key_event(
-        code: u8,
-        detail: u8,
-        sequence: u16,
-        time: Timestamp,
-        root: Window,
-        event: Window,
-        child: Window,
-        root_x: i16,
-        root_y: i16,
-        event_x: i16,
-        event_y: i16,
-        state: u16,
-        same_screen: bool,
-    ) -> Vec<u8> {
-        let mut buffer = vec![0u8; 32];
-        buffer[0] = code;
-        buffer[1] = detail;
-        buffer[2..4].copy_from_slice(&sequence.to_ne_bytes());
-        buffer[4..8].copy_from_slice(&time.get().to_ne_bytes());
-        buffer[8..12].copy_from_slice(&root.id().get().to_ne_bytes());
-        buffer[12..16].copy_from_slice(&event.id().get().to_ne_bytes());
-        buffer[16..20].copy_from_slice(&child.id().get().to_ne_bytes());
-        buffer[20..22].copy_from_slice(&root_x.to_ne_bytes());
-        buffer[22..24].copy_from_slice(&root_y.to_ne_bytes());
-        buffer[24..26].copy_from_slice(&event_x.to_ne_bytes());
-        buffer[26..28].copy_from_slice(&event_y.to_ne_bytes());
-        buffer[28..30].copy_from_slice(&state.to_ne_bytes());
-        buffer[30] = if same_screen { 1 } else { 0 };
-        buffer
-    }
-
-    fn encode_focus_event(code: u8, detail: u8, sequence: u16, event: Window, mode: u8) -> Vec<u8> {
-        let mut buffer = vec![0u8; 32];
-        buffer[0] = code;
-        buffer[1] = detail;
-        buffer[2..4].copy_from_slice(&sequence.to_ne_bytes());
-        buffer[4..8].copy_from_slice(&event.id().get().to_ne_bytes());
-        buffer[8] = mode;
-        buffer
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_enter_leave_event(
-        code: u8,
-        detail: u8,
-        sequence: u16,
-        time: Timestamp,
-        root: Window,
-        event: Window,
-        child: Window,
-        root_x: i16,
-        root_y: i16,
-        event_x: i16,
-        event_y: i16,
-        state: u16,
-        mode: u8,
-        same_screen_focus: u8,
-    ) -> Vec<u8> {
-        let mut buffer = vec![0u8; 32];
-        buffer[0] = code;
-        buffer[1] = detail;
-        buffer[2..4].copy_from_slice(&sequence.to_ne_bytes());
-        buffer[4..8].copy_from_slice(&time.get().to_ne_bytes());
-        buffer[8..12].copy_from_slice(&root.id().get().to_ne_bytes());
-        buffer[12..16].copy_from_slice(&event.id().get().to_ne_bytes());
-        buffer[16..20].copy_from_slice(&child.id().get().to_ne_bytes());
-        buffer[20..22].copy_from_slice(&root_x.to_ne_bytes());
-        buffer[22..24].copy_from_slice(&root_y.to_ne_bytes());
-        buffer[24..26].copy_from_slice(&event_x.to_ne_bytes());
-        buffer[26..28].copy_from_slice(&event_y.to_ne_bytes());
-        buffer[28..30].copy_from_slice(&state.to_ne_bytes());
-        buffer[30] = mode;
-        buffer[31] = same_screen_focus;
-        buffer
-    }
-
-    fn encode_expose_event(
-        sequence: u16,
-        window: Window,
-        x: u16,
-        y: u16,
-        width: u16,
-        height: u16,
-        count: u16,
-    ) -> Vec<u8> {
-        let mut buffer = vec![0u8; 32];
-        buffer[0] = 12; // Expose event code
-        buffer[2..4].copy_from_slice(&sequence.to_ne_bytes());
-        buffer[4..8].copy_from_slice(&window.id().get().to_ne_bytes());
-        buffer[8..10].copy_from_slice(&x.to_ne_bytes());
-        buffer[10..12].copy_from_slice(&y.to_ne_bytes());
-        buffer[12..14].copy_from_slice(&width.to_ne_bytes());
-        buffer[14..16].copy_from_slice(&height.to_ne_bytes());
-        buffer[16..18].copy_from_slice(&count.to_ne_bytes());
-        buffer
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_configure_notify_event(
-        sequence: u16,
-        event: Window,
-        window: Window,
-        above_sibling: Window,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-        border_width: u16,
-        override_redirect: bool,
-    ) -> Vec<u8> {
-        let mut buffer = vec![0u8; 32];
-        buffer[0] = 22; // ConfigureNotify event code
-        buffer[2..4].copy_from_slice(&sequence.to_ne_bytes());
-        buffer[4..8].copy_from_slice(&event.id().get().to_ne_bytes());
-        buffer[8..12].copy_from_slice(&window.id().get().to_ne_bytes());
-        buffer[12..16].copy_from_slice(&above_sibling.id().get().to_ne_bytes());
-        buffer[16..18].copy_from_slice(&x.to_ne_bytes());
-        buffer[18..20].copy_from_slice(&y.to_ne_bytes());
-        buffer[20..22].copy_from_slice(&width.to_ne_bytes());
-        buffer[22..24].copy_from_slice(&height.to_ne_bytes());
-        buffer[24..26].copy_from_slice(&border_width.to_ne_bytes());
-        buffer[26] = if override_redirect { 1 } else { 0 };
-        buffer
     }
 }

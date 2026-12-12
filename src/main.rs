@@ -315,7 +315,10 @@ fn main() {
 
     // Create server
     let server = match server::Server::new(backend) {
-        Ok(s) => s,
+        Ok(mut s) => {
+            s.set_security_policy(config.security.clone());
+            s
+        }
         Err(e) => {
             eprintln!("Error: Failed to initialize server: {}", e);
             process::exit(1);
