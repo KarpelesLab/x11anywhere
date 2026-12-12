@@ -1312,6 +1312,18 @@ pub trait Backend: Send {
         // Backends can override to query real font metrics from the system
         Ok(None)
     }
+
+    /// Called when a client opens font `font_id` (its X11 XID) by `name`.
+    /// [`BackendGC::font`] holds these ids, so backends that render text
+    /// with real fonts can open a native counterpart here.
+    fn open_font(&mut self, _font_id: u32, _name: &str) -> BackendResult<()> {
+        Ok(())
+    }
+
+    /// Called when font `font_id` (previously passed to `open_font`) is closed
+    fn close_font(&mut self, _font_id: u32) -> BackendResult<()> {
+        Ok(())
+    }
 }
 
 /// Helper function to interpolate X coordinate along a line at a given Y

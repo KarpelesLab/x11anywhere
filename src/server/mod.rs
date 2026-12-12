@@ -1719,12 +1719,14 @@ impl Server {
         };
 
         self.fonts.insert(font_id, font_info);
+        let _ = self.backend.open_font(font_id, font_name);
     }
 
     /// Close a font
     pub fn close_font(&mut self, font_id: u32) {
         log::debug!("Closing font: id=0x{:x}", font_id);
         self.fonts.remove(&font_id);
+        let _ = self.backend.close_font(font_id);
     }
 
     /// Query font information

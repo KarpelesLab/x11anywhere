@@ -42,7 +42,63 @@ pub struct X11Backend {
     // Cursor font for creating standard cursors
     cursor_font_id: Option<u32>,
 
+    // Client font XID -> upstream font XID, for fonts opened via OpenFont
+    fonts: HashMap<u32, u32>,
+    // Upstream fonts by lower-cased name: (upstream XID, number of client
+    // fonts using it). Several client fonts with the same name share one.
+    upstream_fonts: HashMap<String, (u32, usize)>,
+
+    // Events read from the connection while waiting for a reply; delivered
+    // by the next poll_events / wait_for_event
+    pending_events: std::collections::VecDeque<[u8; 32]>,
+
     debug: bool,
+}
+
+/// Build an OpenFont request (opcode 45): fid(4), name-length(2), pad(2), name
+fn open_font_request(font_id: u32, name: &[u8]) -> Vec<u8> {
+    let pad = (4 - name.len() % 4) % 4;
+    let mut req = Vec::with_capacity(12 + name.len() + pad);
+    req.push(45);
+    req.push(0);
+    req.extend_from_slice(&((3 + (name.len() + pad) / 4) as u16).to_le_bytes());
+    req.extend_from_slice(&font_id.to_le_bytes());
+    req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    req.extend_from_slice(&[0, 0]);
+    req.extend_from_slice(name);
+    req.extend(std::iter::repeat_n(0u8, pad));
+    req
+}
+
+/// Build an ImageText8 (opcode 76) or, when `text` has characters beyond
+/// Latin-1, ImageText16 (opcode 77, big-endian CHAR2B) request. At most 255
+/// characters are sent (the protocol limit for one request).
+fn image_text_request(drawable: u32, gc_id: u32, x: i16, y: i16, text: &str) -> Vec<u8> {
+    let chars: Vec<u32> = text.chars().take(255).map(|c| c as u32).collect();
+    let wide = chars.iter().any(|&c| c > 0xff);
+    let bytes: Vec<u8> = if wide {
+        chars
+            .iter()
+            .flat_map(|&c| {
+                let c = if c > 0xffff { u32::from('?') } else { c };
+                [(c >> 8) as u8, c as u8]
+            })
+            .collect()
+    } else {
+        chars.iter().map(|&c| c as u8).collect()
+    };
+    let pad = (4 - bytes.len() % 4) % 4;
+    let mut req = Vec::with_capacity(16 + bytes.len() + pad);
+    req.push(if wide { 77 } else { 76 });
+    req.push(chars.len() as u8);
+    req.extend_from_slice(&((4 + (bytes.len() + pad) / 4) as u16).to_le_bytes());
+    req.extend_from_slice(&drawable.to_le_bytes());
+    req.extend_from_slice(&gc_id.to_le_bytes());
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req.extend_from_slice(&bytes);
+    req.extend(std::iter::repeat_n(0u8, pad));
+    req
 }
 
 impl X11Backend {
@@ -64,6 +120,9 @@ impl X11Backend {
             resource_id_mask: 0,
             default_font_id: None,
             cursor_font_id: None,
+            fonts: HashMap::new(),
+            upstream_fonts: HashMap::new(),
+            pending_events: std::collections::VecDeque::new(),
             debug: true,
         }
     }
@@ -106,17 +165,19 @@ impl X11Backend {
             .as_mut()
             .ok_or("Not connected to X server")?;
         let mut header = [0u8; 32];
-        conn.read_exact(&mut header)
-            .map_err(|e| format!("Failed to read reply header: {}", e))?;
-
-        let reply_type = header[0];
-        if reply_type == 0 {
-            // Error response
-            let error_code = header[1];
-            return Err(format!("X11 error: code={}", error_code).into());
-        }
-        if reply_type != 1 {
-            return Err(format!("Unexpected reply type: {}", reply_type).into());
+        loop {
+            conn.read_exact(&mut header)
+                .map_err(|e| format!("Failed to read reply header: {}", e))?;
+            match header[0] {
+                0 => {
+                    // Error response
+                    let error_code = header[1];
+                    return Err(format!("X11 error: code={}", error_code).into());
+                }
+                1 => break,
+                // An event arrived before the reply: keep it for poll_events
+                _ => self.pending_events.push_back(header),
+            }
         }
 
         // Get the additional data length (in 4-byte units)
@@ -289,26 +350,8 @@ impl X11Backend {
     /// Open a default font for text rendering
     fn open_default_font(&mut self) -> BackendResult<()> {
         let font_id = self.allocate_server_resource_id();
-
-        // Try to open "fixed" font - a common fallback font on X11 systems
-        let font_name = b"fixed";
-        let name_len = font_name.len();
-        let name_pad = (4 - (name_len % 4)) % 4;
-
-        // Build OpenFont request (opcode 45)
-        // Format: opcode(1), pad(1), length(2), fid(4), name_length(2), pad(2), name
-        let mut req = Vec::new();
-        req.push(45); // Opcode: OpenFont
-        req.push(0); // Padding
-        let length = 3 + (name_len + name_pad) / 4;
-        req.extend_from_slice(&(length as u16).to_le_bytes());
-        req.extend_from_slice(&font_id.to_le_bytes());
-        req.extend_from_slice(&(name_len as u16).to_le_bytes());
-        req.extend_from_slice(&[0, 0]); // padding
-        req.extend_from_slice(font_name);
-        req.extend(std::iter::repeat_n(0u8, name_pad));
-
-        self.send_request(&req)?;
+        // "fixed" is a common fallback font on X11 systems
+        self.send_request(&open_font_request(font_id, b"fixed"))?;
         self.default_font_id = Some(font_id);
 
         if self.debug {
@@ -316,6 +359,35 @@ impl X11Backend {
         }
 
         Ok(())
+    }
+
+    /// Ask the upstream server (ListFonts, max 1 name) whether a font name or
+    /// pattern exists, so OpenFont is only sent when it cannot fail
+    fn upstream_font_exists(&mut self, name: &str) -> BackendResult<bool> {
+        let name = name.as_bytes();
+        if name.is_empty() || name.len() > u16::MAX as usize {
+            return Ok(false);
+        }
+        let pad = (4 - name.len() % 4) % 4;
+        // ListFonts (opcode 49): max-names(2), pattern-length(2), pattern
+        let mut req = Vec::with_capacity(8 + name.len() + pad);
+        req.push(49);
+        req.push(0);
+        req.extend_from_slice(&((2 + (name.len() + pad) / 4) as u16).to_le_bytes());
+        req.extend_from_slice(&1u16.to_le_bytes());
+        req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        req.extend_from_slice(name);
+        req.extend(std::iter::repeat_n(0u8, pad));
+        let reply = self.send_request_with_reply(&req)?;
+        Ok(reply.len() >= 10 && u16::from_le_bytes([reply[8], reply[9]]) > 0)
+    }
+
+    /// Upstream font to draw text with `gc`: the GC's font if it was opened
+    /// through [`Backend::open_font`], else the default "fixed" font
+    fn text_font_for(&self, gc: &BackendGC) -> Option<u32> {
+        gc.font
+            .and_then(|f| self.fonts.get(&f).copied())
+            .or(self.default_font_id)
     }
 
     /// Create a GC on the server with the complete state of `gc` and an
@@ -1368,8 +1440,8 @@ impl Backend for X11Backend {
         y: i16,
         text: &str,
     ) -> BackendResult<()> {
-        // Check if we have a font
-        let font_id = match self.default_font_id {
+        // Use the GC's font (falling back to "fixed")
+        let font_id = match self.text_font_for(gc) {
             Some(id) => id,
             None => return Ok(()), // No font available, silently skip
         };
@@ -1397,29 +1469,7 @@ impl Backend for X11Backend {
         // Create GC with font
         let gc_id = self.alloc_gc_id();
         self.create_server_gc_with_font(server_drawable, gc_id, gc, Some(font_id))?;
-
-        // Convert to bytes (Latin-1 encoding, truncate to 255 chars max per request)
-        let text_bytes: Vec<u8> = text.chars().take(255).map(|c| c as u8).collect();
-        let text_len = text_bytes.len();
-        let text_pad = (4 - ((16 + text_len) % 4)) % 4;
-
-        // Build ImageText8 request (opcode 76)
-        // Format: opcode(1), n(1), length(2), drawable(4), gc(4), x(2), y(2), string
-        let mut req = Vec::new();
-        req.push(76); // Opcode: ImageText8
-        req.push(text_len as u8); // n (string length)
-        let length = 4 + (text_len + text_pad) / 4;
-        req.extend_from_slice(&(length as u16).to_le_bytes());
-        req.extend_from_slice(&server_drawable.to_le_bytes());
-        req.extend_from_slice(&gc_id.to_le_bytes());
-        req.extend_from_slice(&x.to_le_bytes());
-        req.extend_from_slice(&y.to_le_bytes());
-        req.extend_from_slice(&text_bytes);
-
-        // Pad to 4-byte boundary
-        req.extend(std::iter::repeat_n(0u8, text_pad));
-
-        self.send_request(&req)?;
+        self.send_request(&image_text_request(server_drawable, gc_id, x, y, text))?;
         self.free_server_gc(gc_id)?;
 
         if self.debug {
@@ -1930,7 +1980,7 @@ impl Backend for X11Backend {
 
     fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {
         // Collect raw event buffers first to avoid borrow issues
-        let mut raw_events: Vec<[u8; 32]> = Vec::new();
+        let mut raw_events: Vec<[u8; 32]> = self.pending_events.drain(..).collect();
 
         if let Some(ref mut conn) = self.connection {
             // Set non-blocking temporarily
@@ -1974,6 +2024,11 @@ impl Backend for X11Backend {
     }
 
     fn wait_for_event(&mut self) -> BackendResult<BackendEvent> {
+        while let Some(buf) = self.pending_events.pop_front() {
+            if let Some(event) = self.parse_x11_event(&buf) {
+                return Ok(event);
+            }
+        }
         if let Some(ref mut conn) = self.connection {
             let mut buf = [0u8; 32];
             conn.read_exact(&mut buf)
@@ -2060,27 +2115,17 @@ impl Backend for X11Backend {
             return Ok(None);
         }
 
+        // Opening a missing font makes the upstream server answer with an
+        // asynchronous error; check first so no error is ever generated
+        if !self.upstream_font_exists(font_name)? {
+            return Ok(None);
+        }
+
         // Allocate a temporary font ID for querying
         let font_id = self.allocate_server_resource_id();
 
         // Step 1: Open the font on the upstream X server (opcode 45)
-        let name_bytes = font_name.as_bytes();
-        let name_len = name_bytes.len();
-        let name_pad = (4 - (name_len % 4)) % 4;
-
-        let mut req = Vec::new();
-        req.push(45); // Opcode: OpenFont
-        req.push(0); // Padding
-        let length = 3 + (name_len + name_pad) / 4;
-        req.extend_from_slice(&(length as u16).to_le_bytes());
-        req.extend_from_slice(&font_id.to_le_bytes());
-        req.extend_from_slice(&(name_len as u16).to_le_bytes());
-        req.extend_from_slice(&[0, 0]); // padding
-        req.extend_from_slice(name_bytes);
-        req.extend(std::iter::repeat_n(0u8, name_pad));
-
-        self.send_request(&req)?;
-        self.flush()?;
+        self.send_request(&open_font_request(font_id, font_name.as_bytes()))?;
 
         // Step 2: Query the font (opcode 47)
         let mut query_req = Vec::new();
@@ -2191,6 +2236,63 @@ impl Backend for X11Backend {
             registry,
             encoding,
         }))
+    }
+
+    fn open_font(&mut self, font_id: u32, name: &str) -> BackendResult<()> {
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        // A reused client XID replaces the previous font
+        self.close_font(font_id)?;
+        let key = name.to_ascii_lowercase();
+        let upstream = match self.upstream_fonts.get_mut(&key) {
+            Some((id, refs)) => {
+                *refs += 1;
+                *id
+            }
+            None => {
+                if !self.upstream_font_exists(name)? {
+                    if self.debug {
+                        log::debug!("Font '{}' not found upstream; text uses 'fixed'", name);
+                    }
+                    return Ok(());
+                }
+                let id = self.allocate_server_resource_id();
+                self.send_request(&open_font_request(id, name.as_bytes()))?;
+                self.upstream_fonts.insert(key, (id, 1));
+                id
+            }
+        };
+        self.fonts.insert(font_id, upstream);
+        if self.debug {
+            log::debug!(
+                "Font 0x{:x} '{}' -> upstream font 0x{:x}",
+                font_id,
+                name,
+                upstream
+            );
+        }
+        Ok(())
+    }
+
+    fn close_font(&mut self, font_id: u32) -> BackendResult<()> {
+        let Some(upstream) = self.fonts.remove(&font_id) else {
+            return Ok(());
+        };
+        let key = self
+            .upstream_fonts
+            .iter()
+            .find(|(_, &(id, _))| id == upstream)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = key {
+            let refs = &mut self.upstream_fonts.get_mut(&key).unwrap().1;
+            *refs -= 1;
+            if *refs == 0 {
+                self.upstream_fonts.remove(&key);
+                self.close_upstream_font(upstream)?;
+            }
+        }
+        Ok(())
     }
 
     fn create_standard_cursor(
@@ -2482,23 +2584,7 @@ impl X11Backend {
         // Allocate a font ID for the cursor font
         let font_id = self.allocate_server_resource_id();
 
-        // OpenFont (opcode 45) for "cursor" font
-        let font_name = b"cursor";
-        let name_len = font_name.len();
-        let name_pad = (4 - (name_len % 4)) % 4;
-
-        let mut req = Vec::new();
-        req.push(45); // Opcode: OpenFont
-        req.push(0); // Padding
-        let length = 3 + (name_len + name_pad) / 4;
-        req.extend_from_slice(&(length as u16).to_le_bytes());
-        req.extend_from_slice(&font_id.to_le_bytes());
-        req.extend_from_slice(&(name_len as u16).to_le_bytes());
-        req.extend_from_slice(&[0, 0]); // padding
-        req.extend_from_slice(font_name);
-        req.extend(std::iter::repeat_n(0u8, name_pad));
-
-        self.send_request(&req)?;
+        self.send_request(&open_font_request(font_id, b"cursor"))?;
         self.flush()?;
 
         self.cursor_font_id = Some(font_id);
@@ -2812,6 +2898,53 @@ mod gc_tests {
             ..gc
         };
         assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn open_font_request_layout() {
+        let req = open_font_request(0x0040_0001, b"9x15");
+        assert_eq!(req.len(), 16);
+        assert_eq!(req[0], 45);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]), 4);
+        assert_eq!(&req[4..8], &0x0040_0001u32.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([req[8], req[9]]), 4);
+        assert_eq!(&req[12..16], b"9x15");
+        let req = open_font_request(1, b"fixed");
+        assert_eq!(req.len(), 20);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+    }
+
+    #[test]
+    fn image_text_requests() {
+        let req = image_text_request(0x10, 0x20, 3, -4, "hi\u{e9}");
+        assert_eq!((req[0], req[1]), (76, 3));
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        assert_eq!(&req[12..14], &3i16.to_le_bytes());
+        assert_eq!(&req[14..16], &(-4i16).to_le_bytes());
+        assert_eq!(&req[16..19], &[b'h', b'i', 0xe9]);
+
+        // Characters beyond Latin-1 switch to ImageText16 (big-endian CHAR2B)
+        let req = image_text_request(0x10, 0x20, 0, 0, "a\u{263a}");
+        assert_eq!((req[0], req[1]), (77, 2));
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        assert_eq!(&req[16..20], &[0x00, b'a', 0x26, 0x3a]);
+
+        let long: String = std::iter::repeat_n('x', 300).collect();
+        let req = image_text_request(0, 0, 0, 0, &long);
+        assert_eq!(req[1], 255);
+    }
+
+    #[test]
+    fn text_uses_gc_font() {
+        let mut backend = X11Backend::new(":99");
+        backend.default_font_id = Some(0x100);
+        backend.fonts.insert(0x0200_0001, 0x101);
+        let mut gc = BackendGC::default();
+        assert_eq!(backend.text_font_for(&gc), Some(0x100));
+        gc.font = Some(0x0200_0001);
+        assert_eq!(backend.text_font_for(&gc), Some(0x101));
+        gc.font = Some(0x0200_0002); // unknown -> default
+        assert_eq!(backend.text_font_for(&gc), Some(0x100));
     }
 
     #[test]
