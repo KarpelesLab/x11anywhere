@@ -11,6 +11,8 @@ pub use r#trait::*;
 
 // Keyboard layout shared by the server and the backends
 pub mod keymap;
+// KeyboardMapping is only named by backends that forward an upstream keymap
+#[allow(unused_imports)]
 pub use keymap::{KeyboardLayout, KeyboardMapping, ModifierMapping};
 
 // Null backend (always available for testing)
