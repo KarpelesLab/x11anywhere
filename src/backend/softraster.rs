@@ -602,6 +602,38 @@ pub fn clip_copy(
     (sx, sy, w, h, dx, dy)
 }
 
+/// Paint an X11 window border: the `border`-pixel-wide frame inside the
+/// `outer` rectangle (x, y, width, height), into a row-major pixel buffer
+/// of `stride` pixels per row, limited to `clip` (x0, y0, x1, y1, exclusive)
+/// and to the buffer itself.
+pub fn draw_frame(
+    out: &mut [u32],
+    stride: i32,
+    clip: (i32, i32, i32, i32),
+    outer: (i32, i32, i32, i32),
+    border: i32,
+    pixel: u32,
+) {
+    if border <= 0 || stride <= 0 {
+        return;
+    }
+    let rows = out.len() as i32 / stride;
+    let (ox, oy, ow, oh) = outer;
+    let x0 = clip.0.max(ox).max(0);
+    let y0 = clip.1.max(oy).max(0);
+    let x1 = clip.2.min(ox + ow).min(stride);
+    let y1 = clip.3.min(oy + oh).min(rows);
+    for y in y0..y1 {
+        let in_band = y < oy + border || y >= oy + oh - border;
+        let row = (y * stride) as usize;
+        for x in x0..x1 {
+            if in_band || x < ox + border || x >= ox + ow - border {
+                out[row + x as usize] = pixel;
+            }
+        }
+    }
+}
+
 /// A set of horizontal spans, clipped to a `width` x `height` area.
 #[derive(Debug, Clone)]
 pub struct SpanBuf {
@@ -1466,6 +1498,30 @@ mod tests {
 
     const RED: u32 = 0xff0000;
     const WHITE: u32 = 0xffffff;
+
+    #[test]
+    fn frame_surrounds_interior_and_is_clipped() {
+        // 8x6 buffer, frame (1,1) 6x4 with a 1-pixel border
+        let mut buf = vec![0u32; 8 * 6];
+        draw_frame(&mut buf, 8, (0, 0, 8, 6), (1, 1, 6, 4), 1, 7);
+        let at = |b: &[u32], x: usize, y: usize| b[y * 8 + x];
+        assert_eq!(at(&buf, 1, 1), 7);
+        assert_eq!(at(&buf, 6, 4), 7);
+        assert_eq!(at(&buf, 3, 1), 7);
+        assert_eq!(at(&buf, 1, 3), 7);
+        assert_eq!(at(&buf, 2, 2), 0, "interior untouched");
+        assert_eq!(at(&buf, 5, 3), 0);
+        assert_eq!(at(&buf, 0, 0), 0, "outside untouched");
+        assert_eq!(at(&buf, 7, 5), 0);
+        assert_eq!(buf.iter().filter(|&&p| p == 7).count(), 6 * 4 - 4 * 2);
+        // Clip to the left half; frames partly outside the buffer are safe
+        let mut buf = vec![0u32; 8 * 6];
+        draw_frame(&mut buf, 8, (0, 0, 4, 6), (-2, -2, 20, 20), 3, 9);
+        assert_eq!(at(&buf, 0, 5), 9);
+        assert_eq!(at(&buf, 3, 0), 9);
+        assert_eq!(at(&buf, 3, 5), 0, "interior");
+        assert_eq!(at(&buf, 4, 0), 0, "clipped");
+    }
 
     fn count(c: &Canvas, pixel: u32) -> usize {
         let mut n = 0;

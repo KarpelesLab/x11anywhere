@@ -16,7 +16,7 @@
 //! The protocol is spoken by the pure-Rust `wayland-backend` implementation,
 //! so no system libwayland is needed at build or run time.
 
-use super::softraster::{clip_copy, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke};
+use super::softraster::{clip_copy, draw_frame, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke};
 use super::*;
 use crate::protocol::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -130,6 +130,8 @@ struct Win {
     x: i32,
     y: i32,
     border_width: i32,
+    /// Border pixel (None: not set, drawn black)
+    border_pixel: Option<u32>,
     canvas: Canvas,
     background: Option<u32>,
     mapped: bool,
@@ -244,6 +246,8 @@ pub struct WlState {
     cursor_buffer: Option<ShmBuffer>,
     /// Cursor currently shown: (cursor id or None for the default, generation).
     current_cursor: Option<(Option<usize>, u64)>,
+    /// Pointer hidden (XFIXES HideCursor)
+    cursor_hidden: bool,
 }
 
 impl WlState {
@@ -288,6 +292,7 @@ impl WlState {
             cursor_surface: None,
             cursor_buffer: None,
             current_cursor: None,
+            cursor_hidden: false,
         }
     }
 
@@ -572,6 +577,16 @@ impl WlState {
         let Some(win) = self.pointer_win else {
             return;
         };
+        if self.cursor_hidden {
+            // A null surface hides the pointer over our surfaces
+            if force || self.current_cursor.is_some() {
+                if let Some(pointer) = &self.pointer {
+                    pointer.set_cursor(self.pointer_serial, None, 0, 0);
+                }
+                self.current_cursor = None;
+            }
+            return;
+        }
         let cursor = self.effective_cursor(win);
         let key = (cursor, self.cursor_generation);
         if !force && self.current_cursor == Some(key) {
@@ -685,6 +700,18 @@ impl WlState {
         let ay = oy + win.y + win.border_width;
         let cw = win.canvas.width();
         let ch = win.canvas.height();
+        // X11 borders surround the window, outside its width and height
+        if win.border_width > 0 {
+            let bw = win.border_width;
+            draw_frame(
+                out,
+                stride,
+                clip,
+                (ax - bw, ay - bw, cw + 2 * bw, ch + 2 * bw),
+                bw,
+                win.border_pixel.unwrap_or(0) & 0xff_ffff,
+            );
+        }
         let x0 = clip.0.max(ax);
         let y0 = clip.1.max(ay);
         let x1 = clip.2.min(ax + cw);
@@ -1971,6 +1998,7 @@ impl Backend for WaylandBackend {
                 x: params.x as i32,
                 y: params.y as i32,
                 border_width: params.border_width as i32,
+                border_pixel: params.border_pixel,
                 canvas,
                 background: params.background_pixel,
                 mapped: false,
@@ -2405,6 +2433,95 @@ impl Backend for WaylandBackend {
         Ok((depth, visual, data))
     }
 
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        let id = window.0;
+        if !self.state.windows.contains_key(&id) {
+            return Err("Window not found".into());
+        }
+        let new_parent = new_parent
+            .map(|p| p.0)
+            .filter(|p| self.state.windows.contains_key(p));
+        if new_parent.is_some_and(|p| self.state.is_ancestor_or_self(id, p)) {
+            return Err("Cannot reparent a window into its own subtree".into());
+        }
+        let old_parent = self.state.windows[&id].parent;
+        // The old location must be redrawn without the window
+        self.state.mark_dirty(id);
+        if let Some(p) = old_parent {
+            if let Some(pw) = self.state.windows.get_mut(&p) {
+                pw.children.retain(|&c| c != id);
+            }
+        }
+        // A top-level becoming a child loses its shell surface (child
+        // windows are composited into their top-level's buffer); a child
+        // becoming a top-level gets one when (re)mapped.
+        let was_toplevel = old_parent.is_none();
+        if was_toplevel && new_parent.is_some() {
+            self.state.forget_input_subtree(id);
+            self.state.drop_shell(id);
+            self.state.dirty.remove(&id);
+        }
+        {
+            let win = self.state.windows.get_mut(&id).unwrap();
+            win.parent = new_parent;
+            win.x = x as i32;
+            win.y = y as i32;
+        }
+        match new_parent {
+            Some(p) => {
+                if let Some(pw) = self.state.windows.get_mut(&p) {
+                    pw.children.push(id);
+                }
+            }
+            None => {
+                if !was_toplevel {
+                    self.state.forget_input_subtree(id);
+                }
+                if self.state.windows[&id].mapped {
+                    self.state.create_shell(id)?;
+                }
+            }
+        }
+        self.state.mark_dirty(id);
+        self.state.update_pointer_window();
+        Ok(())
+    }
+
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        let win = self
+            .state
+            .windows
+            .get_mut(&window.0)
+            .ok_or("Window not found")?;
+        win.border_width = width as i32;
+        if pixel.is_some() {
+            win.border_pixel = pixel;
+        }
+        self.state.mark_dirty(window.0);
+        Ok(())
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        if self.state.cursor_hidden != visible {
+            return Ok(());
+        }
+        self.state.cursor_hidden = !visible;
+        self.state.current_cursor = None;
+        self.state.update_cursor(true);
+        Ok(())
+    }
+
     fn create_standard_cursor(
         &mut self,
         cursor_shape: StandardCursor,
@@ -2586,9 +2703,12 @@ mod tests {
         assert_eq!((w, h), (100, 100));
         // Child content starts at (x + border, y + border)
         assert_eq!(px[21 * 100 + 11], 0xff0000);
-        assert_eq!(px[20 * 100 + 10], 0xffffff);
         assert_eq!(px[50 * 100 + 40], 0xff0000);
-        assert_eq!(px[51 * 100 + 41], 0xffffff);
+        // ... surrounded by its 1-pixel border (black: no border pixel set)
+        assert_eq!(px[20 * 100 + 10], 0x000000);
+        assert_eq!(px[51 * 100 + 41], 0x000000);
+        assert_eq!(px[19 * 100 + 9], 0xffffff);
+        assert_eq!(px[52 * 100 + 42], 0xffffff);
     }
 
     #[test]
@@ -2626,6 +2746,118 @@ mod tests {
         let (_, _, back) = b.get_image(d, 51, 51, 1, 1, !0, 2).unwrap();
         assert_eq!(back, vec![0x56, 0x34, 0x12, 0x00]);
         assert!(b.state.dirty.contains(&top.0));
+    }
+
+    #[test]
+    fn child_border_is_composited_outside_the_window() {
+        let (mut b, top, child) = backend_with_windows();
+        b.state.windows.get_mut(&child.0).unwrap().mapped = true;
+        // No border pixel set: black border around the 30x30 child at (11,21)
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[20 * 100 + 10], 0x000000);
+        assert_eq!(px[51 * 100 + 41], 0x000000);
+        assert_eq!(px[21 * 100 + 11], 0xff0000);
+        assert_eq!(px[19 * 100 + 9], 0xffffff);
+        b.set_window_border(child, 3, Some(0x00ff00)).unwrap();
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        // Content moved to (13, 23); 3-pixel green frame from (10, 20)
+        assert_eq!(px[20 * 100 + 10], 0x00ff00);
+        assert_eq!(px[22 * 100 + 12], 0x00ff00);
+        assert_eq!(px[23 * 100 + 13], 0xff0000);
+        assert_eq!(px[55 * 100 + 45], 0x00ff00);
+        assert_eq!(px[56 * 100 + 46], 0xffffff);
+        // Width only: keeps the pixel
+        b.set_window_border(child, 1, None).unwrap();
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[20 * 100 + 10], 0x00ff00);
+        assert_eq!(px[21 * 100 + 11], 0xff0000);
+    }
+
+    #[test]
+    fn reparent_moves_windows_between_parents_and_top_level() {
+        let (mut b, top, child) = backend_with_windows();
+        let other = b
+            .create_window(WindowParams {
+                parent: None,
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 50,
+                border_width: 0,
+                class: WindowClass::InputOutput,
+                background_pixel: Some(0),
+                border_pixel: None,
+                event_mask: 0,
+                override_redirect: false,
+            })
+            .unwrap();
+        // child: top -> other
+        b.reparent_window(child, Some(other), 4, 5).unwrap();
+        assert!(b.state.windows[&top.0].children.is_empty());
+        assert_eq!(b.state.windows[&other.0].children, vec![child.0]);
+        let w = &b.state.windows[&child.0];
+        assert_eq!((w.parent, w.x, w.y), (Some(other.0), 4, 5));
+        assert_eq!(b.state.surface_origin(child.0), (5, 6));
+        // child -> top level
+        b.reparent_window(child, None, 30, 40).unwrap();
+        assert!(b.state.windows[&other.0].children.is_empty());
+        assert_eq!(b.state.windows[&child.0].parent, None);
+        assert_eq!(b.state.root_of(child.0), child.0);
+        // top level `top` under `child`, then a cycle is refused
+        b.reparent_window(top, Some(child), 1, 1).unwrap();
+        assert_eq!(b.state.windows[&child.0].children, vec![top.0]);
+        assert_eq!(b.state.root_of(top.0), child.0);
+        assert!(b.reparent_window(child, Some(top), 0, 0).is_err());
+        assert_eq!(b.state.windows[&child.0].parent, None);
+    }
+
+    #[test]
+    fn cursor_visibility_flag() {
+        let mut b = WaylandBackend::new();
+        b.set_cursor_visible(false).unwrap();
+        assert!(b.state.cursor_hidden);
+        b.set_cursor_visible(false).unwrap();
+        assert!(b.state.cursor_hidden);
+        b.set_cursor_visible(true).unwrap();
+        assert!(!b.state.cursor_hidden);
+    }
+
+    #[test]
+    fn default_copy_plane_uses_foreground_and_background() {
+        let (mut b, top, _) = backend_with_windows();
+        let d = BackendDrawable::Window(top);
+        // Source pixmap: left column has bit 0x10 set, right column not
+        let pix = b.create_pixmap(2, 2, 24).unwrap();
+        let pd = BackendDrawable::Pixmap(pix);
+        let solid = |fg| BackendGC {
+            foreground: fg,
+            ..Default::default()
+        };
+        b.fill_rectangle(pd, &solid(0x000010), 0, 0, 1, 2).unwrap();
+        b.fill_rectangle(pd, &solid(0xffffef), 1, 0, 1, 2).unwrap();
+        let gc = BackendGC {
+            foreground: 0x0000ff,
+            background: 0x00ff00,
+            ..Default::default()
+        };
+        b.copy_plane(pd, d, &gc, 0, 0, 2, 2, 60, 60, 0x10).unwrap();
+        assert_eq!(pixel(&mut b, d, 60, 60), 0x0000ff);
+        assert_eq!(pixel(&mut b, d, 60, 61), 0x0000ff);
+        assert_eq!(pixel(&mut b, d, 61, 60), 0x00ff00);
+        assert_eq!(pixel(&mut b, d, 62, 60), 0xffffff, "outside untouched");
+        // Depth-1 source, Xor function
+        let bm = b.create_pixmap(1, 1, 1).unwrap();
+        b.fill_rectangle(BackendDrawable::Pixmap(bm), &solid(1), 0, 0, 1, 1)
+            .unwrap();
+        let xor = BackendGC {
+            function: GCFunction::Xor,
+            foreground: 0xffffff,
+            background: 0,
+            ..Default::default()
+        };
+        b.copy_plane(BackendDrawable::Pixmap(bm), d, &xor, 0, 0, 1, 1, 60, 60, 1)
+            .unwrap();
+        assert_eq!(pixel(&mut b, d, 60, 60), 0xffff00);
     }
 
     #[test]
