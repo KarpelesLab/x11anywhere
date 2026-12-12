@@ -1686,6 +1686,96 @@ impl Server {
         Ok(())
     }
 
+    /// Copy one bit plane of a drawable (CopyPlane). The caller validates
+    /// `plane` and clips the source rectangle to the source bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_plane(
+        &mut self,
+        src_drawable: Drawable,
+        dst_drawable: Drawable,
+        gc: GContext,
+        src_x: i16,
+        src_y: i16,
+        dst_x: i16,
+        dst_y: i16,
+        width: u16,
+        height: u16,
+        plane: u32,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let backend_gc = match self.gcs.get(&gc) {
+            Some(gc) => gc,
+            None => return Err("Invalid GC".into()),
+        };
+        let backend_src = self.get_backend_drawable(src_drawable)?;
+        let backend_dst = self.get_backend_drawable(dst_drawable)?;
+        self.backend.copy_plane(
+            backend_src,
+            backend_dst,
+            backend_gc,
+            src_x,
+            src_y,
+            width,
+            height,
+            dst_x,
+            dst_y,
+            plane,
+        )?;
+        self.backend.flush()?;
+        Ok(())
+    }
+
+    /// Width, height and depth of a drawable (None if it does not exist)
+    pub fn drawable_geometry(&self, drawable: Drawable) -> Option<(u16, u16, u8)> {
+        match drawable {
+            Drawable::Window(w) => {
+                let info = self.window_info.get(&w)?;
+                Some((info.width, info.height, self.get_screen_info().root_depth))
+            }
+            Drawable::Pixmap(p) => {
+                let info = self.pixmap_info.get(&p.id().get())?;
+                Some((info.width, info.height, info.depth))
+            }
+        }
+    }
+
+    /// The part of a drawable whose contents are available as a copy
+    /// source, as (x, y, width, height) in the drawable's coordinates: the
+    /// whole pixmap, or the part of a window not clipped by its ancestors.
+    pub fn drawable_source_rect(&self, drawable: Drawable) -> Option<(i32, i32, i32, i32)> {
+        let w = match drawable {
+            Drawable::Pixmap(_) => {
+                let (w, h, _) = self.drawable_geometry(drawable)?;
+                return Some((0, 0, w as i32, h as i32));
+            }
+            Drawable::Window(w) => w,
+        };
+        let info = self.window_info.get(&w)?;
+        let (mut x0, mut y0) = (0i32, 0i32);
+        let (mut x1, mut y1) = (info.width as i32, info.height as i32);
+        // Origin of `w`'s interior in the coordinates of `cur`'s parent
+        let (mut ox, mut oy) = (0i32, 0i32);
+        let mut cur = w;
+        for _ in 0..4096 {
+            if cur == self.root_window {
+                break;
+            }
+            let Some(ci) = self.window_info.get(&cur) else {
+                break;
+            };
+            ox += ci.x as i32 + ci.border_width as i32;
+            oy += ci.y as i32 + ci.border_width as i32;
+            let Some(pi) = self.window_info.get(&ci.parent) else {
+                break;
+            };
+            x0 = x0.max(-ox);
+            y0 = y0.max(-oy);
+            x1 = x1.min(-ox + pi.width as i32);
+            y1 = y1.min(-oy + pi.height as i32);
+            cur = ci.parent;
+        }
+        Some((x0, y0, (x1 - x0).max(0), (y1 - y0).max(0)))
+    }
+
     /// Get image data from a drawable
     #[allow(clippy::too_many_arguments)]
     pub fn get_image(

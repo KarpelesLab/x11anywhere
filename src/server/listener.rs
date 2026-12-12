@@ -1549,8 +1549,8 @@ fn handle_poly_fill_arc<S: Write>(
 }
 
 fn handle_copy_area<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -1584,21 +1584,141 @@ fn handle_copy_area<S: Write>(
         height
     );
 
-    let mut server = server.lock().unwrap();
-    let resolved_src = server.resolve_drawable(src_drawable);
-    let resolved_dst = server.resolve_drawable(dst_drawable);
-    server.copy_area(
-        resolved_src,
-        resolved_dst,
-        crate::protocol::GContext::new(gc),
-        src_x,
-        src_y,
-        dst_x,
-        dst_y,
-        width,
-        height,
-    )?;
+    let exposures = {
+        let mut server = server.lock().unwrap();
+        let resolved_src = server.resolve_drawable(src_drawable);
+        let resolved_dst = server.resolve_drawable(dst_drawable);
+        server.copy_area(
+            resolved_src,
+            resolved_dst,
+            crate::protocol::GContext::new(gc),
+            src_x,
+            src_y,
+            dst_x,
+            dst_y,
+            width,
+            height,
+        )?;
+        copy_exposures(
+            &server,
+            gc,
+            resolved_src,
+            resolved_dst,
+            (src_x, src_y, width, height),
+            (dst_x, dst_y),
+        )
+    };
+    if let Some(regions) = exposures {
+        send_copy_exposures(stream, request_sequence(header), dst_drawable, 62, &regions)?;
+    }
 
+    Ok(())
+}
+
+/// GraphicsExposure regions of a CopyArea/CopyPlane: the destination areas
+/// whose source was outside the source drawable or clipped by its
+/// ancestors. None when the GC has graphics-exposures off (or is invalid).
+fn copy_exposures(
+    server: &Server,
+    gc: u32,
+    src: crate::protocol::Drawable,
+    dst: crate::protocol::Drawable,
+    src_rect: (i16, i16, u16, u16),
+    dst_pos: (i16, i16),
+) -> Option<Vec<crate::protocol::Rectangle>> {
+    if !server
+        .get_gc(crate::protocol::GContext::new(gc))?
+        .graphics_exposures
+    {
+        return None;
+    }
+    let visible = server.drawable_source_rect(src)?;
+    let (dw, dh, _) = server.drawable_geometry(dst)?;
+    Some(copy_exposure_regions(
+        src_rect,
+        visible,
+        dst_pos,
+        (dw as i32, dh as i32),
+    ))
+}
+
+/// Destination rectangles corresponding to the part of the source
+/// rectangle `src` (x, y, width, height) outside `visible` (x, y, width,
+/// height, source coordinates), clipped to the destination bounds.
+fn copy_exposure_regions(
+    src: (i16, i16, u16, u16),
+    visible: (i32, i32, i32, i32),
+    dst: (i16, i16),
+    dst_size: (i32, i32),
+) -> Vec<crate::protocol::Rectangle> {
+    let (sx0, sy0) = (src.0 as i32, src.1 as i32);
+    let (sx1, sy1) = (sx0 + src.2 as i32, sy0 + src.3 as i32);
+    let ix0 = sx0.max(visible.0);
+    let iy0 = sy0.max(visible.1);
+    let ix1 = sx1.min(visible.0 + visible.2);
+    let iy1 = sy1.min(visible.1 + visible.3);
+    let pieces: Vec<(i32, i32, i32, i32)> = if ix0 >= ix1 || iy0 >= iy1 {
+        vec![(sx0, sy0, sx1, sy1)]
+    } else {
+        vec![
+            (sx0, sy0, sx1, iy0),
+            (sx0, iy0, ix0, iy1),
+            (ix1, iy0, sx1, iy1),
+            (sx0, iy1, sx1, sy1),
+        ]
+    };
+    let (ox, oy) = (dst.0 as i32 - sx0, dst.1 as i32 - sy0);
+    pieces
+        .into_iter()
+        .filter_map(|(x0, y0, x1, y1)| {
+            let x0 = (x0 + ox).max(0);
+            let y0 = (y0 + oy).max(0);
+            let x1 = (x1 + ox).min(dst_size.0);
+            let y1 = (y1 + oy).min(dst_size.1);
+            (x0 < x1 && y0 < y1).then(|| crate::protocol::Rectangle {
+                x: x0 as i16,
+                y: y0 as i16,
+                width: (x1 - x0) as u16,
+                height: (y1 - y0) as u16,
+            })
+        })
+        .collect()
+}
+
+/// Send GraphicsExposure events for `regions` (or one NoExposure event if
+/// there are none) to the client that issued a CopyArea/CopyPlane
+fn send_copy_exposures<S: Write>(
+    stream: &mut S,
+    sequence: u16,
+    drawable: u32,
+    major_opcode: u8,
+    regions: &[crate::protocol::Rectangle],
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    if regions.is_empty() {
+        let mut ev = [0u8; 32];
+        ev[0] = 14; // NoExposure
+        ev[2..4].copy_from_slice(&sequence.to_le_bytes());
+        ev[4..8].copy_from_slice(&drawable.to_le_bytes());
+        // minor-opcode (8..10) is 0 for core requests
+        ev[10] = major_opcode;
+        stream.write_all(&ev)?;
+        return Ok(());
+    }
+    let n = regions.len();
+    for (i, r) in regions.iter().enumerate() {
+        let mut ev = [0u8; 32];
+        ev[0] = 13; // GraphicsExposure
+        ev[2..4].copy_from_slice(&sequence.to_le_bytes());
+        ev[4..8].copy_from_slice(&drawable.to_le_bytes());
+        ev[8..10].copy_from_slice(&(r.x as u16).to_le_bytes());
+        ev[10..12].copy_from_slice(&(r.y as u16).to_le_bytes());
+        ev[12..14].copy_from_slice(&r.width.to_le_bytes());
+        ev[14..16].copy_from_slice(&r.height.to_le_bytes());
+        // minor-opcode (16..18) is 0 for core requests
+        ev[18..20].copy_from_slice(&((n - 1 - i) as u16).to_le_bytes());
+        ev[20] = major_opcode;
+        stream.write_all(&ev)?;
+    }
     Ok(())
 }
 
@@ -4366,27 +4486,95 @@ fn parse_set_clip_rectangles(
 }
 
 fn handle_copy_plane<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if data.len() < 24 {
+    // src-drawable(4), dst-drawable(4), gc(4), src-x(2), src-y(2),
+    // dst-x(2), dst-y(2), width(2), height(2), bit-plane(4)
+    if data.len() < 28 {
         log::warn!("CopyPlane request too short");
         return Ok(());
     }
-    let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let dst = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let gc = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-    let bit_plane = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+    let sequence = request_sequence(header);
+    let src = rd_u32(data, 0);
+    let dst = rd_u32(data, 4);
+    let gc = rd_u32(data, 8);
+    let src_x = rd_i16(data, 12);
+    let src_y = rd_i16(data, 14);
+    let dst_x = rd_i16(data, 16);
+    let dst_y = rd_i16(data, 18);
+    let width = rd_u16(data, 20);
+    let height = rd_u16(data, 22);
+    let bit_plane = rd_u32(data, 24);
     log::debug!(
-        "CopyPlane: src=0x{:x}, dst=0x{:x}, gc=0x{:x}, bit_plane=0x{:x}",
+        "CopyPlane: src=0x{:x}, dst=0x{:x}, gc=0x{:x}, ({},{}) -> ({},{}), {}x{}, bit_plane=0x{:x}",
         src,
         dst,
         gc,
+        src_x,
+        src_y,
+        dst_x,
+        dst_y,
+        width,
+        height,
         bit_plane
     );
+
+    let exposures = {
+        let mut server = server.lock().unwrap();
+        let resolved_src = server.resolve_drawable(src);
+        let resolved_dst = server.resolve_drawable(dst);
+        let Some((sw, sh, depth)) = server.drawable_geometry(resolved_src) else {
+            return send_x_error(stream, 9, sequence, src, 63); // BadDrawable
+        };
+        if server.drawable_geometry(resolved_dst).is_none() {
+            return send_x_error(stream, 9, sequence, dst, 63);
+        }
+        if server.get_gc(crate::protocol::GContext::new(gc)).is_none() {
+            return send_x_error(stream, 13, sequence, gc, 63); // BadGC
+        }
+        if !valid_bit_plane(bit_plane, depth) {
+            return send_x_error(stream, error_code::BAD_VALUE, sequence, bit_plane, 63);
+        }
+        // Only the part of the source inside the source drawable is copied
+        let x0 = (src_x as i32).max(0);
+        let y0 = (src_y as i32).max(0);
+        let x1 = (src_x as i32 + width as i32).min(sw as i32);
+        let y1 = (src_y as i32 + height as i32).min(sh as i32);
+        if x0 < x1 && y0 < y1 {
+            server.copy_plane(
+                resolved_src,
+                resolved_dst,
+                crate::protocol::GContext::new(gc),
+                x0 as i16,
+                y0 as i16,
+                (dst_x as i32 + x0 - src_x as i32) as i16,
+                (dst_y as i32 + y0 - src_y as i32) as i16,
+                (x1 - x0) as u16,
+                (y1 - y0) as u16,
+                bit_plane,
+            )?;
+        }
+        copy_exposures(
+            &server,
+            gc,
+            resolved_src,
+            resolved_dst,
+            (src_x, src_y, width, height),
+            (dst_x, dst_y),
+        )
+    };
+    if let Some(regions) = exposures {
+        send_copy_exposures(stream, sequence, dst, 63, &regions)?;
+    }
     Ok(())
+}
+
+/// A CopyPlane bit-plane must have exactly one bit set, below 2^depth
+fn valid_bit_plane(plane: u32, depth: u8) -> bool {
+    plane.count_ones() == 1 && (depth >= 32 || plane < (1u32 << depth))
 }
 
 fn handle_copy_colormap_and_free<S: Write>(
@@ -5287,5 +5475,169 @@ mod core_request_tests {
         assert_eq!((error[0], error[1]), (0, 3));
         assert_eq!(rd_u32(&error, 4), 0x0123_4567);
         assert_eq!(error[10], 8);
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+    use crate::protocol::Rectangle;
+
+    fn test_server() -> Arc<Mutex<Server>> {
+        let backend = Box::new(crate::backend::null::NullBackend::new());
+        Arc::new(Mutex::new(Server::new(backend).unwrap()))
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn copy_req(src: u32, dst: u32, gc: u32, sx: i16, sy: i16, dx: i16, dy: i16) -> Vec<u8> {
+        let mut req = words(&[src, dst, gc]);
+        for v in [sx, sy, dx, dy] {
+            req.extend(v.to_le_bytes());
+        }
+        req.extend(10u16.to_le_bytes());
+        req.extend(10u16.to_le_bytes());
+        req
+    }
+
+    fn rect(x: i16, y: i16, width: u16, height: u16) -> Rectangle {
+        Rectangle {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn exposure_regions() {
+        // Fully inside the source: nothing exposed
+        assert!(copy_exposure_regions((0, 0, 10, 10), (0, 0, 20, 20), (5, 5), (50, 50)).is_empty());
+        // Source sticks out on the right and bottom by 5 pixels
+        let r = copy_exposure_regions((15, 15, 10, 10), (0, 0, 20, 20), (0, 0), (50, 50));
+        assert_eq!(r, vec![rect(5, 0, 5, 5), rect(0, 5, 10, 5)]);
+        // Source sticks out on the left/top; destination clipped at 0
+        let r = copy_exposure_regions((-4, -2, 10, 10), (0, 0, 20, 20), (0, 0), (50, 50));
+        assert_eq!(r, vec![rect(0, 0, 10, 2), rect(0, 2, 4, 8)]);
+        // Entirely outside: whole destination rectangle, clipped to dst size
+        let r = copy_exposure_regions((30, 30, 10, 10), (0, 0, 20, 20), (45, 0), (50, 50));
+        assert_eq!(r, vec![rect(45, 0, 5, 10)]);
+    }
+
+    #[test]
+    fn copy_area_sends_graphics_exposure_or_no_exposure() {
+        let server = test_server();
+        server
+            .lock()
+            .unwrap()
+            .create_pixmap(0x700, 20, 20, 24)
+            .unwrap();
+        let mut out = Vec::new();
+        handle_create_gc(
+            &mut out,
+            &[55, 0, 0, 0],
+            &words(&[0x710, 0x700, 0]),
+            &server,
+        )
+        .unwrap();
+
+        handle_copy_area(
+            &mut out,
+            &[62, 0, 7, 0],
+            &copy_req(0x700, 0x700, 0x710, 0, 0, 5, 5),
+            &server,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 32);
+        assert_eq!(out[0], 14, "NoExposure");
+        assert_eq!(rd_u16(&out, 2), 7);
+        assert_eq!(rd_u32(&out, 4), 0x700);
+        assert_eq!(out[10], 62);
+
+        out.clear();
+        handle_copy_area(
+            &mut out,
+            &[62, 0, 8, 0],
+            &copy_req(0x700, 0x700, 0x710, 15, 0, 0, 0),
+            &server,
+        )
+        .unwrap();
+        assert_eq!(out.len(), 32);
+        assert_eq!(out[0], 13, "GraphicsExposure");
+        assert_eq!(
+            (
+                rd_i16(&out, 8),
+                rd_i16(&out, 10),
+                rd_u16(&out, 12),
+                rd_u16(&out, 14)
+            ),
+            (5, 0, 5, 10)
+        );
+        assert_eq!(rd_u16(&out, 18), 0, "count");
+        assert_eq!(out[20], 62);
+
+        // graphics-exposures off: no events
+        out.clear();
+        let mask = crate::backend::gc_mask::GRAPHICS_EXPOSURES;
+        handle_change_gc(&mut out, &[56, 0, 0, 0], &words(&[0x710, mask, 0]), &server).unwrap();
+        handle_copy_area(
+            &mut out,
+            &[62, 0, 9, 0],
+            &copy_req(0x700, 0x700, 0x710, 15, 0, 0, 0),
+            &server,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn copy_plane_validates_bit_plane() {
+        assert!(valid_bit_plane(1, 1));
+        assert!(!valid_bit_plane(2, 1));
+        assert!(valid_bit_plane(0x80_0000, 24));
+        assert!(!valid_bit_plane(0x100_0000, 24));
+        assert!(!valid_bit_plane(3, 24));
+        assert!(!valid_bit_plane(0, 24));
+        assert!(valid_bit_plane(0x8000_0000, 32));
+
+        let server = test_server();
+        {
+            let mut s = server.lock().unwrap();
+            s.create_pixmap(0x800, 16, 16, 1).unwrap();
+            s.create_pixmap(0x801, 16, 16, 24).unwrap();
+        }
+        let mut out = Vec::new();
+        handle_create_gc(
+            &mut out,
+            &[55, 0, 0, 0],
+            &words(&[0x810, 0x801, 0]),
+            &server,
+        )
+        .unwrap();
+
+        // plane 2 on a depth-1 source: BadValue
+        let mut req = copy_req(0x800, 0x801, 0x810, 0, 0, 0, 0);
+        req.extend(2u32.to_le_bytes());
+        handle_copy_plane(&mut out, &[63, 0, 3, 0], &req, &server).unwrap();
+        assert_eq!((out[0], out[1]), (0, error_code::BAD_VALUE));
+        assert_eq!(out[10], 63);
+
+        // plane 1: copied, NoExposure
+        out.clear();
+        let mut req = copy_req(0x800, 0x801, 0x810, 0, 0, 0, 0);
+        req.extend(1u32.to_le_bytes());
+        handle_copy_plane(&mut out, &[63, 0, 4, 0], &req, &server).unwrap();
+        assert_eq!(out.len(), 32);
+        assert_eq!(out[0], 14);
+        assert_eq!(out[10], 63);
+
+        // Unknown GC: BadGC
+        out.clear();
+        let mut req = copy_req(0x800, 0x801, 0x999, 0, 0, 0, 0);
+        req.extend(1u32.to_le_bytes());
+        handle_copy_plane(&mut out, &[63, 0, 5, 0], &req, &server).unwrap();
+        assert_eq!((out[0], out[1]), (0, 13));
     }
 }

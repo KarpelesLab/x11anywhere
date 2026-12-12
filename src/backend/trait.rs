@@ -1134,6 +1134,41 @@ pub trait Backend: Send {
         dst_y: i16,
     ) -> BackendResult<()>;
 
+    /// Copy one bit plane of `src` to `dst` (CopyPlane)
+    ///
+    /// `plane` has exactly one bit set. Source pixels whose `plane` bit is 1
+    /// are drawn in the GC foreground, 0 bits in the GC background, combined
+    /// with the destination through the GC function, plane mask and clip.
+    /// The server has already clipped the source rectangle to the source
+    /// drawable's bounds.
+    ///
+    /// Default implementation: read the source with `get_image` (ZPixmap),
+    /// extract the plane into an XYBitmap and write it with `put_image`,
+    /// which applies foreground/background exactly as CopyPlane requires.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_plane(
+        &mut self,
+        src: BackendDrawable,
+        dst: BackendDrawable,
+        gc: &BackendGC,
+        src_x: i16,
+        src_y: i16,
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
+        plane: u32,
+    ) -> BackendResult<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let (depth, _visual, data) =
+            self.get_image(src, src_x, src_y, width, height, 0xffff_ffff, 2)?;
+        let bitmap = plane_to_bitmap(width, height, depth, &data, plane)
+            .ok_or("CopyPlane: unsupported source image layout")?;
+        self.put_image(dst, gc, width, height, dst_x, dst_y, 1, 0, &bitmap)
+    }
+
     // Pixmap operations
 
     /// Create a pixmap (off-screen drawable)
@@ -1372,6 +1407,31 @@ pub trait Backend: Send {
     }
 }
 
+/// Extract bit plane `plane` of a ZPixmap image (as returned by
+/// [`Backend::get_image`] with format 2) into an XYBitmap: rows padded to 32
+/// bits, LSB-first bit order (the layout announced in the connection setup).
+/// Returns None if the image layout is not understood.
+pub fn plane_to_bitmap(
+    width: u16,
+    height: u16,
+    depth: u8,
+    data: &[u8],
+    plane: u32,
+) -> Option<Vec<u8>> {
+    let pixels = super::ximage::decode_image(width, height, depth, 2, data, 0, 0)?;
+    let (w, h) = (width as usize, height as usize);
+    let stride = w.div_ceil(32) * 4;
+    let mut out = vec![0u8; stride * h];
+    for y in 0..h {
+        for x in 0..w {
+            if pixels[y * w + x] & plane != 0 {
+                out[y * stride + x / 8] |= 1 << (x % 8);
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Helper function to interpolate X coordinate along a line at a given Y
 /// All values are in fixed-point 16.16 format
 pub fn interpolate_x(x1: i32, y1: i32, x2: i32, y2: i32, y: i32) -> i32 {
@@ -1597,6 +1657,21 @@ mod tests {
             apply_gc_function(GCFunction::AndInverted, 0b1100, 0b1010),
             0b0010
         );
+    }
+
+    #[test]
+    fn plane_to_bitmap_extracts_one_plane() {
+        // 3x2 depth-24 ZPixmap (32 bpp BGRX): plane 0x100 = bit 0 of green
+        let px: [u32; 6] = [0x000100, 0x000000, 0xffffff, 0x0000ff, 0x00ff00, 0x000101];
+        let data: Vec<u8> = px.iter().flat_map(|p| p.to_le_bytes()).collect();
+        let bm = plane_to_bitmap(3, 2, 24, &data, 0x100).unwrap();
+        // rows padded to 4 bytes, LSB first: row 0 = 1,0,1; row 1 = 0,1,1
+        assert_eq!(bm, vec![0b101, 0, 0, 0, 0b110, 0, 0, 0]);
+        // depth-1 source in bitmap layout passes through bit 0
+        let bm = plane_to_bitmap(9, 1, 1, &[0xa5, 0x01, 0, 0], 1).unwrap();
+        assert_eq!(bm, vec![0xa5, 0x01, 0, 0]);
+        assert!(plane_to_bitmap(1, 1, 24, &[0; 4], 1).is_some());
+        assert!(plane_to_bitmap(2, 2, 24, &[0; 3], 1).is_none());
     }
 
     #[test]
