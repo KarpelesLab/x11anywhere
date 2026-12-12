@@ -66,11 +66,11 @@ This document tracks the implementation status of X11 protocol features across d
 | FillPoly | ✅ | ✅ | ✅ | 🟡 | Polygon on Windows, CGContext paths on macOS |
 | PolyArc | ✅ | ✅ | ✅ | 🟡 | Arc/Pie on Windows, CGContext ellipse transforms on macOS |
 | PolyFillArc | ✅ | ✅ | ✅ | 🟡 | Pie on Windows, CGContext arcs on macOS |
-| CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt on Windows; macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
+| CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt with the GC's ROP3 on Windows (clipped to source/destination bitmaps; partial plane mask via DIB merge); macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
 | CopyPlane | ✅ | ✅ | ✅ | 🟡 | Opcode 63 handler; treated as 1-plane CopyArea |
-| ImageText8 | ✅ | ✅ | ✅ | 🟡 | TextOutW on Windows, Core Text (CTLineDraw) on macOS |
-| ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported |
-| PutImage | ✅ | ✅ | ✅ | 🟡 | SetDIBitsToDevice on Windows; macOS: all formats (XYBitmap/XYPixmap/ZPixmap, depth 24 = 32bpp) converted to BGRX, drawn with GC function/plane mask/clip |
+| ImageText8 | ✅ | ✅ | ✅ | 🟡 | X11: drawn with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); TextOutW on Windows (raster ops / plane mask by compositing glyph coverage), Core Text (CTLineDraw) on macOS |
+| ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported; X11: sent upstream as ImageText16 when beyond Latin-1 |
+| PutImage | ✅ | ✅ | ✅ | 🟡 | SetDIBitsToDevice on Windows (non-Copy functions / partial plane mask composited through DIB sections); macOS: all formats (XYBitmap/XYPixmap/ZPixmap, depth 24 = 32bpp) converted to BGRX, drawn with GC function/plane mask/clip |
 | GetImage | ✅ | ✅ | ✅ | 🟡 | GetDIBits on Windows; macOS: reads the bitmap backing buffer through the context CTM |
 
 ### Graphics Context (GC)
@@ -86,9 +86,9 @@ This document tracks the implementation status of X11 protocol features across d
 | SetForeground | ✅ | ✅ | ✅ | 🟡 | Applied via create_pen/create_brush; CGColor on macOS; X11 via ChangeGC |
 | SetBackground | ✅ | ✅ | ✅ | 🟡 | Applied during drawing operations; X11 via ChangeGC |
 | SetLineWidth | ✅ | ✅ | ✅ | 🟡 | CreatePen with width on Windows; line_width on macOS; X11 via ChangeGC |
-| SetLineStyle | ✅ | ✅ | ✅ | ✅ | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; macOS: same via setLineDash, setLineCap/setLineJoin; Wayland: OnOffDash/DoubleDash for thin and wide lines (caps on every dash) |
-| SetFunction | ✅ | ✅ | ✅ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); macOS: all 16 functions + plane mask for every op, rendered aliased to a scratch buffer and combined per pixel (exact); Wayland: all 16 functions + plane mask on every op |
-| Fill style / tile / stipple | ✅ | ✅ | ✅ | ✅ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode; Wayland: software Tiled/Stippled/OpaqueStippled with ts-origin, chord/pie-slice arc mode; macOS: per-pixel tile/stipple lookup with ts-origin, even-odd/winding fill rule, chord/pie arc mode |
+| SetLineStyle | ✅ | ✅ | ✅ | ✅ | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; basic on macOS; macOS: same via setLineDash, setLineCap/setLineJoin; Wayland: OnOffDash/DoubleDash for thin and wide lines (caps on every dash) |
+| SetFunction | ✅ | ✅ | ✅ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt, text/PutImage composited in software; plane mask folded into the colours for Xor/Or/And/Invert/Clear/Set, otherwise read-modify-write through DIB sections; macOS: all 16 functions + plane mask for every op, rendered aliased to a scratch buffer and combined per pixel (exact); Wayland: all 16 functions + plane mask on every op |
+| Fill style / tile / stipple | ✅ | ✅ | ✅ | ✅ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode (Stippled exact for all 16 functions via a stipple-masked pixel merge where needed); macOS: per-pixel tile/stipple lookup with ts-origin, even-odd/winding fill rule, chord/pie arc mode; Wayland: software Tiled/Stippled/OpaqueStippled with ts-origin, chord/pie-slice arc mode |
 
 ### Pixmaps (Off-screen Drawables)
 
@@ -122,7 +122,7 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct |
+| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font let X11 open the matching upstream font for GC text |
 | CloseFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking |
 | QueryFont | ✅ | ✅ | ✅ | ✅ | Server-side; returns font metrics (ascent, descent, char width) |
 | QueryTextExtents | ✅ | ✅ | ✅ | ✅ | Opcode 48 handler; returns text metrics for string |
@@ -198,7 +198,7 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: NSCursor(image:hotSpot:) built from source/mask bitmaps; Wayland: source/mask rendered into an ARGB wl_shm cursor surface with hotspot (not runtime-tested) |
 | CreateGlyphCursor | ✅ | ✅ | ✅ | ✅ | Opcode 94 -> Backend::create_glyph_cursor (with colours); glyphs mapped to standard cursors |
-| FreeCursor | ✅ | ✅ | ✅ | ✅ | Opcode 95 handler; no-op for system cursors |
+| FreeCursor | ✅ | ✅ | ✅ | ✅ | Opcode 95 handler; no-op for system cursors; Windows: a bitmap cursor freed while windows use it is destroyed when the last window drops it |
 | RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: bitmap cursors rebuilt (system cursors keep colours); Wayland: bitmap cursors re-rendered (theme cursors keep colours) |
 | DefineCursor | ✅ | ✅ | ✅ | 🟡 | X11: ChangeWindowAttributes with CWCursor; SetCursor on Windows; NSCursor.set on macOS |
 
@@ -317,8 +317,8 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ PutImage (opcode 72)
   - ✅ GetImage (opcode 73)
   - ✅ CopyArea (opcode 62)
-  - ✅ ImageText8 (opcode 76)
-  - ✅ OpenFont (opcode 45)
+  - ✅ ImageText8 (opcode 76) - with the GC font (ImageText16 beyond Latin-1)
+  - ✅ OpenFont (opcode 45) - mirrored upstream so text uses the requested font
   - ✅ CloseFont (opcode 46)
   - ✅ ListFonts (opcode 49) - queries upstream X server
   - ✅ QueryFont (opcode 47) - queries upstream X server for real font metrics
@@ -328,6 +328,7 @@ This document tracks the implementation status of X11 protocol features across d
 - **Limitations**:
   - Some advanced extensions not implemented
   - Limited error handling
+  - Backend::draw_text has no PolyText/ImageText distinction: PolyText is sent upstream as ImageText (background filled); PolyText font-shift items are ignored by the server
 - **Next Steps**: Improve extension support, performance optimization
 
 ### Windows Backend
@@ -350,9 +351,10 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ GC state tracking (foreground, background, line width/style)
   - ✅ Cursor support: standard system cursors via LoadCursorW, WM_SETCURSOR handling
   - ✅ Custom bitmap cursors (CreateCursor/RecolorCursor via CreateIconIndirect)
-  - ✅ GC raster ops (SetROP2/ROP3), dashed lines, clip rectangles/masks, tiled/stippled fills
+  - ✅ GC raster ops (SetROP2/ROP3) on every op incl. text and PutImage, plane mask, dashed lines, clip rectangles/masks, tiled/stippled fills
 - **Known Limitations**:
-  - GC plane mask not supported; raster ops not applied to text or PutImage
+  - Text uses the DC's default font, not the GC font; ImageText's background box is not filled (drawn like PolyText)
+  - Partial plane masks and non-trivial stipples fall back to a slower read-modify-write path
 - **Next Steps**: Test with real X11 applications
 
 ### macOS Backend
