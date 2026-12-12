@@ -15,7 +15,7 @@
 //! The protocol is spoken by the pure-Rust `wayland-backend` implementation,
 //! so no system libwayland is needed at build or run time.
 
-use super::softraster::{clip_copy, Canvas, SpanBuf};
+use super::softraster::{clip_copy, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke};
 use super::*;
 use crate::protocol::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -766,6 +766,165 @@ impl WlState {
                 .ok_or_else(|| format!("Pixmap {} not found", p).into()),
         }
     }
+
+    /// Run `f` on the canvas of `drawable` together with the GC resolved for
+    /// the rasterizer (tile, stipple and clip-mask pixmaps looked up).
+    /// Windows are marked dirty.
+    fn render<R>(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        f: impl FnOnce(&mut Canvas, &RasterGc) -> R,
+    ) -> BackendResult<R> {
+        match drawable {
+            BackendDrawable::Window(w) => {
+                if !self.windows.contains_key(&w.0) {
+                    return Err(format!("Window {} not found", w.0).into());
+                }
+                self.mark_dirty(w.0);
+                let pixmaps = &self.pixmaps;
+                let canvas = &mut self.windows.get_mut(&w.0).unwrap().canvas;
+                let rgc = raster_gc(gc, |id| pixmaps.get(&id));
+                Ok(f(canvas, &rgc))
+            }
+            BackendDrawable::Pixmap(p) => {
+                let mut canvas = self
+                    .pixmaps
+                    .remove(&p)
+                    .ok_or_else(|| format!("Pixmap {} not found", p))?;
+                // The GC may use the destination itself as tile/stipple/clip.
+                let copy = [gc.tile, gc.stipple, gc.clip_mask]
+                    .contains(&Some(p))
+                    .then(|| canvas.clone());
+                let result = {
+                    let pixmaps = &self.pixmaps;
+                    let rgc = raster_gc(gc, |id| {
+                        if id == p {
+                            copy.as_ref()
+                        } else {
+                            pixmaps.get(&id)
+                        }
+                    });
+                    f(&mut canvas, &rgc)
+                };
+                self.pixmaps.insert(p, canvas);
+                Ok(result)
+            }
+        }
+    }
+}
+
+/// Resolve a [`BackendGC`] for the rasterizer; `lookup` maps backend pixmap
+/// handles to canvases.
+fn raster_gc<'a>(gc: &BackendGC, lookup: impl Fn(usize) -> Option<&'a Canvas>) -> RasterGc<'a> {
+    let clip = if let Some(rects) = gc.clip_rectangles_absolute() {
+        Clip::Rects(
+            rects
+                .iter()
+                .map(|r| (r.x as i32, r.y as i32, r.width as i32, r.height as i32))
+                .collect(),
+        )
+    } else if let Some(mask) = gc.clip_mask.and_then(&lookup) {
+        Clip::Mask {
+            mask,
+            x: gc.clip_x_origin as i32,
+            y: gc.clip_y_origin as i32,
+        }
+    } else {
+        Clip::None
+    };
+    RasterGc {
+        function: gc.function,
+        plane_mask: gc.plane_mask,
+        foreground: gc.foreground,
+        background: gc.background,
+        fill_style: gc.fill_style,
+        tile: gc.tile.and_then(&lookup),
+        stipple: gc.stipple.and_then(&lookup),
+        ts_origin: (gc.ts_x_origin as i32, gc.ts_y_origin as i32),
+        clip,
+    }
+}
+
+/// Decode PutImage data and write it to `canvas` (honouring the GC's
+/// function, plane mask and clip).
+#[allow(clippy::too_many_arguments)]
+fn put_image_data(
+    canvas: &mut Canvas,
+    gc: &RasterGc,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    depth: u8,
+    format: u8,
+    data: &[u8],
+) -> BackendResult<()> {
+    match (format, depth) {
+        // XYBitmap: 1 bits use the foreground, 0 bits the background
+        (0, _) => {
+            canvas.put_bitmap_gc(x, y, w, h, data, 32, gc.foreground, Some(gc.background), gc)
+        }
+        // Single-plane images carry pixel values directly
+        (1, 1) | (2, 1) => canvas.put_bitmap_gc(x, y, w, h, data, 32, 1, Some(0), gc),
+        // XYPixmap: one bitmap plane per bit, most significant first
+        (1, d) => {
+            let stride = (w as usize).div_ceil(32) * 4;
+            let plane_size = stride * h as usize;
+            let mut pixels = vec![0u32; (w * h) as usize];
+            for plane in 0..d as usize {
+                let bit = d as usize - 1 - plane;
+                let base = plane * plane_size;
+                for row in 0..h as usize {
+                    for col in 0..w as usize {
+                        let idx = base + row * stride + col / 8;
+                        if data.get(idx).is_some_and(|b| b & (1 << (col % 8)) != 0) {
+                            pixels[row * w as usize + col] |= 1 << bit;
+                        }
+                    }
+                }
+            }
+            canvas.write_region_gc(x, y, w, h, &pixels, gc);
+        }
+        // ZPixmap
+        (2, d) => {
+            let bpp = match d {
+                2..=8 => 1,
+                9..=16 => 2,
+                _ => 4,
+            };
+            let stride = (w as usize * bpp).div_ceil(4) * 4;
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            for row in 0..h as usize {
+                for col in 0..w as usize {
+                    let off = row * stride + col * bpp;
+                    let p = match data.get(off..off + bpp) {
+                        Some(b) => b
+                            .iter()
+                            .rev()
+                            .fold(0u32, |acc, &byte| (acc << 8) | byte as u32),
+                        None => 0,
+                    };
+                    pixels.push(p);
+                }
+            }
+            canvas.write_region_gc(x, y, w, h, &pixels, gc);
+        }
+        _ => return Err(format!("Unknown image format: {}", format).into()),
+    }
+    Ok(())
+}
+
+/// Line attributes of a GC.
+fn pen(gc: &BackendGC) -> Pen {
+    Pen {
+        width: gc.line_width,
+        cap: gc.cap_style,
+        join: gc.join_style,
+        style: gc.line_style,
+        dashes: gc.dashes.clone(),
+        dash_offset: gc.dash_offset,
+    }
 }
 
 fn clamp_i16(v: i32) -> i16 {
@@ -1410,17 +1569,35 @@ impl WaylandBackend {
         Ok(())
     }
 
+    /// Fill the spans built by `f` with the GC's fill style, clip,
+    /// raster function and plane mask.
     fn draw_spans<F: FnOnce(&mut SpanBuf)>(
         &mut self,
         drawable: BackendDrawable,
         gc: &BackendGC,
         f: F,
     ) -> BackendResult<()> {
-        let canvas = self.state.canvas_mut(drawable)?;
-        let mut spans = canvas.span_buf();
-        f(&mut spans);
-        canvas.paint(&mut spans, gc.function, gc.foreground);
-        Ok(())
+        self.state.render(drawable, gc, |canvas, rgc| {
+            let mut spans = canvas.span_buf();
+            f(&mut spans);
+            canvas.paint_gc(&mut spans, rgc, false);
+        })
+    }
+
+    /// Stroke the shape built by `f` with the GC's line attributes
+    /// (including dashes).
+    fn draw_stroke<F: FnOnce(&mut Stroke, &Pen)>(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        f: F,
+    ) -> BackendResult<()> {
+        let pen = pen(gc);
+        self.state.render(drawable, gc, |canvas, rgc| {
+            let mut stroke = Stroke::new(canvas.width(), canvas.height());
+            f(&mut stroke, &pen);
+            canvas.paint_stroke(&mut stroke, rgc, pen.style);
+        })
     }
 }
 
@@ -1693,14 +1870,8 @@ impl Backend for WaylandBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
-        self.draw_spans(drawable, gc, |s| {
-            s.rect_outline(
-                x as i32,
-                y as i32,
-                width as i32,
-                height as i32,
-                gc.line_width,
-            )
+        self.draw_stroke(drawable, gc, |s, pen| {
+            s.rect(x as i32, y as i32, width as i32, height as i32, pen)
         })
     }
 
@@ -1727,13 +1898,8 @@ impl Backend for WaylandBackend {
         x2: i16,
         y2: i16,
     ) -> BackendResult<()> {
-        self.draw_spans(drawable, gc, |s| {
-            s.polyline(
-                &[(x1 as i32, y1 as i32), (x2 as i32, y2 as i32)],
-                gc.line_width,
-                gc.cap_style,
-                gc.join_style,
-            )
+        self.draw_stroke(drawable, gc, |s, pen| {
+            s.polyline(&[(x1 as i32, y1 as i32), (x2 as i32, y2 as i32)], pen)
         })
     }
 
@@ -1744,9 +1910,7 @@ impl Backend for WaylandBackend {
         points: &[Point],
     ) -> BackendResult<()> {
         let pts: Vec<(i32, i32)> = points.iter().map(|p| (p.x as i32, p.y as i32)).collect();
-        self.draw_spans(drawable, gc, |s| {
-            s.polyline(&pts, gc.line_width, gc.cap_style, gc.join_style)
-        })
+        self.draw_stroke(drawable, gc, |s, pen| s.polyline(&pts, pen))
     }
 
     fn draw_points(
@@ -1755,10 +1919,17 @@ impl Backend for WaylandBackend {
         gc: &BackendGC,
         points: &[Point],
     ) -> BackendResult<()> {
-        self.draw_spans(drawable, gc, |s| {
+        // PolyPoint always uses the foreground (fill style does not apply).
+        self.state.render(drawable, gc, |canvas, rgc| {
+            let rgc = RasterGc {
+                fill_style: FillStyle::Solid,
+                ..rgc.clone()
+            };
+            let mut spans = canvas.span_buf();
             for p in points {
-                s.point(p.x as i32, p.y as i32);
+                spans.point(p.x as i32, p.y as i32);
             }
+            canvas.paint_gc(&mut spans, &rgc, false);
         })
     }
 
@@ -1780,9 +1951,7 @@ impl Backend for WaylandBackend {
         arcs: &[Arc],
     ) -> BackendResult<()> {
         for arc in arcs {
-            self.draw_spans(drawable, gc, |s| {
-                s.arc_outline(arc, gc.line_width, gc.cap_style)
-            })?;
+            self.draw_stroke(drawable, gc, |s, pen| s.arc(arc, pen))?;
         }
         Ok(())
     }
@@ -1794,7 +1963,7 @@ impl Backend for WaylandBackend {
         arcs: &[Arc],
     ) -> BackendResult<()> {
         for arc in arcs {
-            self.draw_spans(drawable, gc, |s| s.arc_fill(arc))?;
+            self.draw_spans(drawable, gc, |s| s.arc_fill_mode(arc, gc.arc_mode))?;
         }
         Ok(())
     }
@@ -1868,10 +2037,9 @@ impl Backend for WaylandBackend {
             return Ok(());
         }
         let pixels = self.state.canvas(src)?.read_region(sx, sy, w, h);
-        self.state
-            .canvas_mut(dst)?
-            .write_region(dx, dy, w, h, &pixels, gc.function);
-        Ok(())
+        self.state.render(dst, gc, |canvas, rgc| {
+            canvas.write_region_gc(dx, dy, w, h, &pixels, rgc)
+        })
     }
 
     fn create_pixmap(&mut self, width: u16, height: u16, depth: u8) -> BackendResult<usize> {
@@ -1899,63 +2067,11 @@ impl Backend for WaylandBackend {
         format: u8,
         data: &[u8],
     ) -> BackendResult<()> {
-        let canvas = self.state.canvas_mut(drawable)?;
         let (w, h) = (width as i32, height as i32);
         let (x, y) = (dst_x as i32, dst_y as i32);
-        let f = gc.function;
-        match (format, depth) {
-            // XYBitmap: 1 bits use the foreground, 0 bits the background
-            (0, _) => {
-                canvas.put_bitmap(x, y, w, h, data, 32, gc.foreground, Some(gc.background), f)
-            }
-            // Single-plane images carry pixel values directly
-            (1, 1) | (2, 1) => canvas.put_bitmap(x, y, w, h, data, 32, 1, Some(0), f),
-            // XYPixmap: one bitmap plane per bit, most significant first
-            (1, d) => {
-                let stride = (w as usize).div_ceil(32) * 4;
-                let plane_size = stride * h as usize;
-                let mut pixels = vec![0u32; (w * h) as usize];
-                for plane in 0..d as usize {
-                    let bit = d as usize - 1 - plane;
-                    let base = plane * plane_size;
-                    for row in 0..h as usize {
-                        for col in 0..w as usize {
-                            let idx = base + row * stride + col / 8;
-                            if data.get(idx).is_some_and(|b| b & (1 << (col % 8)) != 0) {
-                                pixels[row * w as usize + col] |= 1 << bit;
-                            }
-                        }
-                    }
-                }
-                canvas.write_region(x, y, w, h, &pixels, f);
-            }
-            // ZPixmap
-            (2, d) => {
-                let bpp = match d {
-                    2..=8 => 1,
-                    9..=16 => 2,
-                    _ => 4,
-                };
-                let stride = (w as usize * bpp).div_ceil(4) * 4;
-                let mut pixels = Vec::with_capacity((w * h) as usize);
-                for row in 0..h as usize {
-                    for col in 0..w as usize {
-                        let off = row * stride + col * bpp;
-                        let p = match data.get(off..off + bpp) {
-                            Some(b) => b
-                                .iter()
-                                .rev()
-                                .fold(0u32, |acc, &byte| (acc << 8) | byte as u32),
-                            None => 0,
-                        };
-                        pixels.push(p);
-                    }
-                }
-                canvas.write_region(x, y, w, h, &pixels, f);
-            }
-            _ => return Err(format!("Unknown image format: {}", format).into()),
-        }
-        Ok(())
+        self.state.render(drawable, gc, |canvas, rgc| {
+            put_image_data(canvas, rgc, x, y, w, h, depth, format, data)
+        })?
     }
 
     fn get_image(
@@ -2182,5 +2298,84 @@ mod tests {
         assert_eq!(b.state.windows[&top.0].children, vec![second.0, child.0]);
         b.lower_window(child).unwrap();
         assert_eq!(b.state.windows[&top.0].children, vec![child.0, second.0]);
+    }
+
+    fn pixel(b: &mut WaylandBackend, d: BackendDrawable, x: i16, y: i16) -> u32 {
+        let (_, _, data) = b.get_image(d, x, y, 1, 1, !0, 2).unwrap();
+        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+    }
+
+    #[test]
+    fn gc_clip_tile_and_dashes_are_applied() {
+        let (mut b, top, _) = backend_with_windows();
+        let d = BackendDrawable::Window(top);
+        // Clip rectangles (relative to the clip origin)
+        let mut gc = BackendGC {
+            foreground: 0xff0000,
+            ..Default::default()
+        };
+        gc.set_clip_rectangles(
+            10,
+            10,
+            vec![Rectangle {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 5,
+            }],
+            0,
+        );
+        b.fill_rectangle(d, &gc, 0, 0, 100, 100).unwrap();
+        assert_eq!(pixel(&mut b, d, 10, 10), 0xff0000);
+        assert_eq!(pixel(&mut b, d, 15, 15), 0xffffff);
+
+        // Tile taken from a pixmap; the pixmap is also tiled onto itself
+        let pix = b.create_pixmap(2, 1, 24).unwrap();
+        let pd = BackendDrawable::Pixmap(pix);
+        let solid = |fg| BackendGC {
+            foreground: fg,
+            ..Default::default()
+        };
+        b.fill_rectangle(pd, &solid(0x00ff00), 0, 0, 1, 1).unwrap();
+        b.fill_rectangle(pd, &solid(0x0000ff), 1, 0, 1, 1).unwrap();
+        let tiled = BackendGC {
+            fill_style: FillStyle::Tiled,
+            tile: Some(pix),
+            ..Default::default()
+        };
+        b.fill_rectangle(d, &tiled, 40, 40, 4, 1).unwrap();
+        assert_eq!(pixel(&mut b, d, 40, 40), 0x00ff00);
+        assert_eq!(pixel(&mut b, d, 41, 40), 0x0000ff);
+        b.fill_rectangle(pd, &tiled, 0, 0, 2, 1).unwrap();
+        assert_eq!(pixel(&mut b, pd, 1, 0), 0x0000ff);
+
+        // DoubleDash line: gaps in the background colour
+        let dashed = BackendGC {
+            foreground: 0x000000,
+            background: 0x00ffff,
+            line_style: LineStyle::DoubleDash,
+            dashes: vec![2, 2],
+            ..Default::default()
+        };
+        b.draw_line(d, &dashed, 50, 60, 59, 60).unwrap();
+        assert_eq!(pixel(&mut b, d, 50, 60), 0x000000);
+        assert_eq!(pixel(&mut b, d, 52, 60), 0x00ffff);
+
+        // Chord-mode filled arc leaves the center empty
+        let chord = BackendGC {
+            arc_mode: ArcMode::Chord,
+            ..Default::default()
+        };
+        let arc = Arc {
+            x: 0,
+            y: 60,
+            width: 40,
+            height: 40,
+            angle1: 0,
+            angle2: 90 * 64,
+        };
+        b.fill_arcs(d, &chord, &[arc]).unwrap();
+        assert_eq!(pixel(&mut b, d, 21, 79), 0xffffff);
+        assert_eq!(pixel(&mut b, d, 38, 76), 0x000000);
     }
 }
