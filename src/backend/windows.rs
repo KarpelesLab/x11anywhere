@@ -22,6 +22,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+#[path = "windows_clipboard.rs"]
+mod clipboard;
+
 const WINDOW_CLASS_NAME: &str = "X11AnywhereWindow";
 
 /// X11 borders of child windows, (hwnd, width, 0xRRGGBB): read by
@@ -2674,6 +2677,12 @@ impl Backend for WindowsBackend {
                 }
             }
 
+            if clipboard::take_clipboard_changed() {
+                self.event_queue.push(BackendEvent::ClipboardChanged {
+                    selection: ClipboardSelection::Clipboard,
+                });
+            }
+
             // Return accumulated events
             Ok(std::mem::take(&mut self.event_queue))
         }
@@ -3242,6 +3251,31 @@ impl Backend for WindowsBackend {
                 encoding: "1".to_string(),
             }))
         }
+    }
+
+    fn clipboard_supported(&self, selection: ClipboardSelection) -> bool {
+        selection == ClipboardSelection::Clipboard
+    }
+
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(());
+        }
+        clipboard::set_clipboard_text(text).map_err(|e| e.into())
+    }
+
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(None);
+        }
+        clipboard::get_clipboard_text().map_err(|e| e.into())
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
