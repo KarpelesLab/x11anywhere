@@ -66,12 +66,12 @@ This document tracks the implementation status of X11 protocol features across d
 | FillPoly | ✅ | ✅ | ✅ | 🟡 | Polygon on Windows, CGContext paths on macOS |
 | PolyArc | ✅ | ✅ | ✅ | 🟡 | Arc/Pie on Windows, CGContext ellipse transforms on macOS |
 | PolyFillArc | ✅ | ✅ | ✅ | 🟡 | Pie on Windows, CGContext arcs on macOS |
-| CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt on Windows; CGImage cropping/drawing on macOS |
+| CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt on Windows; macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
 | CopyPlane | ✅ | ✅ | ✅ | 🟡 | Opcode 63 handler; treated as 1-plane CopyArea |
 | ImageText8 | ✅ | ✅ | ✅ | 🟡 | TextOutW on Windows, Core Text (CTLineDraw) on macOS |
 | ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported |
-| PutImage | ✅ | ✅ | ✅ | 🟡 | SetDIBitsToDevice on Windows, CGImage on macOS |
-| GetImage | ✅ | ✅ | ✅ | 🟡 | GetDIBits on Windows, CGContext.makeImage on macOS |
+| PutImage | ✅ | ✅ | ✅ | 🟡 | SetDIBitsToDevice on Windows; macOS: all formats (XYBitmap/XYPixmap/ZPixmap, depth 24 = 32bpp) converted to BGRX, drawn with GC function/plane mask/clip |
+| GetImage | ✅ | ✅ | ✅ | 🟡 | GetDIBits on Windows; macOS: reads the bitmap backing buffer through the context CTM |
 
 ### Graphics Context (GC)
 
@@ -80,15 +80,15 @@ This document tracks the implementation status of X11 protocol features across d
 | CreateGC | ✅ | ✅ | ✅ | ✅ | Opcode 55 handler; GC tracked in BackendGC struct |
 | ChangeGC | ✅ | ✅ | ✅ | ✅ | Opcode 56 handler; all 23 GC attributes parsed into BackendGC (tile/stipple/clip-mask resolved to backend pixmaps) |
 | CopyGC | ✅ | ✅ | ✅ | ✅ | Opcode 57 handler; copies every GC attribute selected by the mask (incl. dashes, clip) |
-| SetDashes | ✅ | ✅ | 🟡 | ✅ | Opcode 58 stores dash offset/list in BackendGC; X11: SetDashes upstream; Windows: ExtCreatePen PS_USERSTYLE with offset; macOS: stored, not yet rendered; Wayland: software dashes with offset, continuous along polylines/rectangles/arcs |
-| SetClipRectangles | ✅ | ✅ | 🟡 | ✅ | Opcode 59 stores rectangles/origin/ordering; X11: SetClipRectangles upstream; Windows: SelectClipRgn per op (clip-mask bitmaps too); macOS: stored, not yet applied; Wayland: clip rectangles and clip-mask bitmaps applied by the rasterizer to every GC op (incl. CopyArea/PutImage) |
+| SetDashes | ✅ | ✅ | ✅ | ✅ | Opcode 58 stores dash offset/list in BackendGC; X11: SetDashes upstream; Windows: ExtCreatePen PS_USERSTYLE with offset; macOS: CGContext.setLineDash with phase; Wayland: software dashes with offset, continuous along polylines/rectangles/arcs |
+| SetClipRectangles | ✅ | ✅ | ✅ | ✅ | Opcode 59 stores rectangles/origin/ordering; X11: SetClipRectangles upstream; Windows: SelectClipRgn per op (clip-mask bitmaps too); macOS: CGContext.clip(to: rects) per op, clip-mask bitmaps applied per pixel; Wayland: clip rectangles and clip-mask bitmaps applied by the rasterizer to every GC op (incl. CopyArea/PutImage) |
 | FreeGC | ✅ | ✅ | ✅ | ✅ | Opcode 60 handler; GC cleanup |
 | SetForeground | ✅ | ✅ | ✅ | 🟡 | Applied via create_pen/create_brush; CGColor on macOS; X11 via ChangeGC |
 | SetBackground | ✅ | ✅ | ✅ | 🟡 | Applied during drawing operations; X11 via ChangeGC |
 | SetLineWidth | ✅ | ✅ | ✅ | 🟡 | CreatePen with width on Windows; line_width on macOS; X11 via ChangeGC |
-| SetLineStyle | ✅ | ✅ | 🟡 | ✅ | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; basic on macOS; Wayland: OnOffDash/DoubleDash for thin and wide lines (caps on every dash) |
-| SetFunction | ✅ | ✅ | ❌ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); not implemented on macOS; Wayland: all 16 functions + plane mask on every op |
-| Fill style / tile / stipple | ✅ | ✅ | ❌ | ✅ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode; Wayland: software Tiled/Stippled/OpaqueStippled with ts-origin, chord/pie-slice arc mode |
+| SetLineStyle | ✅ | ✅ | ✅ | ✅ | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; macOS: same via setLineDash, setLineCap/setLineJoin; Wayland: OnOffDash/DoubleDash for thin and wide lines (caps on every dash) |
+| SetFunction | ✅ | ✅ | ✅ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); macOS: all 16 functions + plane mask for every op, rendered aliased to a scratch buffer and combined per pixel (exact); Wayland: all 16 functions + plane mask on every op |
+| Fill style / tile / stipple | ✅ | ✅ | ✅ | ✅ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode; Wayland: software Tiled/Stippled/OpaqueStippled with ts-origin, chord/pie-slice arc mode; macOS: per-pixel tile/stipple lookup with ts-origin, even-odd/winding fill rule, chord/pie arc mode |
 
 ### Pixmaps (Off-screen Drawables)
 
@@ -97,7 +97,7 @@ This document tracks the implementation status of X11 protocol features across d
 | CreatePixmap | ✅ | ✅ | ✅ | 🟡 | Opcode 53 handler; CreateCompatibleDC/Bitmap on Windows, CGContext on macOS |
 | FreePixmap | ✅ | ✅ | ✅ | 🟡 | Opcode 54 handler; DeleteDC/DeleteObject on Windows; CGContext release on macOS |
 | Draw to pixmap | ✅ | ✅ | ✅ | 🟡 | All drawing operations work on pixmaps; X11 via CreatePixmap |
-| Copy pixmap to window | ✅ | ✅ | 🟡 | 🟡 | BitBlt on Windows; X11 via CopyArea; macOS needs improvement |
+| Copy pixmap to window | ✅ | ✅ | ✅ | 🟡 | BitBlt on Windows; X11 via CopyArea; macOS: CTM-aware pixel copy (window and pixmap buffers have different orientations) |
 
 ### Color & Colormaps
 
@@ -196,10 +196,10 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: falls back to arrow; Wayland: source/mask rendered into an ARGB wl_shm cursor surface with hotspot (not runtime-tested) |
+| CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: NSCursor(image:hotSpot:) built from source/mask bitmaps; Wayland: source/mask rendered into an ARGB wl_shm cursor surface with hotspot (not runtime-tested) |
 | CreateGlyphCursor | ✅ | ✅ | ✅ | ✅ | Opcode 94 -> Backend::create_glyph_cursor (with colours); glyphs mapped to standard cursors |
 | FreeCursor | ✅ | ✅ | ✅ | ✅ | Opcode 95 handler; no-op for system cursors |
-| RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: no-op; Wayland: bitmap cursors re-rendered (theme cursors keep colours) |
+| RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: bitmap cursors rebuilt (system cursors keep colours); Wayland: bitmap cursors re-rendered (theme cursors keep colours) |
 | DefineCursor | ✅ | ✅ | ✅ | 🟡 | X11: ChangeWindowAttributes with CWCursor; SetCursor on Windows; NSCursor.set on macOS |
 
 ### Extensions
@@ -372,8 +372,12 @@ This document tracks the implementation status of X11 protocol features across d
   - Events: Cocoa event loop with `NSApp.nextEvent`
   - Enhanced event handling: KeyPress/Release, ButtonPress/Release, MotionNotify, EnterNotify/LeaveNotify (via NSTrackingArea), FocusIn/Out, DestroyNotify
   - Supported operations: rectangles, lines, points, arcs, polygons, text, images, clear area, copy area (basic)
-  - GC state tracking: foreground/background colors, line width
-  - Cursor support: standard system cursors via NSCursor
+  - Full GC state: function + plane mask (exact per-pixel raster ops), dashes (OnOffDash/DoubleDash),
+    cap/join styles, clip rectangles and clip-mask bitmaps, Tiled/Stippled/OpaqueStippled fills,
+    fill rule, arc mode. The GC is sent once per request via `macos_backend_set_gc`
+  - Cursor support: standard system cursors via NSCursor; bitmap cursors (CreateCursor/RecolorCursor)
+    via NSCursor(image:hotSpot:)
+  - Font enumeration: CoreText (`CTFontCollectionCreateFromAvailableFonts`) via `macos_backend_list_fonts`
 - **Build System**:
   - Swift Package Manager integration via `build.rs`
   - Automatic SDK path detection with `xcrun`
@@ -384,7 +388,10 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ Handled via CTM transform (`translateBy`/`scaleBy`) in X11BackingBuffer context creation
   - All drawing operations use X11 coordinates directly; transform applied at context level
 - **Known Limitations**:
-  - Custom bitmap cursors not yet supported
+  - Glyph cursors (CreateGlyphCursor) map to system NSCursors and keep their system colours
+  - Text is drawn with a fixed Menlo 12pt font (GC font not yet used)
+  - Plain Copy drawing is antialiased by CoreGraphics; non-Copy functions, plane masks, tiles/stipples
+    and clip masks are rendered aliased (exact X11 pixels)
 - **Next Steps**: Test with real X11 applications
 
 ### Wayland Backend
