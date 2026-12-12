@@ -15,6 +15,43 @@ pub struct NullBackend {
     log: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
     /// Keyboard layout reported by `keyboard_layout` (None = default)
     layout: Option<KeyboardLayout>,
+    /// Simulated native clipboard (None = clipboard not supported)
+    clipboard: Option<NullClipboard>,
+}
+
+/// State of the simulated native clipboard of the null backend
+#[derive(Debug, Default)]
+pub struct NullClipboardState {
+    /// Current native clipboard contents
+    pub texts: std::collections::HashMap<ClipboardSelection, String>,
+    /// Changes made by "native applications", reported by `poll_events`
+    pub pending: Vec<ClipboardSelection>,
+    /// Every `clipboard_set_text` call made by the server
+    pub set_calls: Vec<(ClipboardSelection, String)>,
+}
+
+/// Shared handle to the simulated native clipboard, for tests
+#[derive(Debug, Clone, Default)]
+pub struct NullClipboard(pub std::sync::Arc<std::sync::Mutex<NullClipboardState>>);
+
+impl NullClipboard {
+    /// A native application copies `text`: the backend reports a
+    /// `ClipboardChanged` event at the next poll
+    pub fn native_copy(&self, selection: ClipboardSelection, text: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.texts.insert(selection, text.to_string());
+        state.pending.push(selection);
+    }
+
+    /// Current native clipboard text
+    pub fn text(&self, selection: ClipboardSelection) -> Option<String> {
+        self.0.lock().unwrap().texts.get(&selection).cloned()
+    }
+
+    /// Texts the server pushed to the native clipboard
+    pub fn set_calls(&self) -> Vec<(ClipboardSelection, String)> {
+        self.0.lock().unwrap().set_calls.clone()
+    }
 }
 
 impl NullBackend {
@@ -25,7 +62,14 @@ impl NullBackend {
             next_cursor_id: 1,
             log: None,
             layout: None,
+            clipboard: None,
         }
+    }
+
+    /// Simulate a native clipboard (CLIPBOARD and PRIMARY) through `clipboard`
+    pub fn with_clipboard(mut self, clipboard: NullClipboard) -> Self {
+        self.clipboard = Some(clipboard);
+        self
     }
 
     /// Record reparent / border / cursor-visibility calls into `log`
@@ -265,7 +309,14 @@ impl Backend for NullBackend {
     }
 
     fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {
-        Ok(vec![])
+        let Some(clipboard) = &self.clipboard else {
+            return Ok(vec![]);
+        };
+        let pending = std::mem::take(&mut clipboard.0.lock().unwrap().pending);
+        Ok(pending
+            .into_iter()
+            .map(|selection| BackendEvent::ClipboardChanged { selection })
+            .collect())
     }
 
     fn flush(&mut self) -> BackendResult<()> {
@@ -389,5 +440,29 @@ impl Backend for NullBackend {
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         self.record(format!("cursor_visible {}", visible));
         Ok(())
+    }
+
+    fn clipboard_supported(&self, _selection: ClipboardSelection) -> bool {
+        self.clipboard.is_some()
+    }
+
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        if let Some(clipboard) = &self.clipboard {
+            let mut state = clipboard.0.lock().unwrap();
+            state.texts.insert(selection, text.to_string());
+            state.set_calls.push((selection, text.to_string()));
+        }
+        Ok(())
+    }
+
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        Ok(self.clipboard.as_ref().and_then(|c| c.text(selection)))
     }
 }

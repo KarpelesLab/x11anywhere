@@ -1903,6 +1903,7 @@ impl Server {
         let time = self.server_time();
         let event = encode_property_notify(window, atom, time, state);
         self.deliver_to_selectors(window, event_mask::PROPERTY_CHANGE, event);
+        self.clipboard_property_notify(window, atom, state);
     }
 
     /// GetProperty with full X11 semantics (type matching, offsets,
@@ -2035,6 +2036,7 @@ impl Server {
                 client: new_client,
             },
         );
+        self.clipboard_owner_changed(selection);
         Ok(())
     }
 
@@ -2051,6 +2053,9 @@ impl Server {
     ) -> Result<(), u8> {
         if !self.window_exists(requestor) {
             return Err(error_code::BAD_WINDOW);
+        }
+        if self.clipboard_convert(client, requestor, selection, target, property, time) {
+            return Ok(());
         }
         let owner = self
             .selections
@@ -2132,6 +2137,9 @@ impl Server {
             }
         };
 
+        if self.clipboard_send_event(dest, &event) {
+            return Ok(());
+        }
         if self.isolated_from(client, dest) {
             log::info!(
                 "SendEvent: window isolation dropped event {} from client {} to window 0x{:x}",
@@ -3708,6 +3716,7 @@ impl Server {
             self.process_backend_event(event.clone());
             super::extensions::on_backend_event(self, &event);
         }
+        self.clipboard_tick();
     }
 
     /// Translate one backend event into X11 events for the clients
@@ -3925,6 +3934,9 @@ impl Server {
             }
             BackendEvent::MapNotify { .. } | BackendEvent::UnmapNotify { .. } => {
                 // Structure events are generated from the requests themselves
+            }
+            BackendEvent::ClipboardChanged { selection } => {
+                self.clipboard_native_changed(selection);
             }
         }
     }

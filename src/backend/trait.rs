@@ -744,6 +744,30 @@ impl BackendFontInfo {
     }
 }
 
+/// A native clipboard bridged to an X11 selection
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClipboardSelection {
+    /// The CLIPBOARD selection (explicit copy/paste)
+    Clipboard,
+    /// The PRIMARY selection (select / middle-click paste), where the
+    /// native system has an equivalent
+    Primary,
+}
+
+impl ClipboardSelection {
+    /// Both selections, in bridging order
+    pub const ALL: [ClipboardSelection; 2] =
+        [ClipboardSelection::Clipboard, ClipboardSelection::Primary];
+
+    /// The X11 selection atom name
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            ClipboardSelection::Clipboard => "CLIPBOARD",
+            ClipboardSelection::Primary => "PRIMARY",
+        }
+    }
+}
+
 /// Backend events
 #[derive(Debug, Clone)]
 pub enum BackendEvent {
@@ -831,6 +855,10 @@ pub enum BackendEvent {
         y: i16,
         time: u32,
     },
+    /// The native clipboard changed because of another (native)
+    /// application. Backends do not report changes caused by their own
+    /// `clipboard_set_text`.
+    ClipboardChanged { selection: ClipboardSelection },
 }
 
 /// The main backend trait
@@ -1404,6 +1432,36 @@ pub trait Backend: Send {
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         let _ = visible;
         Ok(())
+    }
+
+    // Native clipboard
+
+    /// Whether this backend bridges `selection` with a native clipboard.
+    /// The server only bridges supported selections.
+    fn clipboard_supported(&self, selection: ClipboardSelection) -> bool {
+        let _ = selection;
+        false
+    }
+
+    /// Put text on the native clipboard (an X client owns the selection).
+    /// Must not produce a `BackendEvent::ClipboardChanged`.
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        let _ = (selection, text);
+        Ok(())
+    }
+
+    /// Read the text currently on the native clipboard (None = empty or
+    /// not text)
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        let _ = selection;
+        Ok(None)
     }
 }
 

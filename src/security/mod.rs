@@ -31,6 +31,11 @@ pub struct SecurityPolicy {
     /// Allow access to global selections (clipboard)
     pub allow_global_selections: bool,
 
+    /// Bridge the CLIPBOARD (and PRIMARY, where the backend has an
+    /// equivalent) selections with the native clipboard of the backend, so
+    /// copy/paste works between X clients and native applications.
+    pub clipboard_bridge: bool,
+
     /// Allow synthetic events (SendEvent from external clients)
     pub allow_synthetic_events: bool,
 
@@ -55,6 +60,7 @@ impl Default for SecurityPolicy {
         SecurityPolicy {
             window_isolation: true,
             allow_global_selections: false,
+            clipboard_bridge: true,
             allow_synthetic_events: false, // Block SendEvent from external clients
             allow_keyboard_grabs: false,
             allow_pointer_grabs: true,  // Allow for modal dialogs
@@ -71,6 +77,7 @@ impl SecurityPolicy {
         SecurityPolicy {
             window_isolation: false,
             allow_global_selections: true,
+            clipboard_bridge: true,
             allow_synthetic_events: true, // Allow SendEvent
             allow_keyboard_grabs: true,
             allow_pointer_grabs: true,
@@ -85,6 +92,7 @@ impl SecurityPolicy {
         SecurityPolicy {
             window_isolation: true,
             allow_global_selections: false,
+            clipboard_bridge: false, // No data exchange with the host clipboard
             allow_synthetic_events: false, // Block SendEvent
             allow_keyboard_grabs: false,
             allow_pointer_grabs: false,

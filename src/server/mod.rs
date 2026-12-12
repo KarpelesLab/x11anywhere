@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 mod client;
+pub mod clipboard;
 pub mod dispatch;
 pub mod extensions;
 mod keyboard;
@@ -342,6 +343,9 @@ pub struct Server {
     /// (client, window) pairs where window isolation is lifted: the
     /// requestor windows of selection conversions sent to that client
     isolation_grants: std::collections::HashSet<(u32, Window)>,
+
+    /// Native clipboard bridge state
+    clipboard: clipboard::ClipboardBridge,
 }
 
 impl Server {
@@ -404,6 +408,7 @@ impl Server {
             motion_hint_window: Window::NONE,
             cursor_visible: true,
             isolation_grants: std::collections::HashSet::new(),
+            clipboard: clipboard::ClipboardBridge::default(),
         };
         server.keyboard_changed();
 
