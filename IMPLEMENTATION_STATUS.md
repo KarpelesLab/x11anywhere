@@ -414,9 +414,9 @@ This document tracks the implementation status of X11 protocol features across d
   - Built-in 5x7 bitmap font only (8px advance, matches default server font metrics)
   - Window borders not drawn: the server does not pass the border pixel/pixmap to backends
   - Top-level window positions are compositor-controlled (X11 x/y ignored)
-  - Override-redirect: the server does not parse CWOverrideRedirect yet and always passes
-    `WindowParams::override_redirect = false`, so menus are still regular toplevels until
-    that is wired; popups take no input grab and are re-created (not repositioned) on move
+  - Override-redirect: honoured at CreateWindow only (changing it later via
+    ChangeWindowAttributes does not re-map the surface); popups take no input grab and are
+    re-created (not repositioned) on move
   - No clipboard bridging to Wayland data devices
 
 ---
