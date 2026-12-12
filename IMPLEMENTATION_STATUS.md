@@ -164,7 +164,7 @@ This document tracks the implementation status of X11 protocol features across d
 | UngrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 29 |
 | GrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 31; active keyboard grab with Synchronous/Asynchronous pointer and keyboard modes; FocusIn/Out mode Grab/Ungrab; policy: denied unless allow_keyboard_grabs or client has focus |
 | UngrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 32 |
-| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; full freeze state machine (Xorg semantics): Async/Sync/Replay Pointer and Keyboard, AsyncBoth/SyncBoth; events of frozen devices are queued (motion compressed) and replayed in order on thaw. XI2/XKB state updates are not frozen |
+| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; full freeze state machine (Xorg semantics): Async/Sync/Replay Pointer and Keyboard, AsyncBoth/SyncBoth; events of frozen devices are queued (motion compressed) and replayed in order on thaw; the XI2, XI2 raw and XKB StateNotify side of each device event is queued and replayed with it |
 | GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 33; passive key grab, activated on matching KeyPress (FocusIn/Out mode Grab), released on key release; Synchronous modes freeze, ReplayKeyboard re-checks grabs below the grab window |
 | UngrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 34 |
 | QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window, button/modifier state; re-arms PointerMotionHint |
@@ -259,12 +259,12 @@ This document tracks the implementation status of X11 protocol features across d
 |-----------|--------|---------|-------|
 | BIG-REQUESTS | ✅ Implemented | - | Enable returns max 4MB request size; extended-length requests are read by the listener |
 | COMPOSITE | 🟡 Partial | 0.4 | QueryVersion, Redirect/Unredirect, NameWindowPixmap, GetOverlayWindow |
-| DAMAGE | ✅ Implemented | 1.1 | Create/Destroy/Subtract/Add with real damage regions; DamageNotify for Raw/Delta/BoundingBox/NonEmpty levels from core drawing (listener hook), ShmPutImage and RENDER Trapezoids; damage on child windows reported to ancestors |
+| DAMAGE | ✅ Implemented | 1.1 | Create/Destroy/Subtract/Add with real damage regions; DamageNotify for Raw/Delta/BoundingBox/NonEmpty levels from core drawing (listener hook), ShmPutImage and RENDER Trapezoids; damage on child windows reported to ancestors. Tight bounds: points per pixel, lines per segment widened by line width (miter length for wide miter lines), text per string from font ascent/descent and advance estimate |
 | DPMS | ❌ Not Implemented | - | Display Power Management Signaling |
 | DRI2 | ❌ Not Implemented | - | Direct Rendering Infrastructure 2 |
 | DRI3 | ❌ Not Implemented | - | Direct Rendering Infrastructure 3 |
 | GLX | ❌ Not Implemented | - | OpenGL for X11 |
-| MIT-SHM | ✅ Implemented (Unix) | 1.1 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage/CreatePixmap. Shared pixmaps not advertised: CreatePixmap copies the segment at creation. No AttachFd (1.2). Not registered on non-Unix |
+| MIT-SHM | ✅ Implemented (Unix) | 1.2 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage; shared pixmaps (CreatePixmap): segment uploaded before requests that use the pixmap, drawing read back into the segment after (shadow copy skips unchanged uploads; RENDER pictures not synced); AttachFd/CreateSegment with SCM_RIGHTS fd passing on the Unix socket (memfd on Linux). Not registered on non-Unix |
 | Present | ❌ Not Implemented | - | Vsynced presentation |
 | RANDR | 🟡 Partial | 1.5 | QueryVersion, GetScreenResources, GetOutputInfo, GetCrtcInfo, Gamma, Providers |
 | Record | ❌ Not Implemented | - | Input recording/playback |
@@ -278,7 +278,7 @@ This document tracks the implementation status of X11 protocol features across d
 | XF86-VidMode | ❌ Not Implemented | - | XFree86 Video Mode |
 | XFIXES | 🟡 Partial | 5.0 | Regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client and pushed to `Backend::set_cursor_visible` (default no-op; no native backend implements it yet); selection/cursor input and barriers still stubs |
 | Xinerama | ❌ Not Implemented | - | Multi-monitor logical screen |
-| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST; XI2 selections take precedence over the equivalent core event for that client and window. No raw events, grabs always succeed, no device properties |
+| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST through the core input path (grabs, freezing); XI2 selections take precedence over the equivalent core event for that client and window; implicit XI2 grabs on ButtonPress; raw events (RawKey/Button/Motion) to root selectors regardless of grabs; XIGrabDevice/XIUngrabDevice/XIAllowEvents and XIPassiveGrabDevice/XIPassiveUngrabDevice (button, keycode) use the core grab machinery (Enter/FocusIn/touch passive grabs reported as failed); XIChangeHierarchy -> BadImplementation; no device properties (empty lists) |
 | XKB | ✅ Implemented | 1.0 | UseExtension, SelectEvents, GetState, LatchLockState, GetControls, GetMap (all parts, partial ranges), GetCompatMap, GetIndicatorState/Map, GetNamedIndicator, GetNames, PerClientFlags, GetDeviceInfo, ListComponents, GetKbdByName (not loaded), GetGeometry (not found). Keymap and modifier map come from the same backend keyboard layout as the core GetKeyboardMapping/GetModifierMapping (rebuilt on Change*Mapping); StateNotify/IndicatorStateNotify on modifier changes. Set* requests are accepted and ignored |
 | XPrint | ❌ Not Implemented | - | X Print Service (deprecated) |
 | XSELinux | ❌ Not Implemented | - | SELinux security labeling |
@@ -291,7 +291,7 @@ This document tracks the implementation status of X11 protocol features across d
 **High Priority** (commonly required by modern applications):
 - [ ] RENDER - Full implementation (alpha blending, gradients, glyphs)
 - [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes); HideCursor/ShowCursor reach `Backend::set_cursor_visible` (X11: XFIXES upstream or invisible-cursor fallback; Windows: ShowCursor + null WM_SETCURSOR cursor; macOS: NSCursor.hide/unhide; Wayland: null wl_pointer cursor)
-- [x] XInput - XI2 for modern input handling (partial - devices, selections, events)
+- [x] XInput - XI2 for modern input handling (partial - devices, selections, events, grabs, raw events)
 - [x] RANDR - Screen configuration queries (partial - resources, outputs, CRTCs, gamma, providers)
 - [x] SYNC - Synchronization fences (partial - counters, alarms, fences, priority)
 
