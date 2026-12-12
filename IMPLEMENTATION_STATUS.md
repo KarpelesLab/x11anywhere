@@ -70,8 +70,9 @@ This document tracks the implementation status of X11 protocol features across d
 | CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt with the GC's ROP3 on Windows (clipped to source/destination bitmaps; partial plane mask via DIB merge); macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
 | CopyPlane | ✅ | ✅ | ✅ | ✅ | Opcode 63: bit-plane validated (BadValue), source clipped to its drawable; `Backend::copy_plane` default = GetImage + plane extraction + XYBitmap PutImage (foreground/background through GC function, plane mask, clip); X11: CopyPlane upstream. GraphicsExposure/NoExposure as for CopyArea |
 | GraphicsExposure / NoExposure | ✅ | ✅ | ✅ | ✅ | Sent to the requesting client after CopyArea/CopyPlane when the GC has graphics-exposures: destination areas whose source lies outside the source drawable or is clipped by its ancestors (window obscuring by siblings is not tracked) |
-| ImageText8 | ✅ | ✅ | ✅ | 🟡 | X11: drawn with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); Windows: GC font (GDI font from the XLFD via backend::xlfd), ascent+descent x extent background box, baseline-aligned TextOutW (raster ops / plane mask by compositing box and glyph coverage); macOS: GC font (Core Text font from the XLFD), background box and baseline glyphs in one GC pass (CTLineDraw) |
-| ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported; X11: sent upstream as ImageText16 when beyond Latin-1 |
+| ImageText8 | ✅ | ✅ | ✅ | 🟡 | Backend::draw_text with a Copy / Solid GC (ImageText ignores function and fill style; plane mask and clip apply); 8-bit text is Latin-1. X11: ImageText8 upstream with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); Windows: GC font (GDI font from the XLFD via backend::xlfd), ascent+descent x extent background box, baseline-aligned TextOutW (plane mask by compositing box and glyph coverage); macOS: GC font (Core Text font from the XLFD), background box and glyphs at whole-pixel advances (CTFontDrawGlyphs) in one GC pass; Wayland: 8x16 cell box + built-in 5x7 glyphs |
+| ImageText16 | ✅ | ✅ | ✅ | 🟡 | CHAR2B codes as UCS-2; X11: sent upstream as ImageText16 when beyond Latin-1 |
+| PolyText8 / PolyText16 | ✅ | ✅ | ✅ | 🟡 | Full item list: signed deltas, font-shift items (switch the GC font, persisting after the request; unknown font -> BadFont), pen advanced by the string width from the per-character metrics. Backend::draw_poly_text draws glyphs only (no background) through the GC function, plane mask, fill style and clip. X11: PolyText8/16 upstream; Windows: transparent TextOutW, or glyph coverage composited with the GC function/plane mask/tile/stipple; macOS: glyphs through the Swift renderOp fill-style path; Wayland: software glyph spans |
 | PutImage | ✅ | ✅ | ✅ | 🟡 | Windows and macOS share backend::ximage: all formats (XYBitmap with GC fg/bg, XYPixmap, ZPixmap; depth 24 = 32bpp BGRX as announced) decoded in Rust. Windows: SetDIBitsToDevice (32bpp DIB) for Copy, composited for other functions / partial plane mask; macOS: drawn with GC function/plane mask/clip |
 | GetImage | ✅ | ✅ | ✅ | 🟡 | GetDIBits on Windows; macOS: reads the bitmap backing buffer through the context CTM |
 
@@ -126,9 +127,10 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font: X11 opens the matching upstream font; Windows (CreateFontW) and macOS (Core Text) map the XLFD/alias (family, weight, slant, pixel size; fixed/misc/WxH -> Consolas/Menlo) via backend::xlfd. Closed fonts stay usable by GCs |
 | CloseFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking |
-| QueryFont | ✅ | ✅ | ✅ | ✅ | Server-side; returns font metrics (ascent, descent, char width); X11, Windows and macOS supply the metrics of the font they render with (Backend::query_font_metrics) |
-| QueryTextExtents | ✅ | ✅ | ✅ | ✅ | Opcode 48 handler; returns text metrics for string |
-| ListFonts | ✅ | ✅ | ✅ | ✅ | Server-side; returns built-in font names matching pattern |
+| QueryFont | ✅ | ✅ | ✅ | ✅ | Full reply from Backend::query_font (backend::fontmetrics::FontMetrics): min/max bounds, per-character CHARINFO array, default char, byte1/char ranges, draw direction, properties (FONT, FAMILY_NAME, WEIGHT_NAME, PIXEL_SIZE, ...; atoms interned). Accepts a font or a GC. X11: the upstream reply passed through (property atoms translated by name); Windows: GetCharABCWidthsW advances + GGO_METRICS ink boxes for U+0000..U+04FF; macOS: CTFontGetAdvancesForGlyphs / CTFontGetBoundingRectsForGlyphs for U+0000..U+04FF; Wayland: ink extents of the built-in 5x7 font. Metrics cached per font name |
+| QueryTextExtents | ✅ | ✅ | ✅ | ✅ | Sum of the per-character metrics (default char for missing characters, odd-length flag honoured); font or GC |
+| ListFonts | ✅ | ✅ | ✅ | ✅ | X11: upstream ListFonts passthrough (Backend::list_font_names); others: built-in names with X11 wildcard matching (case-insensitive `*`/`?`) |
+| ListFontsWithInfo | ✅ | ✅ | ✅ | ✅ | X11: upstream replies passed through (properties translated); others: one reply per built-in name with the QueryFont bounds and properties |
 | SetFontPath | ✅ | ✅ | ✅ | ✅ | Opcode 51 handler; parsed/logged (stub) |
 | GetFontPath | ✅ | ✅ | ✅ | ✅ | Opcode 52 handler; returns empty path list |
 
@@ -335,17 +337,17 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ CopyPlane (opcode 63) - forwarded upstream
   - ✅ ReparentWindow / ConfigureWindow / UnmapWindow / DestroyWindow, border pixel and width, XFIXES Hide/ShowCursor - forwarded upstream
   - ✅ ImageText8 (opcode 76) - with the GC font (ImageText16 beyond Latin-1)
+  - ✅ PolyText8/16 (opcodes 74/75) - sent upstream as PolyText (glyphs only)
   - ✅ OpenFont (opcode 45) - mirrored upstream so text uses the requested font
   - ✅ CloseFont (opcode 46)
-  - ✅ ListFonts (opcode 49) - queries upstream X server
-  - ✅ QueryFont (opcode 47) - queries upstream X server for real font metrics
+  - ✅ ListFonts / ListFontsWithInfo (opcodes 49/50) - upstream replies passed through
+  - ✅ QueryFont (opcode 47) - upstream reply passed through (per-character metrics, properties)
   - ✅ RaiseWindow / LowerWindow / SetWindowTitle
   - ✅ Event polling and delivery (Expose, Configure, Key/Button/Motion, Focus, Map/Unmap, etc.)
   - ✅ Cursor support (CreateGlyphCursor, FreeCursor, ChangeWindowAttributes for DefineCursor)
 - **Limitations**:
   - Some advanced extensions not implemented
   - Limited error handling
-  - Backend::draw_text has no PolyText/ImageText distinction: PolyText is sent upstream as ImageText (background filled); PolyText font-shift items are ignored by the server
 - **Next Steps**: Improve extension support, performance optimization
 
 ### Windows Backend
@@ -370,7 +372,7 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ Custom bitmap cursors (CreateCursor/RecolorCursor via CreateIconIndirect)
   - ✅ GC raster ops (SetROP2/ROP3) on every op incl. text and PutImage, plane mask, dashed lines, clip rectangles/masks, tiled/stippled fills
 - **Known Limitations**:
-  - Text: GC font mapped from the XLFD (no per-glyph X metrics: QueryFont reports one width, exact only for monospace faces); glyphs are not antialiased so direct and raster-op paths match. Backend::draw_text has no PolyText/ImageText distinction, so PolyText also fills the background box (as on the X11 backend)
+  - Text: GC font mapped from the XLFD; per-character QueryFont metrics cover U+0000..U+04FF only (other characters measure as the default char); glyphs are not antialiased so direct and raster-op paths match. Per-character metrics and PolyText are cross-compiled/clippy-checked only, not runtime-tested on Windows
   - GDI font mapping, text and PutImage changes are cross-compiled/clippy-checked only, not runtime-tested on Windows
   - Partial plane masks and non-trivial stipples fall back to a slower read-modify-write path
 - **Next Steps**: Test with real X11 applications
@@ -409,7 +411,7 @@ This document tracks the implementation status of X11 protocol features across d
   - All drawing operations use X11 coordinates directly; transform applied at context level
 - **Known Limitations**:
   - Glyph cursors (CreateGlyphCursor) map to system NSCursors and keep their system colours
-  - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); one char width in QueryFont (exact only for monospace faces); PolyText also fills the background box (Backend::draw_text has no PolyText/ImageText distinction). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`) not yet compiled/tested on macOS
+  - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); per-character QueryFont metrics cover U+0000..U+04FF; glyphs drawn without kerning/ligatures at whole-pixel advances (font fallback for missing glyphs is not used: they draw as the missing glyph). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`/`font_char_metrics`, `draw_text` image flag) not yet compiled/tested on macOS
   - Plain Copy drawing is antialiased by CoreGraphics; non-Copy functions, plane masks, tiles/stipples
     and clip masks are rendered aliased (exact X11 pixels)
 - **Next Steps**: Test with real X11 applications
@@ -438,7 +440,7 @@ This document tracks the implementation status of X11 protocol features across d
   - Cursors from the Xcursor theme (`wayland-cursor`), standard cursor font names; bitmap
     cursors (CreateCursor / RecolorCursor) rendered into ARGB `wl_shm` cursor buffers
 - **Known Limitations**:
-  - Built-in 5x7 bitmap font only (8px advance, matches default server font metrics)
+  - Built-in 5x7 bitmap font only (8px advance in a 12+4 cell) for every font name; QueryFont reports its per-character ink extents
   - Window borders are drawn for child windows only (top-level borders belong to the compositor)
   - Top-level window positions are compositor-controlled (X11 x/y ignored)
   - Override-redirect: honoured at CreateWindow only (changing it later via
