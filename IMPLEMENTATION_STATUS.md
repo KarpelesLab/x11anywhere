@@ -78,16 +78,17 @@ This document tracks the implementation status of X11 protocol features across d
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
 | CreateGC | ✅ | ✅ | ✅ | ✅ | Opcode 55 handler; GC tracked in BackendGC struct |
-| ChangeGC | ✅ | ✅ | ✅ | ✅ | Opcode 56 handler; GC state tracked; applied during drawing |
-| CopyGC | ✅ | ✅ | ✅ | ✅ | Opcode 57 handler; copies GC attributes based on mask |
-| SetDashes | ✅ | ✅ | ✅ | ✅ | Opcode 58 handler; dash pattern (stub) |
-| SetClipRectangles | ✅ | ✅ | ✅ | ✅ | Opcode 59 handler; clip rectangles (stub) |
+| ChangeGC | ✅ | ✅ | ✅ | ✅ | Opcode 56 handler; all 23 GC attributes parsed into BackendGC (tile/stipple/clip-mask resolved to backend pixmaps) |
+| CopyGC | ✅ | ✅ | ✅ | ✅ | Opcode 57 handler; copies every GC attribute selected by the mask (incl. dashes, clip) |
+| SetDashes | ✅ | ✅ | 🟡 | 🟡 | Opcode 58 stores dash offset/list in BackendGC; X11: SetDashes upstream; Windows: ExtCreatePen PS_USERSTYLE with offset; macOS: stored, not yet rendered |
+| SetClipRectangles | ✅ | ✅ | 🟡 | 🟡 | Opcode 59 stores rectangles/origin/ordering; X11: SetClipRectangles upstream; Windows: SelectClipRgn per op (clip-mask bitmaps too); macOS: stored, not yet applied |
 | FreeGC | ✅ | ✅ | ✅ | ✅ | Opcode 60 handler; GC cleanup |
 | SetForeground | ✅ | ✅ | ✅ | 🟡 | Applied via create_pen/create_brush; CGColor on macOS; X11 via ChangeGC |
 | SetBackground | ✅ | ✅ | ✅ | 🟡 | Applied during drawing operations; X11 via ChangeGC |
 | SetLineWidth | ✅ | ✅ | ✅ | 🟡 | CreatePen with width on Windows; line_width on macOS; X11 via ChangeGC |
-| SetLineStyle | ✅ | 🟡 | 🟡 | 🟡 | All line styles forwarded to X11; basic on Windows/macOS; Wayland draws dashed lines solid |
-| SetFunction | ✅ | ❌ | ❌ | ✅ | All raster ops forwarded to X11; not implemented on Windows/macOS; all 16 ops in the Wayland software rasterizer |
+| SetLineStyle | ✅ | ✅ | 🟡 | 🟡 | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; basic on macOS |
+| SetFunction | ✅ | ✅ | ❌ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); not implemented on macOS |
+| Fill style / tile / stipple | ✅ | ✅ | ❌ | ❌ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode |
 
 ### Pixmaps (Off-screen Drawables)
 
@@ -195,10 +196,10 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| CreateCursor | ✅ | ✅ | ✅ | ✅ | Opcode 93 handler; stub (custom cursors TBD) |
-| CreateGlyphCursor | ✅ | ✅ | ✅ | ✅ | Opcode 94 handler; stub (glyph mapping TBD) |
+| CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: falls back to arrow |
+| CreateGlyphCursor | ✅ | ✅ | ✅ | ✅ | Opcode 94 -> Backend::create_glyph_cursor (with colours); glyphs mapped to standard cursors |
 | FreeCursor | ✅ | ✅ | ✅ | ✅ | Opcode 95 handler; no-op for system cursors |
-| RecolorCursor | ✅ | ✅ | ✅ | ✅ | Opcode 96 handler; stub (recoloring TBD) |
+| RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: no-op |
 | DefineCursor | ✅ | ✅ | ✅ | 🟡 | X11: ChangeWindowAttributes with CWCursor; SetCursor on Windows; NSCursor.set on macOS |
 
 ### Extensions
@@ -348,9 +349,10 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ Event polling and blocking wait
   - ✅ GC state tracking (foreground, background, line width/style)
   - ✅ Cursor support: standard system cursors via LoadCursorW, WM_SETCURSOR handling
+  - ✅ Custom bitmap cursors (CreateCursor/RecolorCursor via CreateIconIndirect)
+  - ✅ GC raster ops (SetROP2/ROP3), dashed lines, clip rectangles/masks, tiled/stippled fills
 - **Known Limitations**:
-  - No advanced raster operations (SetROP2)
-  - Custom bitmap cursors not yet supported
+  - GC plane mask not supported; raster ops not applied to text or PutImage
 - **Next Steps**: Test with real X11 applications
 
 ### macOS Backend
