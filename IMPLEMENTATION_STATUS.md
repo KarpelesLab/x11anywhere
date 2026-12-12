@@ -270,7 +270,7 @@ This document tracks the implementation status of X11 protocol features across d
 | Present | ❌ Not Implemented | - | Vsynced presentation |
 | RANDR | 🟡 Partial | 1.5 | QueryVersion, GetScreenResources, GetOutputInfo, GetCrtcInfo, Gamma, Providers |
 | Record | ❌ Not Implemented | - | Input recording/playback |
-| RENDER | 🟡 Partial | 0.11 | QueryVersion, QueryPictFormats, QueryFilters, Pictures, SolidFill, Trapezoids |
+| RENDER | ✅ Implemented | 0.11 | Software compositing for every backend (`src/server/extensions/render*`): pictures with all attributes (repeat None/Normal/Pad/Reflect, clip rectangles and clip masks, component alpha, poly edge), projective transforms with nearest/bilinear/convolution filters; Composite with all PictOps (Porter-Duff, Add, Saturate, Disjoint*, Conjoint*, PDF blend modes) and masks; FillRectangles; Trapezoids/Triangles/TriStrip/TriFan/AddTraps with antialiased (a8) or sharp (a1) coverage; glyph sets (a1/a8/argb32, Reference/Free/AddGlyphs/FreeGlyphs) and CompositeGlyphs8/16/32 with or without mask format; Solid/Linear/Radial/Conical sources; CreateCursor/CreateAnimCursor mapped to two-colour bitmap cursors (first frame only). Formats a8r8g8b8, x8r8g8b8, a8, a1. Depth-32/8 pixmaps have server-side shadow contents (alpha kept even when the backend drops it); windows/other pixmaps are read with get_image and written with put_image. Not implemented: alpha maps (accepted, ignored), source-picture clipping, indexed formats, AddGlyphsFromPicture, the deprecated Scale/Color* requests. X11 backend runtime-tested (xclock -render, xclock -digital, xeyes -render, xfd -fa, an XRender test client: pixel-identical to Xvfb within 1/255); Windows/macOS/Wayland only compiled |
 | Resource (XRes) | ❌ Not Implemented | - | Resource usage tracking |
 | Screensaver | ❌ Not Implemented | - | Screen saver control |
 | SHAPE | ✅ Implemented | 1.1 | All requests; server-side Bounding/Clip/Input regions, per-client ShapeNotify. Native windows are not shaped by backends and input shapes are not used for hit-testing |
@@ -291,7 +291,7 @@ This document tracks the implementation status of X11 protocol features across d
 ### Extension Implementation Priority
 
 **High Priority** (commonly required by modern applications):
-- [ ] RENDER - Full implementation (alpha blending, gradients, glyphs)
+- [x] RENDER - Software compositing (alpha blending, gradients, transforms, trapezoids, glyphs)
 - [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes); HideCursor/ShowCursor reach `Backend::set_cursor_visible` (X11: XFIXES upstream or invisible-cursor fallback; Windows: ShowCursor + null WM_SETCURSOR cursor; macOS: NSCursor.hide/unhide; Wayland: null wl_pointer cursor)
 - [x] XInput - XI2 for modern input handling (partial - devices, selections, events, grabs, raw events)
 - [x] RANDR - Screen configuration queries (partial - resources, outputs, CRTCs, gamma, providers)
