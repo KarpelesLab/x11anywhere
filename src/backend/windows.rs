@@ -1049,8 +1049,149 @@ impl WindowsBackend {
         DeleteDC(tmp);
         DeleteObject(dib);
 
-        let src = vec![gc.foreground & PIXEL_PLANES; coverage.len()];
-        self.composite(hdc, gc, (x - rx, y - ry, w, h), &src, Some(&coverage));
+        let (ox, oy) = (x - rx, y - ry);
+        let (src, coverage) = self.text_fill_source(gc, (ox, oy, w, h), coverage);
+        self.composite(hdc, gc, (ox, oy, w, h), &src, Some(&coverage));
+    }
+
+    /// Source pixels for glyph coverage `coverage` (`w` x `h` at `ox`,
+    /// `oy` in the drawable) under the GC fill style: Solid -> foreground,
+    /// Tiled -> the tile, OpaqueStippled -> foreground/background by the
+    /// stipple, Stippled -> foreground with the coverage limited to the
+    /// stipple's 1 bits
+    unsafe fn text_fill_source(
+        &self,
+        gc: &BackendGC,
+        (ox, oy, w, _h): (i32, i32, i32, i32),
+        mut coverage: Vec<bool>,
+    ) -> (Vec<u32>, Vec<bool>) {
+        let fg = gc.foreground & PIXEL_PLANES;
+        let bg = gc.background & PIXEL_PLANES;
+        let n = coverage.len();
+        let (tsx, tsy) = (gc.ts_x_origin as i32, gc.ts_y_origin as i32);
+        let at = |i: usize| (ox + i as i32 % w.max(1), oy + i as i32 / w.max(1));
+        let src = match gc.fill_style {
+            FillStyle::Solid => vec![fg; n],
+            FillStyle::Tiled => match gc.tile.and_then(|t| self.read_pixmap(t)) {
+                Some((tw, th, px)) if tw > 0 && th > 0 => (0..n)
+                    .map(|i| {
+                        let (x, y) = at(i);
+                        let (sx, sy) = ((x - tsx).rem_euclid(tw), (y - tsy).rem_euclid(th));
+                        px.get((sy * tw + sx) as usize).copied().unwrap_or(fg) & PIXEL_PLANES
+                    })
+                    .collect(),
+                _ => vec![fg; n],
+            },
+            FillStyle::Stippled | FillStyle::OpaqueStippled => {
+                match gc.stipple.and_then(|t| self.read_bitmap_bits(t)) {
+                    Some((sw, sh, bits)) => {
+                        let opaque = gc.fill_style == FillStyle::OpaqueStippled;
+                        (0..n)
+                            .map(|i| {
+                                let (x, y) = at(i);
+                                let bit = stipple_bit(&bits, sw, sh, tsx, tsy, x, y);
+                                if opaque {
+                                    if bit {
+                                        fg
+                                    } else {
+                                        bg
+                                    }
+                                } else {
+                                    if !bit {
+                                        coverage[i] = false;
+                                    }
+                                    fg
+                                }
+                            })
+                            .collect()
+                    }
+                    None => vec![fg; n],
+                }
+            }
+        };
+        (src, coverage)
+    }
+
+    /// X11 per-character metrics of `font` for U+0000..=`last` (selected
+    /// into `hdc`): advance from the ABC widths (what TextOutW advances
+    /// by), ink box from the glyph metrics; glyphs the font lacks are
+    /// all-zero (nonexistent)
+    unsafe fn char_metrics(hdc: HDC, tm: &TEXTMETRICW, last: u32) -> Vec<CharInfo> {
+        let n = last as usize + 1;
+        let mut abc = vec![
+            ABC {
+                abcA: 0,
+                abcB: 0,
+                abcC: 0
+            };
+            n
+        ];
+        let have_abc = GetCharABCWidthsW(hdc, 0, last, abc.as_mut_ptr()) != 0;
+        let mut widths = vec![tm.tmAveCharWidth; n];
+        if !have_abc {
+            GetCharWidth32W(hdc, 0, last, widths.as_mut_ptr());
+        }
+        let chars: Vec<u16> = (0..n as u32).map(|c| c as u16).collect();
+        let mut glyphs = vec![0u16; n];
+        let have_glyphs = GetGlyphIndicesW(
+            hdc,
+            chars.as_ptr(),
+            n as i32,
+            glyphs.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        ) != GDI_ERROR as u32;
+        let one = FIXED { fract: 0, value: 1 };
+        let zero = FIXED { fract: 0, value: 0 };
+        let identity = MAT2 {
+            eM11: one,
+            eM12: zero,
+            eM21: zero,
+            eM22: one,
+        };
+        let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        (0..n)
+            .map(|c| {
+                if have_glyphs && glyphs[c] == 0xffff {
+                    return CharInfo::default();
+                }
+                let width = if have_abc {
+                    abc[c].abcA + abc[c].abcB as i32 + abc[c].abcC
+                } else {
+                    widths[c]
+                };
+                if char::from_u32(c as u32).is_none_or(|ch| ch.is_whitespace() || ch.is_control()) {
+                    return CharInfo::new(0, 0, clamp(width), 0, 0);
+                }
+                let mut gm: GLYPHMETRICS = mem::zeroed();
+                let r = GetGlyphOutlineW(
+                    hdc,
+                    c as u32,
+                    GGO_METRICS,
+                    &mut gm,
+                    0,
+                    ptr::null_mut(),
+                    &identity,
+                );
+                if r == GDI_ERROR as u32 {
+                    return CharInfo::new(
+                        0,
+                        clamp(width),
+                        clamp(width),
+                        clamp(tm.tmAscent),
+                        clamp(tm.tmDescent),
+                    );
+                }
+                let lsb = gm.gmptGlyphOrigin.x;
+                let ascent = gm.gmptGlyphOrigin.y;
+                CharInfo::new(
+                    clamp(lsb),
+                    clamp(lsb + gm.gmBlackBoxX as i32),
+                    clamp(width),
+                    clamp(ascent),
+                    clamp(gm.gmBlackBoxY as i32 - ascent),
+                )
+            })
+            .collect()
     }
 
     /// Installed faces tried for a generic family, best first
@@ -2071,6 +2212,48 @@ impl Backend for WindowsBackend {
             SetBkMode(hdc, TRANSPARENT as i32);
             TextOutW(hdc, x, y, text_wide.as_ptr(), n);
             // RestoreDC also restores the font and text alignment
+            Self::end_op(hdc, saved);
+            Ok(())
+        }
+    }
+
+    /// PolyText: only the glyphs, in the GC fill (foreground, tile or
+    /// stipple) through the GC function, plane mask and clip
+    fn draw_poly_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        unsafe {
+            let hdc = self.get_dc(drawable)?;
+            let text_wide: Vec<u16> = text.encode_utf16().collect();
+            if text_wide.is_empty()
+                || gc.function == GCFunction::NoOp
+                || gc.plane_mask & PIXEL_PLANES == 0
+            {
+                return Ok(());
+            }
+            let font = self.text_font(gc);
+            let (x, y) = (x as i32, y as i32);
+            if gc.function != GCFunction::Copy
+                || gc.plane_mask & PIXEL_PLANES != PIXEL_PLANES
+                || gc.fill_style != FillStyle::Solid
+            {
+                self.draw_text_composite(hdc, gc, font, (x, y), &text_wide);
+                return Ok(());
+            }
+            let saved = self.begin_op(hdc, gc);
+            if font != 0 {
+                SelectObject(hdc, font);
+            }
+            SetTextAlign(hdc, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
+            let (r, g, b) = color_to_rgb(gc.foreground);
+            SetTextColor(hdc, rgb(r, g, b));
+            SetBkMode(hdc, TRANSPARENT as i32);
+            TextOutW(hdc, x, y, text_wide.as_ptr(), text_wide.len() as i32);
             Self::end_op(hdc, saved);
             Ok(())
         }
@@ -3276,6 +3459,73 @@ impl Backend for WindowsBackend {
             return Ok(None);
         }
         clipboard::get_clipboard_text().map_err(|e| e.into())
+    }
+
+    /// Per-character metrics of the GDI font `font_name` maps to (what
+    /// draw_text renders), for U+0000..U+04FF (Latin, Greek, Cyrillic) as
+    /// a matrix font: rows 0..=4, columns 0..=255
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        const LAST: u32 = 0x04ff;
+        let req = parse_font_name(font_name);
+        unsafe {
+            let font = Self::create_font(&req);
+            if font == 0 {
+                return Ok(None);
+            }
+            let screen = GetDC(0);
+            if screen == 0 {
+                DeleteObject(font);
+                return Ok(None);
+            }
+            let face = Self::realized_face(screen, font);
+            let old = SelectObject(screen, font);
+            let mut tm: TEXTMETRICW = mem::zeroed();
+            let ok = GetTextMetricsW(screen, &mut tm) != 0;
+            let infos = if ok {
+                Self::char_metrics(screen, &tm, LAST)
+            } else {
+                Vec::new()
+            };
+            SelectObject(screen, old);
+            ReleaseDC(0, screen);
+            DeleteObject(font);
+            if !ok {
+                return Ok(None);
+            }
+            let (ascent, descent) = (tm.tmAscent as i16, tm.tmDescent as i16);
+            let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
+            let default_char = if (tm.tmDefaultChar as u32) <= LAST
+                && infos
+                    .get(tm.tmDefaultChar as usize)
+                    .is_some_and(|c| c.exists())
+            {
+                tm.tmDefaultChar
+            } else {
+                u16::from(b' ')
+            };
+            let props = crate::backend::fontmetrics::FontDescription {
+                foundry: "microsoft",
+                family: &face,
+                weight: if req.is_bold() { "bold" } else { "medium" },
+                slant: if req.italic { "i" } else { "r" },
+                pixel_size: req.pixel_size as u32,
+                resolution: 96,
+                spacing: if monospace { 'm' } else { 'p' },
+                average_width: tm.tmAveCharWidth.max(1) as u32,
+                registry: "iso10646",
+                encoding: "1",
+            }
+            .properties(ascent, descent);
+            Ok(Some(FontMetrics::from_char_infos(
+                (0, (LAST >> 8) as u8),
+                (0, 255),
+                default_char,
+                ascent,
+                descent,
+                props,
+                infos,
+            )))
+        }
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
