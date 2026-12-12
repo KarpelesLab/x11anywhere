@@ -3,6 +3,7 @@
 /// This module provides screenshot capture functionality for Windows, macOS, and Linux.
 /// Used by visual tests to capture and verify rendering output.
 use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process::Command;
 
 #[derive(Debug)]
@@ -54,7 +55,6 @@ pub fn capture_window(window_id: u32) -> Result<Screenshot, Box<dyn std::error::
 #[cfg(target_os = "windows")]
 pub fn capture_screen() -> Result<Screenshot, Box<dyn std::error::Error>> {
     use std::mem;
-    use std::ptr;
 
     unsafe {
         // Get screen DC
@@ -140,6 +140,7 @@ pub fn capture_screen() -> Result<Screenshot, Box<dyn std::error::Error>> {
 
 /// Capture a screenshot of a specific window by ID (macOS)
 #[cfg(target_os = "macos")]
+#[allow(dead_code)]
 pub fn capture_window(_window_id: u32) -> Result<Screenshot, Box<dyn std::error::Error>> {
     // For macOS, we'd need to use CGWindowListCreateImage with the window ID
     // For now, fall back to full screen capture
@@ -148,6 +149,7 @@ pub fn capture_window(_window_id: u32) -> Result<Screenshot, Box<dyn std::error:
 
 /// Capture a screenshot of a specific window by ID (Windows)
 #[cfg(target_os = "windows")]
+#[allow(dead_code)]
 pub fn capture_window(_window_id: u32) -> Result<Screenshot, Box<dyn std::error::Error>> {
     // For Windows, we'd need to use GetWindowDC instead of screen DC
     // For now, fall back to full screen capture
