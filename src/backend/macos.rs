@@ -274,6 +274,8 @@ extern "C" {
         window_id: i32,
         cursor_id: i32,
     ) -> i32;
+    // Hide (visible == 0) or show the pointer (NSCursor.hide / unhide)
+    fn macos_backend_set_cursor_visible(handle: BackendHandle, visible: i32) -> i32;
 
     // Font enumeration (CoreText). Returns a malloc'd string to be released
     // with macos_backend_free_string.
@@ -465,6 +467,12 @@ struct WindowData {
     /// If this is a child window, stores the parent's backend window ID
     /// Child windows don't create their own NSWindow, they share the parent's
     parent_backend_id: Option<usize>,
+    /// X11 border width and pixel; child window borders are painted into
+    /// the shared buffer around the window (top-levels use the NSWindow frame)
+    border_width: u16,
+    border_pixel: u32,
+    /// Whether the window is mapped
+    mapped: bool,
 }
 
 pub struct MacOSBackend {
@@ -502,6 +510,9 @@ pub struct MacOSBackend {
 
     /// Debug mode flag
     debug: bool,
+
+    /// Pointer hidden via set_cursor_visible(false)
+    cursor_hidden: bool,
 }
 
 impl MacOSBackend {
@@ -521,6 +532,7 @@ impl MacOSBackend {
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
+            cursor_hidden: false,
         }
     }
 
@@ -553,11 +565,7 @@ impl MacOSBackend {
         match drawable {
             BackendDrawable::Window(w) => {
                 let data = self.windows.get(&w.0).ok_or("Window not found")?;
-                let (x_off, y_off) = if data.parent_backend_id.is_some() {
-                    (data.x as i32, data.y as i32)
-                } else {
-                    (0, 0)
-                };
+                let (x_off, y_off) = self.interior_offset(w.0);
                 Ok(Target {
                     is_window: 1,
                     id: data.swift_id,
@@ -575,6 +583,90 @@ impl MacOSBackend {
                 })
             }
         }
+    }
+
+    /// Origin of a window's interior in its top-level window's buffer: the
+    /// sum of (x + border width) over the window and its ancestors below
+    /// the top-level
+    fn interior_offset(&self, mut id: usize) -> (i32, i32) {
+        let (mut x, mut y) = (0, 0);
+        for _ in 0..4096 {
+            let Some(data) = self.windows.get(&id) else {
+                break;
+            };
+            let Some(parent) = data.parent_backend_id else {
+                break;
+            };
+            x += data.x as i32 + data.border_width as i32;
+            y += data.y as i32 + data.border_width as i32;
+            id = parent;
+        }
+        (x, y)
+    }
+
+    /// Set the Swift window of a window and all its descendants (they draw
+    /// into their top-level window's buffer)
+    fn retarget_subtree(&mut self, id: usize, swift_id: i32) {
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            if let Some(data) = self.windows.get_mut(&cur) {
+                data.swift_id = swift_id;
+            }
+            stack.extend(
+                self.windows
+                    .iter()
+                    .filter(|(_, d)| d.parent_backend_id == Some(cur))
+                    .map(|(&k, _)| k),
+            );
+        }
+    }
+
+    /// Paint the X11 border of a mapped child window into its parent
+    fn draw_border(&mut self, id: usize) -> BackendResult<()> {
+        let Some(data) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        let Some(parent) = data.parent_backend_id else {
+            return Ok(());
+        };
+        if !data.mapped || data.border_width == 0 {
+            return Ok(());
+        }
+        let bw = data.border_width;
+        let (x, y) = (data.x, data.y);
+        let ow = data.width.saturating_add(2 * bw);
+        let gc = BackendGC {
+            foreground: data.border_pixel,
+            ..Default::default()
+        };
+        let inner_y = y.saturating_add(bw as i16);
+        let rects = [
+            Rectangle {
+                x,
+                y,
+                width: ow,
+                height: bw,
+            },
+            Rectangle {
+                x,
+                y: inner_y.saturating_add(data.height as i16),
+                width: ow,
+                height: bw,
+            },
+            Rectangle {
+                x,
+                y: inner_y,
+                width: bw,
+                height: data.height,
+            },
+            Rectangle {
+                x: x.saturating_add((bw + data.width) as i16),
+                y: inner_y,
+                width: bw,
+                height: data.height,
+            },
+        ];
+        self.fill_rectangles(BackendDrawable::Window(BackendWindow(parent)), &gc, &rects)
     }
 
     /// Whether a drawable is a depth-1 pixmap (bitmap)
@@ -757,6 +849,9 @@ impl Backend for MacOSBackend {
                     y: params.y,
                     cursor_id: 0,
                     parent_backend_id: Some(parent_backend.0),
+                    border_width: params.border_width,
+                    border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
+                    mapped: false,
                 },
             );
 
@@ -798,6 +893,9 @@ impl Backend for MacOSBackend {
                     y: params.y,
                     cursor_id: 0,
                     parent_backend_id: None, // Top-level window
+                    border_width: params.border_width,
+                    border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
+                    mapped: false,
                 },
             );
 
@@ -819,7 +917,8 @@ impl Backend for MacOSBackend {
 
     fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
         unsafe {
-            if let Some(data) = self.windows.get(&window.0) {
+            if let Some(data) = self.windows.get_mut(&window.0) {
+                data.mapped = true;
                 // Only map top-level windows (child windows are rendered via parent)
                 if data.parent_backend_id.is_none() {
                     macos_backend_map_window(self.handle, data.swift_id);
@@ -827,13 +926,14 @@ impl Backend for MacOSBackend {
                 // Generate MapNotify event for all windows
                 self.event_queue.push(BackendEvent::MapNotify { window });
             }
-            Ok(())
         }
+        self.draw_border(window.0)
     }
 
     fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
         unsafe {
-            if let Some(data) = self.windows.get(&window.0) {
+            if let Some(data) = self.windows.get_mut(&window.0) {
+                data.mapped = false;
                 // Only unmap top-level windows
                 if data.parent_backend_id.is_none() {
                     macos_backend_unmap_window(self.handle, data.swift_id);
@@ -876,6 +976,9 @@ impl Backend for MacOSBackend {
                 data.y = y;
                 data.width = width;
                 data.height = height;
+                if let Some(bw) = config.border_width {
+                    data.border_width = bw;
+                }
 
                 // Generate Configure event to notify client of new geometry
                 self.event_queue.push(BackendEvent::Configure {
@@ -898,8 +1001,8 @@ impl Backend for MacOSBackend {
                     });
                 }
             }
-            Ok(())
         }
+        self.draw_border(window.0)
     }
 
     fn raise_window(&mut self, window: BackendWindow) -> BackendResult<()> {
@@ -1483,6 +1586,130 @@ impl Backend for MacOSBackend {
         }
     }
 
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        let id = window.0;
+        let data = self.windows.get(&id).ok_or("Window not found")?;
+        let was_toplevel = data.parent_backend_id.is_none();
+        let (old_swift, width, height, mapped, cursor_id) = (
+            data.swift_id,
+            data.width,
+            data.height,
+            data.mapped,
+            data.cursor_id,
+        );
+        match new_parent {
+            Some(p) => {
+                // Become a child view: draw into the new top-level's buffer
+                let mut anc = Some(p.0);
+                while let Some(a) = anc {
+                    if a == id {
+                        return Err("Cannot reparent a window into its own subtree".into());
+                    }
+                    anc = self.windows.get(&a).and_then(|d| d.parent_backend_id);
+                }
+                let parent_swift = self
+                    .windows
+                    .get(&p.0)
+                    .ok_or("Parent window not found")?
+                    .swift_id;
+                if was_toplevel {
+                    unsafe {
+                        macos_backend_destroy_window(self.handle, old_swift);
+                    }
+                }
+                let data = self.windows.get_mut(&id).unwrap();
+                data.parent_backend_id = Some(p.0);
+                data.x = x;
+                data.y = y;
+                self.retarget_subtree(id, parent_swift);
+            }
+            None if was_toplevel => {
+                let data = self.windows.get_mut(&id).unwrap();
+                data.x = x;
+                data.y = y;
+                unsafe {
+                    macos_backend_configure_window(
+                        self.handle,
+                        old_swift,
+                        x as i32,
+                        y as i32,
+                        width as i32,
+                        height as i32,
+                    );
+                }
+            }
+            None => {
+                // Promote to a top-level NSWindow
+                let swift_id = unsafe {
+                    macos_backend_create_window(
+                        self.handle,
+                        x as i32,
+                        y as i32,
+                        width as i32,
+                        height as i32,
+                    )
+                };
+                if swift_id <= 0 {
+                    return Err("Failed to create window".into());
+                }
+                let data = self.windows.get_mut(&id).unwrap();
+                data.parent_backend_id = None;
+                data.x = x;
+                data.y = y;
+                self.retarget_subtree(id, swift_id);
+                unsafe {
+                    if cursor_id != 0 {
+                        macos_backend_set_window_cursor(self.handle, swift_id, cursor_id);
+                    }
+                    if mapped {
+                        macos_backend_map_window(self.handle, swift_id);
+                    }
+                }
+            }
+        }
+        // Contents now live in a different buffer: ask for a redraw
+        self.event_queue.push(BackendEvent::Expose {
+            window,
+            x: 0,
+            y: 0,
+            width,
+            height,
+        });
+        self.draw_border(id)
+    }
+
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
+        data.border_width = width;
+        if let Some(p) = pixel {
+            data.border_pixel = p & 0xff_ffff;
+        }
+        self.draw_border(window.0)
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        if self.cursor_hidden != visible {
+            return Ok(());
+        }
+        self.cursor_hidden = !visible;
+        let result = unsafe { macos_backend_set_cursor_visible(self.handle, visible as i32) };
+        if result != 0 {
+            return Err("Failed to change cursor visibility".into());
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> BackendResult<()> {
         unsafe {
             macos_backend_flush(self.handle);
@@ -1644,7 +1871,7 @@ impl MacOSBackend {
         let window = self
             .windows
             .iter()
-            .find(|(_, data)| data.swift_id == window_id)
+            .find(|(_, data)| data.swift_id == window_id && data.parent_backend_id.is_none())
             .map(|(id, _)| BackendWindow(*id))?;
 
         // Event type mapping from Swift backend:

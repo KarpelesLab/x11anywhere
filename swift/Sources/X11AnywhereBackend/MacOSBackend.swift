@@ -485,6 +485,7 @@ class MacOSBackendImpl {
     var cursors: [Int: NSCursor] = [:]
     var windowCursors: [Int: NSCursor] = [:]  // Per-window cursor
     var bitmapCursors: [Int: X11BitmapCursor] = [:]  // Pixmap cursors (for RecolorCursor)
+    var cursorHidden = false  // NSCursor.hide() in effect (XFIXES HideCursor); main thread only
     var gc = X11GCState()  // GC for the next drawing operation (set via macos_backend_set_gc)
     var fonts: [UInt32: CTFont] = [:]  // X11 font id -> Core Text font (macos_backend_open_font)
     var defaultFont: CTFont? = nil  // `fixed` equivalent, created on first use
@@ -2107,6 +2108,26 @@ public func macos_backend_set_window_cursor(_ handle: BackendHandle, windowId: I
         }
     }
 
+    return BackendResult.success.rawValue
+}
+
+/// Hide (visible == 0) or show the pointer (XFIXES HideCursor/ShowCursor).
+/// NSCursor.hide()/unhide() calls must be balanced, so only state changes
+/// are applied.
+@_cdecl("macos_backend_set_cursor_visible")
+public func macos_backend_set_cursor_visible(_ handle: BackendHandle, visible: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    let hide = visible == 0
+    DispatchQueue.main.async {
+        if hide != backend.cursorHidden {
+            backend.cursorHidden = hide
+            if hide {
+                NSCursor.hide()
+            } else {
+                NSCursor.unhide()
+            }
+        }
+    }
     return BackendResult.success.rawValue
 }
 
