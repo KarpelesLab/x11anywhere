@@ -79,6 +79,17 @@ struct ShmBuffer {
     busy: StdArc<AtomicBool>,
 }
 
+impl ShmBuffer {
+    /// Write 32-bit pixels (native wl_shm little-endian layout).
+    fn write_pixels(&self, pixels: &[u32]) -> std::io::Result<()> {
+        let mut bytes = Vec::with_capacity(pixels.len() * 4);
+        for p in pixels {
+            bytes.extend_from_slice(&p.to_le_bytes());
+        }
+        self.file.write_all_at(&bytes, 0)
+    }
+}
+
 impl Drop for ShmBuffer {
     fn drop(&mut self) {
         self.buffer.destroy();
@@ -101,6 +112,44 @@ struct Win {
     title: String,
     cursor: BackendCursor,
     toplevel: Option<Toplevel>,
+}
+
+/// Image of an X11 cursor.
+enum CursorImage {
+    /// A cursor from the Xcursor theme (X cursor font name).
+    Named(&'static str),
+    /// A cursor built from source / mask bitmaps (CreateCursor).
+    Bitmap(BitmapCursor),
+}
+
+/// A two-colour bitmap cursor.
+#[derive(Debug, Clone)]
+struct BitmapCursor {
+    width: i32,
+    height: i32,
+    /// Source bits (row-major): true = foreground, false = background.
+    source: Vec<bool>,
+    /// Mask bits: only pixels with a set mask bit are visible.
+    mask: Vec<bool>,
+    x_hot: i32,
+    y_hot: i32,
+    foreground: u32,
+    background: u32,
+}
+
+impl BitmapCursor {
+    /// Premultiplied ARGB pixels (fully transparent where the mask is clear).
+    fn argb(&self) -> Vec<u32> {
+        self.source
+            .iter()
+            .zip(&self.mask)
+            .map(|(&src, &visible)| match (visible, src) {
+                (false, _) => 0,
+                (true, true) => 0xff00_0000 | self.foreground,
+                (true, false) => 0xff00_0000 | self.background,
+            })
+            .collect()
+    }
 }
 
 struct KeyRepeat {
@@ -151,12 +200,20 @@ pub struct WlState {
     last_time: u32,
 
     // Cursors
-    cursor_names: HashMap<usize, &'static str>,
+    cursors: HashMap<usize, CursorImage>,
+    /// Cursors freed by the client while still used by a window (X11 keeps
+    /// them alive until no window references them).
+    freed_cursors: HashSet<usize>,
     next_cursor: usize,
+    /// Bumped whenever a cursor image changes (RecolorCursor).
+    cursor_generation: u64,
     cursor_theme: Option<CursorTheme>,
     cursor_theme_failed: bool,
     cursor_surface: Option<wl_surface::WlSurface>,
-    current_cursor: Option<&'static str>,
+    /// Buffer of the current bitmap cursor (kept alive while attached).
+    cursor_buffer: Option<ShmBuffer>,
+    /// Cursor currently shown: (cursor id or None for the default, generation).
+    current_cursor: Option<(Option<usize>, u64)>,
 }
 
 impl WlState {
@@ -191,11 +248,14 @@ impl WlState {
             repeat_delay: 600,
             repeat: None,
             last_time: 0,
-            cursor_names: HashMap::new(),
+            cursors: HashMap::new(),
+            freed_cursors: HashSet::new(),
             next_cursor: 1,
+            cursor_generation: 0,
             cursor_theme: None,
             cursor_theme_failed: false,
             cursor_surface: None,
+            cursor_buffer: None,
             current_cursor: None,
         }
     }
@@ -446,19 +506,34 @@ impl WlState {
 
     // ---- Cursors ----
 
-    fn effective_cursor(&self, mut id: usize) -> &'static str {
+    /// Cursor of a window, inherited from its ancestors (None = default).
+    fn effective_cursor(&self, mut id: usize) -> Option<usize> {
         while let Some(w) = self.windows.get(&id) {
-            if w.cursor != BackendCursor::NONE {
-                if let Some(name) = self.cursor_names.get(&w.cursor.0) {
-                    return name;
-                }
+            if w.cursor != BackendCursor::NONE && self.cursors.contains_key(&w.cursor.0) {
+                return Some(w.cursor.0);
             }
             match w.parent {
                 Some(p) => id = p,
                 None => break,
             }
         }
-        "left_ptr"
+        None
+    }
+
+    /// Drop freed cursors that are no longer used by any window.
+    fn collect_cursors(&mut self) {
+        if self.freed_cursors.is_empty() {
+            return;
+        }
+        let used: HashSet<usize> = self.windows.values().map(|w| w.cursor.0).collect();
+        let cursors = &mut self.cursors;
+        self.freed_cursors.retain(|c| {
+            if used.contains(c) {
+                return true;
+            }
+            cursors.remove(c);
+            false
+        });
     }
 
     /// Set the pointer image for the window under the pointer.
@@ -466,20 +541,53 @@ impl WlState {
         let Some(win) = self.pointer_win else {
             return;
         };
-        let name = self.effective_cursor(win);
-        if !force && self.current_cursor == Some(name) {
+        let cursor = self.effective_cursor(win);
+        let key = (cursor, self.cursor_generation);
+        if !force && self.current_cursor == Some(key) {
             return;
         }
-        let (Some(pointer), Some(conn), Some(shm), Some(compositor), Some(qh)) = (
+        let (Some(pointer), Some(shm), Some(compositor), Some(qh)) = (
             self.pointer.clone(),
-            self.conn.clone(),
             self.shm.clone(),
             self.compositor.clone(),
             self.qh.clone(),
         ) else {
             return;
         };
+        let surface = self
+            .cursor_surface
+            .get_or_insert_with(|| compositor.create_surface(&qh, usize::MAX))
+            .clone();
+        let name = match cursor.and_then(|c| self.cursors.get(&c)) {
+            Some(CursorImage::Bitmap(bc)) => {
+                let buffer =
+                    match create_buffer(&shm, &qh, bc.width, bc.height, wl_shm::Format::Argb8888) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            log::error!("Wayland: failed to create cursor buffer: {}", e);
+                            return;
+                        }
+                    };
+                if let Err(e) = buffer.write_pixels(&bc.argb()) {
+                    log::error!("Wayland: failed to write cursor buffer: {}", e);
+                    return;
+                }
+                surface.attach(Some(&buffer.buffer), 0, 0);
+                surface.damage(0, 0, bc.width, bc.height);
+                surface.commit();
+                pointer.set_cursor(self.pointer_serial, Some(&surface), bc.x_hot, bc.y_hot);
+                // The previous buffer is no longer attached and can go.
+                self.cursor_buffer = Some(buffer);
+                self.current_cursor = Some(key);
+                return;
+            }
+            Some(CursorImage::Named(name)) => *name,
+            None => "left_ptr",
+        };
         if self.cursor_theme.is_none() && !self.cursor_theme_failed {
+            let Some(conn) = self.conn.clone() else {
+                return;
+            };
             let size = std::env::var("XCURSOR_SIZE")
                 .ok()
                 .and_then(|s| s.parse().ok())
@@ -495,25 +603,22 @@ impl WlState {
         let Some(theme) = self.cursor_theme.as_mut() else {
             return;
         };
-        let cursor = [name, "left_ptr", "default"]
+        let image = [name, "left_ptr", "default"]
             .iter()
             .find(|n| theme.get_cursor(n).is_some())
             .and_then(|n| theme.get_cursor(n));
-        let Some(cursor) = cursor else {
+        let Some(image) = image else {
             return;
         };
-        let image = &cursor[0];
+        let image = &image[0];
         let (hx, hy) = image.hotspot();
         let (w, h) = image.dimensions();
-        let surface = self
-            .cursor_surface
-            .get_or_insert_with(|| compositor.create_surface(&qh, usize::MAX))
-            .clone();
         surface.attach(Some(image), 0, 0);
         surface.damage(0, 0, w as i32, h as i32);
         surface.commit();
         pointer.set_cursor(self.pointer_serial, Some(&surface), hx as i32, hy as i32);
-        self.current_cursor = Some(name);
+        self.cursor_buffer = None;
+        self.current_cursor = Some(key);
     }
 
     // ---- Presentation ----
@@ -626,24 +731,22 @@ impl WlState {
             .position(|b| !b.busy.load(Ordering::Acquire))
         {
             Some(i) => i,
-            None if tl.buffers.len() < MAX_BUFFERS => match create_buffer(&shm, &qh, w, h) {
-                Ok(b) => {
-                    tl.buffers.push(b);
-                    tl.buffers.len() - 1
+            None if tl.buffers.len() < MAX_BUFFERS => {
+                match create_buffer(&shm, &qh, w, h, wl_shm::Format::Xrgb8888) {
+                    Ok(b) => {
+                        tl.buffers.push(b);
+                        tl.buffers.len() - 1
+                    }
+                    Err(e) => {
+                        log::error!("Wayland: failed to create shm buffer: {}", e);
+                        return true;
+                    }
                 }
-                Err(e) => {
-                    log::error!("Wayland: failed to create shm buffer: {}", e);
-                    return true;
-                }
-            },
+            }
             None => return false, // all buffers in use; retry later
         };
         let buf = &tl.buffers[idx];
-        let mut bytes = Vec::with_capacity(pixels.len() * 4);
-        for p in &pixels {
-            bytes.extend_from_slice(&p.to_le_bytes());
-        }
-        if let Err(e) = buf.file.write_all_at(&bytes, 0) {
+        if let Err(e) = buf.write_pixels(&pixels) {
             log::error!("Wayland: failed to write shm buffer: {}", e);
             return true;
         }
@@ -962,21 +1065,14 @@ fn create_buffer(
     qh: &QueueHandle<WlState>,
     width: i32,
     height: i32,
+    format: wl_shm::Format,
 ) -> std::io::Result<ShmBuffer> {
     let stride = width * 4;
     let size = stride * height;
     let file = create_shm_file(size as u64)?;
     let pool = shm.create_pool(file.as_fd(), size, qh, ());
     let busy = StdArc::new(AtomicBool::new(false));
-    let buffer = pool.create_buffer(
-        0,
-        width,
-        height,
-        stride,
-        wl_shm::Format::Xrgb8888,
-        qh,
-        busy.clone(),
-    );
+    let buffer = pool.create_buffer(0, width, height, stride, format, qh, busy.clone());
     Ok(ShmBuffer {
         file,
         pool,
@@ -1746,6 +1842,7 @@ impl Backend for WaylandBackend {
             }
             self.state.dirty.remove(&cur);
         }
+        self.state.collect_cursors();
         Ok(())
     }
 
@@ -2126,13 +2223,81 @@ impl Backend for WaylandBackend {
         let id = self.state.next_cursor;
         self.state.next_cursor += 1;
         self.state
-            .cursor_names
-            .insert(id, cursor_name(cursor_shape));
+            .cursors
+            .insert(id, CursorImage::Named(cursor_name(cursor_shape)));
         Ok(BackendCursor(id))
     }
 
+    fn create_pixmap_cursor(
+        &mut self,
+        source: usize,
+        mask: Option<usize>,
+        foreground: CursorColor,
+        background: CursorColor,
+        x_hot: u16,
+        y_hot: u16,
+    ) -> BackendResult<BackendCursor> {
+        let bits = |id: usize| {
+            self.state.pixmaps.get(&id).map(|c| {
+                let pixels = c.read_region(0, 0, c.width(), c.height());
+                (
+                    c.width(),
+                    c.height(),
+                    pixels.iter().map(|&p| p != 0).collect(),
+                )
+            })
+        };
+        let (width, height, source_bits): (i32, i32, Vec<bool>) =
+            bits(source).ok_or("CreateCursor: source pixmap not found")?;
+        let mask_bits = match mask {
+            Some(m) => {
+                let (mw, mh, mb) = bits(m).ok_or("CreateCursor: mask pixmap not found")?;
+                if (mw, mh) != (width, height) {
+                    return Err("CreateCursor: source and mask sizes differ".into());
+                }
+                mb
+            }
+            None => vec![true; source_bits.len()],
+        };
+        let id = self.state.next_cursor;
+        self.state.next_cursor += 1;
+        self.state.cursors.insert(
+            id,
+            CursorImage::Bitmap(BitmapCursor {
+                width,
+                height,
+                source: source_bits,
+                mask: mask_bits,
+                x_hot: (x_hot as i32).min(width - 1),
+                y_hot: (y_hot as i32).min(height - 1),
+                foreground: foreground.to_rgb24(),
+                background: background.to_rgb24(),
+            }),
+        );
+        Ok(BackendCursor(id))
+    }
+
+    fn recolor_cursor(
+        &mut self,
+        cursor: BackendCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> BackendResult<()> {
+        // Theme cursors have fixed colours; bitmap cursors are re-rendered.
+        if let Some(CursorImage::Bitmap(bc)) = self.state.cursors.get_mut(&cursor.0) {
+            bc.foreground = foreground.to_rgb24();
+            bc.background = background.to_rgb24();
+            self.state.cursor_generation += 1;
+            self.state.update_cursor(false);
+        }
+        Ok(())
+    }
+
     fn free_cursor(&mut self, cursor: BackendCursor) -> BackendResult<()> {
-        self.state.cursor_names.remove(&cursor.0);
+        if self.state.cursors.contains_key(&cursor.0) {
+            self.state.freed_cursors.insert(cursor.0);
+            self.state.collect_cursors();
+        }
         Ok(())
     }
 
@@ -2144,6 +2309,7 @@ impl Backend for WaylandBackend {
         if let Some(w) = self.state.windows.get_mut(&window.0) {
             w.cursor = cursor;
         }
+        self.state.collect_cursors();
         if self
             .state
             .pointer_win
@@ -2377,5 +2543,53 @@ mod tests {
         b.fill_arcs(d, &chord, &[arc]).unwrap();
         assert_eq!(pixel(&mut b, d, 21, 79), 0xffffff);
         assert_eq!(pixel(&mut b, d, 38, 76), 0x000000);
+    }
+
+    #[test]
+    fn pixmap_cursor_render_recolor_and_free() {
+        let (mut b, top, _) = backend_with_windows();
+        let src = b.create_pixmap(2, 2, 1).unwrap();
+        let mask = b.create_pixmap(2, 2, 1).unwrap();
+        let one = BackendGC {
+            foreground: 1,
+            ..Default::default()
+        };
+        // source: top row set; mask: left column set
+        b.fill_rectangle(BackendDrawable::Pixmap(src), &one, 0, 0, 2, 1)
+            .unwrap();
+        b.fill_rectangle(BackendDrawable::Pixmap(mask), &one, 0, 0, 1, 2)
+            .unwrap();
+        let red = CursorColor {
+            red: 0xffff,
+            green: 0,
+            blue: 0,
+        };
+        let cursor = b
+            .create_pixmap_cursor(src, Some(mask), red, CursorColor::WHITE, 1, 5)
+            .unwrap();
+        let argb = |b: &WaylandBackend| match &b.state.cursors[&cursor.0] {
+            CursorImage::Bitmap(bc) => (bc.argb(), bc.x_hot, bc.y_hot),
+            CursorImage::Named(_) => panic!("expected a bitmap cursor"),
+        };
+        let (px, hx, hy) = argb(&b);
+        assert_eq!(px, vec![0xffff_0000, 0, 0xffff_ffff, 0]);
+        // Hotspot is clamped into the image
+        assert_eq!((hx, hy), (1, 1));
+
+        b.recolor_cursor(cursor, CursorColor::BLACK, red).unwrap();
+        assert_eq!(argb(&b).0, vec![0xff00_0000, 0, 0xffff_0000, 0]);
+
+        // Mismatched mask size is rejected
+        let big = b.create_pixmap(3, 3, 1).unwrap();
+        assert!(b
+            .create_pixmap_cursor(src, Some(big), red, red, 0, 0)
+            .is_err());
+
+        // A freed cursor survives while a window still uses it
+        b.set_window_cursor(top, cursor).unwrap();
+        b.free_cursor(cursor).unwrap();
+        assert_eq!(b.state.effective_cursor(top.0), Some(cursor.0));
+        b.set_window_cursor(top, BackendCursor::NONE).unwrap();
+        assert!(!b.state.cursors.contains_key(&cursor.0));
     }
 }
