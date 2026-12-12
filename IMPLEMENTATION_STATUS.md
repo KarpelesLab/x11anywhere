@@ -41,8 +41,8 @@ This document tracks the implementation status of X11 protocol features across d
 | UnmapWindow (hide) | ✅ | ✅ | ✅ | 🟡 | ShowWindow(SW_HIDE) on Windows, orderOut on macOS |
 | ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos on Windows, setFrame on macOS |
 | ReparentWindow | ✅ | ✅ | ✅ | ✅ | Server-side logical parent tracking; opcode 7 |
-| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2 handler; event_mask and cursor parsing supported |
-| GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; returns default window attributes |
+| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor |
+| GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; real class, map state, override-redirect, all/your event masks, do-not-propagate, gravity |
 | GetGeometry | ✅ | ✅ | ✅ | ✅ | Server-side; returns window/drawable geometry |
 | QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy |
 | RaiseWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos(HWND_TOP) on Windows, orderFront on macOS |
@@ -51,7 +51,7 @@ This document tracks the implementation status of X11 protocol features across d
 | ChangeSaveSet | ✅ | ✅ | ✅ | ✅ | Opcode 6; parsed/logged (WM save-set) |
 | UnmapSubwindows | ✅ | ✅ | ✅ | ✅ | Opcode 11; unmaps all child windows |
 | CirculateWindow | ✅ | ✅ | ✅ | ✅ | Opcode 13; parsed/logged (stacking order) |
-| SendEvent | ✅ | ✅ | ✅ | ✅ | Opcode 25; parsed/logged (no actual delivery yet) |
+| SendEvent | ✅ | ✅ | ✅ | ✅ | Opcode 25; delivered with synthetic bit per event-mask/propagate rules, PointerWindow/InputFocus destinations; cross-client input events dropped unless allow_synthetic_events |
 
 ### Drawing Operations
 
@@ -134,43 +134,43 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| Expose | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_PAINT on Windows; NSView drawRect on macOS |
-| ConfigureNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_SIZE on Windows; NSWindow resize on macOS |
-| MapNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; Generated when map_window() is called |
-| UnmapNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; Generated when unmap_window() is called |
-| DestroyNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_CLOSE on Windows; NSWindow close on macOS |
+| Expose | ✅ | ✅ | ✅ | 🟡 | Server-generated on map for every window becoming viewable, on resize, and for the parent area on unmap; backend exposes forwarded to Exposure selectors |
+| ConfigureNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated on ConfigureWindow (StructureNotify + parent SubstructureNotify; ConfigureRequest redirect); native resizes forwarded when geometry changed |
+| MapNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated on MapWindow (StructureNotify + parent SubstructureNotify); MapRequest when parent has SubstructureRedirect |
+| UnmapNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated on UnmapWindow / destroy / reparent |
+| DestroyNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated for inferiors then the window; native close sends WM_DELETE_WINDOW (or kills the client) |
 | KeyPress | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_KEYDOWN on Windows; NSEvent keyDown on macOS |
 | KeyRelease | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_KEYUP on Windows; NSEvent keyUp on macOS |
 | ButtonPress | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_LBUTTONDOWN/etc on Windows; NSEvent mouseDown on macOS |
 | ButtonRelease | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_LBUTTONUP/etc on Windows; NSEvent mouseUp on macOS |
 | MotionNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_MOUSEMOVE on Windows; NSEvent mouseMoved on macOS |
-| EnterNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; TrackMouseEvent on Windows; mouseEntered on macOS |
-| LeaveNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_MOUSELEAVE on Windows; mouseExited on macOS |
-| FocusIn | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_SETFOCUS on Windows; NSWindow becomeKey on macOS |
-| FocusOut | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_KILLFOCUS on Windows; NSWindow resignKey on macOS |
+| EnterNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events (Ancestor/Virtual/Inferior/Nonlinear details) from tracked pointer window, incl. subwindows |
+| LeaveNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events from tracked pointer window, incl. subwindows |
+| FocusIn | ✅ | ✅ | ✅ | 🟡 | Server-generated from SetInputFocus / native focus changes with X11 detail rules |
+| FocusOut | ✅ | ✅ | ✅ | 🟡 | Server-generated from SetInputFocus / native focus changes with X11 detail rules; focus reverts when window becomes unviewable |
 
 ### Input
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| GrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 26 handler; returns Success |
-| UngrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 27 handler |
+| GrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 26; active grab redirects pointer events (owner_events, event mask); AlreadyGrabbed/NotViewable/InvalidTime statuses |
+| UngrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 27; releases the client's active grab |
 | GrabServer | ✅ | ✅ | ✅ | ✅ | Opcode 28 handler; no-op (single client focus) |
 | UngrabServer | ✅ | ✅ | ✅ | ✅ | Opcode 29 handler; no-op |
-| ChangeActivePointerGrab | ✅ | ✅ | ✅ | ✅ | Opcode 30 handler; stub (event mask) |
-| GrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 31 handler; passive grab stub |
-| UngrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 32 handler |
-| GrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 33 handler; returns Success |
-| UngrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 34 handler |
-| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35 handler; releases frozen events (stub) |
-| GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 36 handler; passive key grab (stub) |
-| UngrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 37 handler |
-| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38 handler; returns (0,0) for now |
+| ChangeActivePointerGrab | ✅ | ✅ | ✅ | ✅ | Opcode 30; updates event mask/cursor of the active grab |
+| GrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 28; passive grab stored, activated on matching press (AnyButton/AnyModifier), conflicts -> BadAccess |
+| UngrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 29 |
+| GrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 31; active keyboard grab; policy: denied unless allow_keyboard_grabs or client has focus |
+| UngrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 32 |
+| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; events are never frozen; ReplayPointer/ReplayKeyboard release a sync passive grab and redeliver |
+| GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 33; passive key grab, activated on matching KeyPress, released on key release |
+| UngrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 34 |
+| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window, button/modifier state |
 | GetMotionEvents | ✅ | ✅ | ✅ | ✅ | Opcode 39 handler; returns empty motion history |
-| TranslateCoords | ✅ | ✅ | ✅ | ✅ | Opcode 40 handler; returns input coords |
+| TranslateCoords | ✅ | ✅ | ✅ | ✅ | Opcode 40; window-tree absolute coordinates, mapped child at point |
 | WarpPointer | ✅ | ✅ | ✅ | ✅ | Opcode 41 handler; stub (no actual warp) |
-| SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42 handler; backend focus TBD |
-| GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43 handler; returns root window |
+| SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42; None/PointerRoot/window with FocusIn/FocusOut and revert-to handling |
+| GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43; returns current focus and revert-to |
 | QueryKeymap | ✅ | ✅ | ✅ | ✅ | Opcode 44 handler; returns empty keymap |
 
 ### Properties & Atoms
@@ -179,18 +179,18 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | InternAtom | ✅ | ✅ | ✅ | ✅ | String-to-ID mapping (server-side); opcode 16 handler |
 | GetAtomName | ✅ | ✅ | ✅ | ✅ | ID-to-string lookup (server-side); opcode 17 handler |
-| ChangeProperty | ✅ | ✅ | ✅ | ✅ | Window properties storage (server-side); opcode 18 handler |
-| DeleteProperty | ✅ | ✅ | ✅ | ✅ | Server-side property storage; opcode 19 handler |
-| GetProperty | ✅ | ✅ | ✅ | ✅ | Server-side property storage; opcode 20 handler |
+| ChangeProperty | ✅ | ✅ | ✅ | ✅ | Opcode 18; Replace/Prepend/Append with BadMatch checks; PropertyNotify(NewValue) |
+| DeleteProperty | ✅ | ✅ | ✅ | ✅ | Opcode 19; PropertyNotify(Deleted) |
+| GetProperty | ✅ | ✅ | ✅ | ✅ | Opcode 20; type matching, long-offset/length, bytes-after, delete + PropertyNotify |
 | ListProperties | ✅ | ✅ | ✅ | ✅ | Server-side property storage; opcode 21 handler |
 
 ### Selections (Clipboard)
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| SetSelectionOwner | ✅ | ✅ | ✅ | ✅ | Server-side selection tracking; opcode 22 handler |
+| SetSelectionOwner | ✅ | ✅ | ✅ | ✅ | Opcode 22; timestamp checks, SelectionClear to previous owner; reverts to None when owner window/client goes away |
 | GetSelectionOwner | ✅ | ✅ | ✅ | ✅ | Server-side selection tracking; opcode 23 handler |
-| ConvertSelection | ✅ | ✅ | ✅ | ✅ | Opcode 24 handler; parsed/logged (no SelectionNotify yet) |
+| ConvertSelection | ✅ | ✅ | ✅ | ✅ | Opcode 24; SelectionRequest to owner, or SelectionNotify(property=None) without owner |
 
 ### Cursors
 
@@ -226,17 +226,17 @@ This document tracks the implementation status of X11 protocol features across d
 | ChangeHosts | ✅ | ✅ | ✅ | ✅ | Opcode 109 handler; stub (host access control) |
 | ListHosts | ✅ | ✅ | ✅ | ✅ | Opcode 110 handler; returns empty list, access enabled |
 | SetAccessControl | ✅ | ✅ | ✅ | ✅ | Opcode 111 handler; stub |
-| SetCloseDownMode | ✅ | ✅ | ✅ | ✅ | Opcode 112 handler; stub (Destroy/Retain/Permanent) |
-| KillClient | ✅ | ✅ | ✅ | ✅ | Opcode 113 handler; stub |
-| RotateProperties | ✅ | ✅ | ✅ | ✅ | Opcode 114 handler; stub |
+| SetCloseDownMode | ✅ | ✅ | ✅ | ✅ | Opcode 112; RetainPermanent/RetainTemporary keep resources after disconnect |
+| KillClient | ✅ | ✅ | ✅ | ✅ | Opcode 113; disconnects owning client or frees retained resources; AllTemporary supported |
+| RotateProperties | ✅ | ✅ | ✅ | ✅ | Opcode 114; rotates values, BadMatch on missing/duplicate, PropertyNotify per property |
 | ForceScreenSaver | ✅ | ✅ | ✅ | ✅ | Opcode 115 handler; stub (activate/reset) |
 | SetPointerMapping | ✅ | ✅ | ✅ | ✅ | Opcode 116 handler; returns success |
 | GetPointerMapping | ✅ | ✅ | ✅ | ✅ | Opcode 117 handler; returns 1:1 mapping for 5 buttons |
 | SetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 118 handler; returns Success |
 | GetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 119 handler; returns standard 8-modifier mapping |
 | NoOperation | ✅ | ✅ | ✅ | ✅ | Opcode 127 handler; does nothing |
-| GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43 handler; returns root window |
-| SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42 handler; backend focus TBD |
+| GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43; returns current focus and revert-to |
+| SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42; None/PointerRoot/window with FocusIn/FocusOut and revert-to handling |
 
 ### X11 Extensions Status
 
