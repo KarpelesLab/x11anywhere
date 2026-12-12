@@ -375,8 +375,12 @@ fn main() {
 
     #[cfg(not(target_os = "macos"))]
     {
+        // Keep polling the backend while no client is connected (client
+        // threads poll it too), so it can serve native requests such as
+        // clipboard pastes from native applications
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            server.lock().unwrap().poll_and_queue_events();
         }
     }
 }

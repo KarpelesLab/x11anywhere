@@ -14,6 +14,9 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+#[path = "x11_clipboard.rs"]
+mod clipboard;
+
 pub struct X11Backend {
     display: String,
     connection: Option<UnixStream>,
@@ -62,6 +65,8 @@ pub struct X11Backend {
     // Upstream cursor XID set on each window (0 = None), to restore them
     // after the invisible-cursor fallback
     window_cursors: HashMap<usize, u32>,
+    // Upstream CLIPBOARD/PRIMARY bridge (see x11_clipboard.rs)
+    clipboard: clipboard::X11Clipboard,
 
     debug: bool,
 }
@@ -254,6 +259,7 @@ impl X11Backend {
             cursor_hidden: false,
             invisible_cursor: None,
             window_cursors: HashMap::new(),
+            clipboard: clipboard::X11Clipboard::default(),
             debug: true,
         }
     }
@@ -2159,11 +2165,14 @@ impl Backend for X11Backend {
                 .map_err(|e| format!("Failed to restore blocking: {}", e))?;
         }
 
+        let clipboard_events = self.clip_filter_events(&mut raw_events);
+
         // Now parse the events (no longer holding mutable borrow)
-        let events = raw_events
+        let mut events: Vec<BackendEvent> = raw_events
             .iter()
             .filter_map(|buf| self.parse_x11_event(buf))
             .collect();
+        events.extend(clipboard_events);
 
         Ok(events)
     }
@@ -2753,6 +2762,25 @@ impl Backend for X11Backend {
 
     /// Forward the upstream server's keymap: key events carry upstream
     /// keycodes, so GetKeyboardMapping/GetModifierMapping must describe them.
+    fn clipboard_supported(&self, _selection: ClipboardSelection) -> bool {
+        self.connection.is_some()
+    }
+
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.clip_set_text(selection, text)
+    }
+
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        self.clip_get_text(selection)
+    }
+
     fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
         let (min, max) = self
             .setup_info
