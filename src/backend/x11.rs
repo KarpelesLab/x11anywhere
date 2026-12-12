@@ -52,7 +52,134 @@ pub struct X11Backend {
     // by the next poll_events / wait_for_event
     pending_events: std::collections::VecDeque<[u8; 32]>,
 
+    // XFIXES major opcode upstream: None = not queried yet, Some(None) =
+    // unavailable (an invisible cursor is used to hide the pointer instead)
+    xfixes_opcode: Option<Option<u8>>,
+    // Pointer hidden via set_cursor_visible(false)
+    cursor_hidden: bool,
+    // Upstream invisible cursor XID (fallback when XFIXES is unavailable)
+    invisible_cursor: Option<u32>,
+    // Upstream cursor XID set on each window (0 = None), to restore them
+    // after the invisible-cursor fallback
+    window_cursors: HashMap<usize, u32>,
+
     debug: bool,
+}
+
+/// Build a ReparentWindow request (opcode 7)
+fn reparent_window_request(window: u32, parent: u32, x: i16, y: i16) -> Vec<u8> {
+    let mut req = vec![7, 0];
+    req.extend_from_slice(&4u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&parent.to_le_bytes());
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req
+}
+
+/// Build a ConfigureWindow request (opcode 12) for the geometry fields of
+/// `config` (stacking is sent by raise_window / lower_window)
+fn configure_window_request(window: u32, config: &WindowConfig) -> Vec<u8> {
+    let mut mask = 0u16;
+    let mut values = Vec::new();
+    let fields = [
+        (0x01, config.x.map(|v| v as i32 as u32)),
+        (0x02, config.y.map(|v| v as i32 as u32)),
+        (0x04, config.width.filter(|&v| v > 0).map(|v| v as u32)),
+        (0x08, config.height.filter(|&v| v > 0).map(|v| v as u32)),
+        (0x10, config.border_width.map(|v| v as u32)),
+    ];
+    for (bit, value) in fields {
+        if let Some(v) = value {
+            mask |= bit;
+            values.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let mut req = vec![12, 0];
+    req.extend_from_slice(&((3 + values.len() / 4) as u16).to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&mask.to_le_bytes());
+    req.extend_from_slice(&[0u8; 2]);
+    req.extend_from_slice(&values);
+    req
+}
+
+/// Build a ConfigureWindow request (opcode 12) setting only the border width
+fn border_width_request(window: u32, width: u16) -> Vec<u8> {
+    let mut req = vec![12, 0];
+    req.extend_from_slice(&4u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&0x0010u16.to_le_bytes()); // border-width
+    req.extend_from_slice(&[0u8; 2]);
+    req.extend_from_slice(&(width as u32).to_le_bytes());
+    req
+}
+
+/// Build a ChangeWindowAttributes request (opcode 2) with a single value
+fn change_window_attribute_request(window: u32, mask: u32, value: u32) -> Vec<u8> {
+    let mut req = vec![2, 0];
+    req.extend_from_slice(&4u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&mask.to_le_bytes());
+    req.extend_from_slice(&value.to_le_bytes());
+    req
+}
+
+/// Build a CopyPlane request (opcode 63)
+#[allow(clippy::too_many_arguments)]
+fn copy_plane_request(
+    src: u32,
+    dst: u32,
+    gc: u32,
+    src_x: i16,
+    src_y: i16,
+    dst_x: i16,
+    dst_y: i16,
+    width: u16,
+    height: u16,
+    plane: u32,
+) -> Vec<u8> {
+    let mut req = vec![63, 0];
+    req.extend_from_slice(&8u16.to_le_bytes());
+    for v in [src, dst, gc] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [src_x, src_y, dst_x, dst_y] {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    req.extend_from_slice(&width.to_le_bytes());
+    req.extend_from_slice(&height.to_le_bytes());
+    req.extend_from_slice(&plane.to_le_bytes());
+    req
+}
+
+/// Build a QueryExtension request (opcode 98)
+fn query_extension_request(name: &str) -> Vec<u8> {
+    let bytes = name.as_bytes();
+    let pad = (4 - bytes.len() % 4) % 4;
+    let mut req = vec![98, 0];
+    req.extend_from_slice(&((2 + (bytes.len() + pad) / 4) as u16).to_le_bytes());
+    req.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+    req.extend_from_slice(&[0u8; 2]);
+    req.extend_from_slice(bytes);
+    req.extend(std::iter::repeat_n(0u8, pad));
+    req
+}
+
+/// Build an XFIXES request with a single 32-bit argument: QueryVersion
+/// (minor 0, argument = client major version, minor version 0) or
+/// HideCursor (29) / ShowCursor (30) (argument = window)
+fn xfixes_request(major: u8, minor: u8, arg: u32) -> Vec<u8> {
+    let mut req = vec![major, minor];
+    if minor == 0 {
+        req.extend_from_slice(&3u16.to_le_bytes());
+        req.extend_from_slice(&arg.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+    } else {
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&arg.to_le_bytes());
+    }
+    req
 }
 
 /// Build an OpenFont request (opcode 45): fid(4), name-length(2), pad(2), name
@@ -123,6 +250,10 @@ impl X11Backend {
             fonts: HashMap::new(),
             upstream_fonts: HashMap::new(),
             pending_events: std::collections::VecDeque::new(),
+            xfixes_opcode: None,
+            cursor_hidden: false,
+            invisible_cursor: None,
+            window_cursors: HashMap::new(),
             debug: true,
         }
     }
@@ -999,6 +1130,11 @@ impl Backend for X11Backend {
             value_list.extend_from_slice(&bg.to_le_bytes());
         }
 
+        if let Some(border) = params.border_pixel {
+            value_mask |= 0x00000008; // CWBorderPixel
+            value_list.extend_from_slice(&border.to_le_bytes());
+        }
+
         if params.event_mask != 0 {
             value_mask |= 0x00000800; // CWEventMask
             value_list.extend_from_slice(&params.event_mask.to_le_bytes());
@@ -1033,8 +1169,18 @@ impl Backend for X11Backend {
         Ok(BackendWindow(our_id))
     }
 
-    fn destroy_window(&mut self, _window: BackendWindow) -> BackendResult<()> {
-        Ok(())
+    fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        // Destroying an upstream window destroys its subwindows too; the
+        // server may destroy those afterwards, so unknown windows are fine.
+        let Some(server_wid) = self.window_map.lock().unwrap().remove(&window.0) else {
+            return Ok(());
+        };
+        self.window_cursors.remove(&window.0);
+        let mut req = vec![4, 0]; // DestroyWindow
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&server_wid.to_le_bytes());
+        self.send_request(&req)?;
+        self.flush()
     }
 
     fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
@@ -1066,15 +1212,26 @@ impl Backend for X11Backend {
         Ok(())
     }
 
-    fn unmap_window(&mut self, _window: BackendWindow) -> BackendResult<()> {
-        Ok(())
+    fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        let mut req = vec![10, 0]; // UnmapWindow
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&server_wid.to_le_bytes());
+        self.send_request(&req)?;
+        self.flush()
     }
 
     fn configure_window(
         &mut self,
-        _window: BackendWindow,
-        _config: WindowConfig,
+        window: BackendWindow,
+        config: WindowConfig,
     ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        let req = configure_window_request(server_wid, &config);
+        if req.len() > 12 {
+            self.send_request(&req)?;
+            self.flush()?;
+        }
         Ok(())
     }
 
@@ -1676,37 +1833,8 @@ impl Backend for X11Backend {
         dst_x: i16,
         dst_y: i16,
     ) -> BackendResult<()> {
-        // Get server src drawable ID
-        let server_src = match src {
-            BackendDrawable::Window(w) => *self
-                .window_map
-                .lock()
-                .unwrap()
-                .get(&w.0)
-                .ok_or("Source window not found")?,
-            BackendDrawable::Pixmap(p) => *self
-                .pixmap_map
-                .lock()
-                .unwrap()
-                .get(&p)
-                .ok_or("Source pixmap not found")?,
-        };
-
-        // Get server dst drawable ID
-        let server_dst = match dst {
-            BackendDrawable::Window(w) => *self
-                .window_map
-                .lock()
-                .unwrap()
-                .get(&w.0)
-                .ok_or("Destination window not found")?,
-            BackendDrawable::Pixmap(p) => *self
-                .pixmap_map
-                .lock()
-                .unwrap()
-                .get(&p)
-                .ok_or("Destination pixmap not found")?,
-        };
+        let server_src = self.server_drawable(src, "Source")?;
+        let server_dst = self.server_drawable(dst, "Destination")?;
 
         let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_dst, gc_id, gc)?;
@@ -1745,6 +1873,30 @@ impl Backend for X11Backend {
             );
         }
 
+        Ok(())
+    }
+
+    fn copy_plane(
+        &mut self,
+        src: BackendDrawable,
+        dst: BackendDrawable,
+        gc: &BackendGC,
+        src_x: i16,
+        src_y: i16,
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
+        plane: u32,
+    ) -> BackendResult<()> {
+        let server_src = self.server_drawable(src, "Source")?;
+        let server_dst = self.server_drawable(dst, "Destination")?;
+        let gc_id = self.alloc_gc_id();
+        self.create_server_gc(server_dst, gc_id, gc)?;
+        self.send_request(&copy_plane_request(
+            server_src, server_dst, gc_id, src_x, src_y, dst_x, dst_y, width, height, plane,
+        ))?;
+        self.free_server_gc(gc_id)?;
         Ok(())
     }
 
@@ -2501,6 +2653,12 @@ impl Backend for X11Backend {
             }
         };
 
+        self.window_cursors.insert(window.0, server_cursor_id);
+        if self.cursor_hidden && self.invisible_cursor.is_some() {
+            // Hidden with the invisible-cursor fallback: applied on show
+            return Ok(());
+        }
+
         // ChangeWindowAttributes (opcode 2) with CWCursor
         // Format: opcode(1), unused(1), length(2), window(4), value_mask(4), values...
         // CWCursor mask = 0x4000
@@ -2525,6 +2683,72 @@ impl Backend for X11Backend {
         }
 
         Ok(())
+    }
+
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        let server_parent = match new_parent {
+            Some(p) => self.server_window(p)?,
+            None => self.root_id()?,
+        };
+        self.send_request(&reparent_window_request(server_wid, server_parent, x, y))?;
+        self.flush()
+    }
+
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        if let Some(pixel) = pixel {
+            // CWBorderPixel
+            self.send_request(&change_window_attribute_request(server_wid, 0x8, pixel))?;
+        }
+        self.send_request(&border_width_request(server_wid, width))?;
+        self.flush()
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        if self.connection.is_none() || self.cursor_hidden != visible {
+            return Ok(());
+        }
+        let root = self.root_id()?;
+        if let Some(major) = self.xfixes()? {
+            self.send_request(&xfixes_request(major, if visible { 30 } else { 29 }, root))?;
+            self.cursor_hidden = !visible;
+            return self.flush();
+        }
+        // No XFIXES upstream: put an invisible cursor on every window
+        let windows: Vec<(usize, u32)> = self
+            .window_map
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        let invisible = if visible {
+            0
+        } else {
+            self.ensure_invisible_cursor()?
+        };
+        self.cursor_hidden = !visible;
+        for (ours, server_wid) in windows {
+            let cursor = if visible {
+                self.window_cursors.get(&ours).copied().unwrap_or(0)
+            } else {
+                invisible
+            };
+            self.send_request(&change_window_attribute_request(server_wid, 0x4000, cursor))?;
+        }
+        self.flush()
     }
 
     /// Forward the upstream server's keymap: key events carry upstream
@@ -2579,6 +2803,103 @@ impl X11Backend {
     /// This is useful for debugging - we can return this to clients
     pub fn setup_info(&self) -> Option<&SetupSuccess> {
         self.setup_info.as_ref()
+    }
+
+    /// Upstream XID of a window
+    fn server_window(&self, window: BackendWindow) -> BackendResult<u32> {
+        self.window_map
+            .lock()
+            .unwrap()
+            .get(&window.0)
+            .copied()
+            .ok_or_else(|| "Window not found".into())
+    }
+
+    /// Upstream XID of a drawable (`what` names it in the error)
+    fn server_drawable(&self, drawable: BackendDrawable, what: &str) -> BackendResult<u32> {
+        let id = match drawable {
+            BackendDrawable::Window(w) => self.window_map.lock().unwrap().get(&w.0).copied(),
+            BackendDrawable::Pixmap(p) => self.pixmap_map.lock().unwrap().get(&p).copied(),
+        };
+        id.ok_or_else(|| format!("{} drawable not found", what).into())
+    }
+
+    /// Upstream root window XID
+    fn root_id(&self) -> BackendResult<u32> {
+        self.setup_info
+            .as_ref()
+            .map(|s| s.roots[0].root.id().get())
+            .ok_or_else(|| "Not initialized".into())
+    }
+
+    /// Major opcode of the upstream XFIXES extension (version 4+, needed
+    /// for HideCursor/ShowCursor), queried once
+    fn xfixes(&mut self) -> BackendResult<Option<u8>> {
+        if let Some(op) = self.xfixes_opcode {
+            return Ok(op);
+        }
+        let reply = self.send_request_with_reply(&query_extension_request("XFIXES"))?;
+        let mut opcode = (reply.len() >= 10 && reply[8] != 0).then_some(reply[9]);
+        if let Some(major) = opcode {
+            // QueryVersion must precede other XFIXES requests
+            match self.send_request_with_reply(&xfixes_request(major, 0, 4)) {
+                Ok(r) if r.len() >= 12 && u32::from_le_bytes([r[8], r[9], r[10], r[11]]) >= 4 => {}
+                _ => opcode = None,
+            }
+        }
+        log::debug!("Upstream XFIXES opcode: {:?}", opcode);
+        self.xfixes_opcode = Some(opcode);
+        Ok(opcode)
+    }
+
+    /// Create (once) an upstream cursor with an empty mask
+    fn ensure_invisible_cursor(&mut self) -> BackendResult<u32> {
+        if let Some(c) = self.invisible_cursor {
+            return Ok(c);
+        }
+        let root = self.root_id()?;
+        let pix = self.allocate_server_resource_id();
+        // CreatePixmap depth 1, 1x1
+        let mut req = vec![53, 1];
+        req.extend_from_slice(&4u16.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        req.extend_from_slice(&root.to_le_bytes());
+        req.extend_from_slice(&1u16.to_le_bytes());
+        req.extend_from_slice(&1u16.to_le_bytes());
+        self.send_request(&req)?;
+        // Clear it: CreateGC (foreground 0) + PolyFillRectangle
+        let gc = self.alloc_gc_id();
+        let mut req = vec![55, 0];
+        req.extend_from_slice(&5u16.to_le_bytes());
+        req.extend_from_slice(&gc.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        req.extend_from_slice(&gc_mask::FOREGROUND.to_le_bytes());
+        req.extend_from_slice(&0u32.to_le_bytes());
+        self.send_request(&req)?;
+        let mut req = vec![70, 0];
+        req.extend_from_slice(&5u16.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        req.extend_from_slice(&gc.to_le_bytes());
+        req.extend_from_slice(&[0, 0, 0, 0, 1, 0, 1, 0]);
+        self.send_request(&req)?;
+        self.free_server_gc(gc)?;
+        // CreateCursor with source = mask = the empty bitmap
+        let cursor = self.allocate_server_resource_id();
+        let mut req = vec![93, 0];
+        req.extend_from_slice(&8u16.to_le_bytes());
+        req.extend_from_slice(&cursor.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        Self::push_cursor_colors(&mut req, CursorColor::BLACK, CursorColor::BLACK);
+        req.extend_from_slice(&[0u8; 4]); // hotspot (0, 0)
+        self.send_request(&req)?;
+        // FreePixmap: the cursor keeps its own copy
+        let mut req = vec![54, 0];
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&pix.to_le_bytes());
+        self.send_request(&req)?;
+        self.invisible_cursor = Some(cursor);
+        Ok(cursor)
     }
 
     /// Append foreground and background cursor colours (6 x CARD16)
@@ -2901,6 +3222,53 @@ impl X11Backend {
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn window_op_request_layouts() {
+        let r = reparent_window_request(0x10, 0x20, -1, 2);
+        assert_eq!(r.len(), 16);
+        assert_eq!(&r[..4], &[7, 0, 4, 0]);
+        assert_eq!(&r[12..], &[0xff, 0xff, 2, 0]);
+        let cfg = WindowConfig {
+            x: Some(-2),
+            y: None,
+            width: Some(300),
+            height: None,
+            border_width: Some(1),
+            stack_mode: None,
+        };
+        let r = configure_window_request(0x10, &cfg);
+        assert_eq!(r.len(), 24);
+        assert_eq!(&r[2..4], &[6, 0]);
+        assert_eq!(&r[8..10], &[0x15, 0]);
+        assert_eq!(
+            &r[12..],
+            &[0xfe, 0xff, 0xff, 0xff, 0x2c, 1, 0, 0, 1, 0, 0, 0]
+        );
+        let r = border_width_request(0x10, 3);
+        assert_eq!(r.len(), 16);
+        assert_eq!(&r[8..10], &[0x10, 0]);
+        assert_eq!(&r[12..], &[3, 0, 0, 0]);
+        let r = change_window_attribute_request(0x10, 0x8, 0xff0000);
+        assert_eq!(&r[..4], &[2, 0, 4, 0]);
+        assert_eq!(&r[8..], &[8, 0, 0, 0, 0, 0, 0xff, 0]);
+        let r = copy_plane_request(1, 2, 3, 4, 5, 6, 7, 8, 9, 0x80);
+        assert_eq!(r.len(), 32);
+        assert_eq!(&r[..4], &[63, 0, 8, 0]);
+        assert_eq!(&r[28..], &[0x80, 0, 0, 0]);
+        let r = query_extension_request("XFIXES");
+        assert_eq!(r.len(), 16);
+        assert_eq!(&r[2..6], &[4, 0, 6, 0]);
+        assert_eq!(&r[8..14], b"XFIXES");
+        assert_eq!(
+            xfixes_request(140, 0, 4),
+            vec![140, 0, 3, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            xfixes_request(140, 29, 0x1ab),
+            vec![140, 29, 2, 0, 0xab, 1, 0, 0]
+        );
+    }
 
     #[test]
     fn gc_value_list_round_trips() {
