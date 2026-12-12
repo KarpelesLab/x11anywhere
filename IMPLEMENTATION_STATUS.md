@@ -68,9 +68,9 @@ This document tracks the implementation status of X11 protocol features across d
 | PolyFillArc | ✅ | ✅ | ✅ | 🟡 | Pie on Windows, CGContext arcs on macOS |
 | CopyArea | ✅ | ✅ | ✅ | 🟡 | BitBlt with the GC's ROP3 on Windows (clipped to source/destination bitmaps; partial plane mask via DIB merge); macOS: source snapshot redrawn through the GC pipeline (function, plane mask, clip) |
 | CopyPlane | ✅ | ✅ | ✅ | 🟡 | Opcode 63 handler; treated as 1-plane CopyArea |
-| ImageText8 | ✅ | ✅ | ✅ | 🟡 | X11: drawn with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); TextOutW on Windows (raster ops / plane mask by compositing glyph coverage), Core Text (CTLineDraw) on macOS |
+| ImageText8 | ✅ | ✅ | ✅ | 🟡 | X11: drawn with the GC font (opened upstream via Backend::open_font, 'fixed' fallback); Windows: GC font (GDI font from the XLFD via backend::xlfd), ascent+descent x extent background box, baseline-aligned TextOutW (raster ops / plane mask by compositing box and glyph coverage); macOS: GC font (Core Text font from the XLFD), background box and baseline glyphs in one GC pass (CTLineDraw) |
 | ImageText16 | ✅ | ✅ | ✅ | 🟡 | Unicode text rendering supported; X11: sent upstream as ImageText16 when beyond Latin-1 |
-| PutImage | ✅ | ✅ | ✅ | 🟡 | SetDIBitsToDevice on Windows (non-Copy functions / partial plane mask composited through DIB sections); macOS: all formats (XYBitmap/XYPixmap/ZPixmap, depth 24 = 32bpp) converted to BGRX, drawn with GC function/plane mask/clip |
+| PutImage | ✅ | ✅ | ✅ | 🟡 | Windows and macOS share backend::ximage: all formats (XYBitmap with GC fg/bg, XYPixmap, ZPixmap; depth 24 = 32bpp BGRX as announced) decoded in Rust. Windows: SetDIBitsToDevice (32bpp DIB) for Copy, composited for other functions / partial plane mask; macOS: drawn with GC function/plane mask/clip |
 | GetImage | ✅ | ✅ | ✅ | 🟡 | GetDIBits on Windows; macOS: reads the bitmap backing buffer through the context CTM |
 
 ### Graphics Context (GC)
@@ -122,9 +122,9 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font let X11 open the matching upstream font for GC text |
+| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font: X11 opens the matching upstream font; Windows (CreateFontW) and macOS (Core Text) map the XLFD/alias (family, weight, slant, pixel size; fixed/misc/WxH -> Consolas/Menlo) via backend::xlfd. Closed fonts stay usable by GCs |
 | CloseFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking |
-| QueryFont | ✅ | ✅ | ✅ | ✅ | Server-side; returns font metrics (ascent, descent, char width) |
+| QueryFont | ✅ | ✅ | ✅ | ✅ | Server-side; returns font metrics (ascent, descent, char width); X11, Windows and macOS supply the metrics of the font they render with (Backend::query_font_metrics) |
 | QueryTextExtents | ✅ | ✅ | ✅ | ✅ | Opcode 48 handler; returns text metrics for string |
 | ListFonts | ✅ | ✅ | ✅ | ✅ | Server-side; returns built-in font names matching pattern |
 | SetFontPath | ✅ | ✅ | ✅ | ✅ | Opcode 51 handler; parsed/logged (stub) |
@@ -363,7 +363,8 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ Custom bitmap cursors (CreateCursor/RecolorCursor via CreateIconIndirect)
   - ✅ GC raster ops (SetROP2/ROP3) on every op incl. text and PutImage, plane mask, dashed lines, clip rectangles/masks, tiled/stippled fills
 - **Known Limitations**:
-  - Text uses the DC's default font, not the GC font; ImageText's background box is not filled (drawn like PolyText)
+  - Text: GC font mapped from the XLFD (no per-glyph X metrics: QueryFont reports one width, exact only for monospace faces); glyphs are not antialiased so direct and raster-op paths match. Backend::draw_text has no PolyText/ImageText distinction, so PolyText also fills the background box (as on the X11 backend)
+  - GDI font mapping, text and PutImage changes are cross-compiled/clippy-checked only, not runtime-tested on Windows
   - Partial plane masks and non-trivial stipples fall back to a slower read-modify-write path
 - **Next Steps**: Test with real X11 applications
 
@@ -401,7 +402,7 @@ This document tracks the implementation status of X11 protocol features across d
   - All drawing operations use X11 coordinates directly; transform applied at context level
 - **Known Limitations**:
   - Glyph cursors (CreateGlyphCursor) map to system NSCursors and keep their system colours
-  - Text is drawn with a fixed Menlo 12pt font (GC font not yet used)
+  - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); one char width in QueryFont (exact only for monospace faces); PolyText also fills the background box (Backend::draw_text has no PolyText/ImageText distinction). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`) not yet compiled/tested on macOS
   - Plain Copy drawing is antialiased by CoreGraphics; non-Copy functions, plane masks, tiles/stipples
     and clip masks are rendered aliased (exact X11 pixels)
 - **Next Steps**: Test with real X11 applications
