@@ -222,6 +222,21 @@ extern "C" {
 
     // Cursor operations
     fn macos_backend_create_cursor(handle: BackendHandle, cursor_type: i32) -> i32;
+    fn macos_backend_create_pixmap_cursor(
+        handle: BackendHandle,
+        source_id: i32,
+        mask_id: i32,
+        foreground: u32,
+        background: u32,
+        x_hot: i32,
+        y_hot: i32,
+    ) -> i32;
+    fn macos_backend_recolor_cursor(
+        handle: BackendHandle,
+        cursor_id: i32,
+        foreground: u32,
+        background: u32,
+    ) -> i32;
     fn macos_backend_free_cursor(handle: BackendHandle, cursor_id: i32) -> i32;
     fn macos_backend_set_window_cursor(
         handle: BackendHandle,
@@ -1352,6 +1367,74 @@ impl Backend for MacOSBackend {
             self.cursors.insert(id, swift_cursor_id);
             Ok(BackendCursor(id))
         }
+    }
+
+    fn create_pixmap_cursor(
+        &mut self,
+        source: usize,
+        mask: Option<usize>,
+        foreground: CursorColor,
+        background: CursorColor,
+        x_hot: u16,
+        y_hot: u16,
+    ) -> BackendResult<BackendCursor> {
+        let source_id = self
+            .pixmaps
+            .get(&source)
+            .ok_or("CreateCursor: source pixmap not found")?
+            .swift_id;
+        let mask_id = match mask {
+            Some(m) => {
+                self.pixmaps
+                    .get(&m)
+                    .ok_or("CreateCursor: mask pixmap not found")?
+                    .swift_id
+            }
+            None => 0,
+        };
+        let swift_cursor_id = unsafe {
+            macos_backend_create_pixmap_cursor(
+                self.handle,
+                source_id,
+                mask_id,
+                foreground.to_rgb24(),
+                background.to_rgb24(),
+                x_hot as i32,
+                y_hot as i32,
+            )
+        };
+        if swift_cursor_id <= 0 {
+            return Err("Failed to create pixmap cursor".into());
+        }
+
+        let id = self.next_resource_id;
+        self.next_resource_id += 1;
+        self.cursors.insert(id, swift_cursor_id);
+        Ok(BackendCursor(id))
+    }
+
+    fn recolor_cursor(
+        &mut self,
+        cursor: BackendCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> BackendResult<()> {
+        // System (glyph) cursors keep their colours; Swift only rebuilds
+        // cursors created from pixmaps
+        if let Some(&swift_cursor_id) = self.cursors.get(&cursor.0) {
+            let result = unsafe {
+                macos_backend_recolor_cursor(
+                    self.handle,
+                    swift_cursor_id,
+                    foreground.to_rgb24(),
+                    background.to_rgb24(),
+                )
+            };
+            if result != 0 {
+                return Err("Failed to recolor cursor".into());
+            }
+        }
+        Ok(())
     }
 
     fn free_cursor(&mut self, cursor: BackendCursor) -> BackendResult<()> {

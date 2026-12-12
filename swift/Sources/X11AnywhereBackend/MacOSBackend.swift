@@ -484,6 +484,7 @@ class MacOSBackendImpl {
     var pixmapSizes: [Int: (Int, Int)] = [:]  // Pixmap dimensions for coordinate conversion
     var cursors: [Int: NSCursor] = [:]
     var windowCursors: [Int: NSCursor] = [:]  // Per-window cursor
+    var bitmapCursors: [Int: X11BitmapCursor] = [:]  // Pixmap cursors (for RecolorCursor)
     var gc = X11GCState()  // GC for the next drawing operation (set via macos_backend_set_gc)
     var nextId: Int = 1
     var screenWidth: Int = 1920  // Default fallback
@@ -1152,6 +1153,25 @@ func x11ArcPath(x: Int32, y: Int32, width: Int32, height: Int32,
     return path
 }
 
+/// Saved bit pattern of a cursor created from pixmaps, kept for RecolorCursor
+struct X11BitmapCursor {
+    let width: Int
+    let height: Int
+    /// Source bits (true = foreground)
+    let source: [Bool]
+    /// Mask bits (true = visible)
+    let mask: [Bool]
+    let xHot: Int
+    let yHot: Int
+}
+
+/// Bits of a depth-1 pixmap (any non-zero pixel is a 1 bit)
+struct X11Bitmap {
+    let width: Int
+    let height: Int
+    let bits: [Bool]
+}
+
 extension MacOSBackendImpl {
     func drawableContext(_ isWindow: Int32, _ drawableId: Int32) -> CGContext? {
         if isWindow != 0 {
@@ -1173,6 +1193,11 @@ extension MacOSBackendImpl {
         let h = ctx.height
         guard w > 0, h > 0 else { return nil }
         return X11PixelGrid(width: w, height: h, pixels: x11ReadRegion(ctx, x: 0, y: 0, width: w, height: h))
+    }
+
+    func readBitmap(_ pixmapId: Int) -> X11Bitmap? {
+        guard let grid = pixmapGrid(pixmapId) else { return nil }
+        return X11Bitmap(width: grid.width, height: grid.height, bits: grid.pixels.map { $0 != 0 })
     }
 
     func applyClipRects(_ c: CGContext) {
@@ -1361,6 +1386,37 @@ extension MacOSBackendImpl {
         return BackendResult.success.rawValue
     }
 
+    /// Build an NSCursor from bitmap cursor bits and 0xRRGGBB colours
+    func buildBitmapCursor(_ bc: X11BitmapCursor, foreground: UInt32, background: UInt32) -> NSCursor? {
+        let count = bc.width * bc.height
+        guard count > 0, bc.source.count == count, bc.mask.count == count else { return nil }
+        // RGBA, premultiplied; masked-out pixels stay fully transparent
+        var bytes = [UInt8](repeating: 0, count: count * 4)
+        for i in 0..<count where bc.mask[i] {
+            let color = bc.source[i] ? foreground : background
+            bytes[i * 4] = UInt8((color >> 16) & 0xff)
+            bytes[i * 4 + 1] = UInt8((color >> 8) & 0xff)
+            bytes[i * 4 + 2] = UInt8(color & 0xff)
+            bytes[i * 4 + 3] = 0xff
+        }
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData),
+              let image = CGImage(width: bc.width,
+                                  height: bc.height,
+                                  bitsPerComponent: 8,
+                                  bitsPerPixel: 32,
+                                  bytesPerRow: bc.width * 4,
+                                  space: x11DeviceRGB,
+                                  bitmapInfo: CGBitmapInfo(rawValue: x11BufferBitmapInfo),
+                                  provider: provider,
+                                  decode: nil,
+                                  shouldInterpolate: false,
+                                  intent: .defaultIntent) else {
+            return nil
+        }
+        let nsImage = NSImage(cgImage: image, size: NSSize(width: bc.width, height: bc.height))
+        // NSCursor hot spots use the image's top-left origin, like X11
+        return NSCursor(image: nsImage, hotSpot: NSPoint(x: bc.xHot, y: bc.yHot))
+    }
 }
 
 // MARK: - Drawing operations (C API)
@@ -1855,6 +1911,7 @@ public func macos_backend_create_cursor(_ handle: BackendHandle, cursorType: Int
 public func macos_backend_free_cursor(_ handle: BackendHandle, cursorId: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
     backend.cursors.removeValue(forKey: Int(cursorId))
+    backend.bitmapCursors.removeValue(forKey: Int(cursorId))
     return BackendResult.success.rawValue
 }
 
@@ -1880,6 +1937,81 @@ public func macos_backend_set_window_cursor(_ handle: BackendHandle, windowId: I
         }
     }
 
+    return BackendResult.success.rawValue
+}
+
+/// Create a cursor from a source bitmap and optional mask bitmap (X11
+/// CreateCursor). Pixmaps are depth-1 (any non-zero pixel is a 1 bit);
+/// colours are 0xRRGGBB. Returns the cursor ID, or 0 on failure.
+@_cdecl("macos_backend_create_pixmap_cursor")
+public func macos_backend_create_pixmap_cursor(_ handle: BackendHandle,
+                                               sourceId: Int32, maskId: Int32,
+                                               foreground: UInt32, background: UInt32,
+                                               xHot: Int32, yHot: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+
+    guard let source = backend.readBitmap(Int(sourceId)) else {
+        NSLog("create_pixmap_cursor: source pixmap \(sourceId) not found")
+        return 0
+    }
+    var maskBits = [Bool](repeating: true, count: source.bits.count)
+    if maskId != 0 {
+        guard let mask = backend.readBitmap(Int(maskId)),
+              mask.width == source.width, mask.height == source.height else {
+            NSLog("create_pixmap_cursor: mask pixmap \(maskId) missing or size mismatch")
+            return 0
+        }
+        maskBits = mask.bits
+    }
+
+    let bc = X11BitmapCursor(width: source.width, height: source.height,
+                             source: source.bits, mask: maskBits,
+                             xHot: Int(xHot), yHot: Int(yHot))
+    guard let cursor = backend.buildBitmapCursor(bc, foreground: foreground, background: background) else {
+        return 0
+    }
+
+    let id = backend.nextId
+    backend.nextId += 1
+    backend.cursors[id] = cursor
+    backend.bitmapCursors[id] = bc
+    return Int32(id)
+}
+
+/// Change the colours of a cursor (X11 RecolorCursor). Cursors built from
+/// pixmaps are rebuilt; system cursors keep their colours.
+@_cdecl("macos_backend_recolor_cursor")
+public func macos_backend_recolor_cursor(_ handle: BackendHandle, cursorId: Int32,
+                                         foreground: UInt32, background: UInt32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    let id = Int(cursorId)
+    guard let bc = backend.bitmapCursors[id] else {
+        return BackendResult.success.rawValue
+    }
+    guard let newCursor = backend.buildBitmapCursor(bc, foreground: foreground, background: background) else {
+        return BackendResult.error.rawValue
+    }
+    let oldCursor = backend.cursors[id]
+    backend.cursors[id] = newCursor
+
+    // Windows using the old cursor switch to the recoloured one
+    var updated: [Int] = []
+    if let old = oldCursor {
+        for (windowId, cursor) in backend.windowCursors where cursor === old {
+            backend.windowCursors[windowId] = newCursor
+            updated.append(windowId)
+        }
+    }
+    if !updated.isEmpty {
+        let windowIds = updated
+        DispatchQueue.main.async {
+            for windowId in windowIds {
+                if let window = backend.windows[windowId], window.isKeyWindow {
+                    newCursor.set()
+                }
+            }
+        }
+    }
     return BackendResult.success.rawValue
 }
 
