@@ -26,6 +26,12 @@ pub mod x11;
 // Software rasterizer used by backends without a native drawing API
 pub mod softraster;
 
+// X11 font name (XLFD/alias) parsing for backends with native fonts
+pub mod xlfd;
+
+// X11 PutImage data decoding for backends with 32-bit native images
+pub mod ximage;
+
 #[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
 pub mod wayland;
 
