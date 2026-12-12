@@ -38,6 +38,9 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 
+#[path = "wayland_clipboard.rs"]
+mod clipboard;
+
 /// Visual ID reported for the (single) TrueColor visual.
 const VISUAL_ID: u32 = 0x21;
 /// Maximum number of shm buffers kept per top-level window.
@@ -248,6 +251,9 @@ pub struct WlState {
     current_cursor: Option<(Option<usize>, u64)>,
     /// Pointer hidden (XFIXES HideCursor)
     cursor_hidden: bool,
+
+    /// Selections bridged with the X11 CLIPBOARD/PRIMARY (wayland_clipboard.rs)
+    clipboard: clipboard::WlClipboard,
 }
 
 impl WlState {
@@ -293,6 +299,7 @@ impl WlState {
             cursor_buffer: None,
             current_cursor: None,
             cursor_hidden: false,
+            clipboard: clipboard::WlClipboard::default(),
         }
     }
 
@@ -1746,7 +1753,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.clipboard.serial = serial;
                 let Some(&id) = surface.data::<usize>() else {
                     return;
                 };
@@ -1769,11 +1779,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
                 }
             }
             wl_keyboard::Event::Key {
+                serial,
                 time,
                 key,
                 state: key_state,
-                ..
             } => {
+                state.clipboard.serial = serial;
                 state.last_time = time;
                 let Some(target) = state.key_target() else {
                     return;
@@ -1929,6 +1940,7 @@ impl Backend for WaylandBackend {
         self.state.shm = Some(shm);
         self.state.wm_base = Some(wm_base);
         self.state.seat = seat;
+        clipboard::bind(&globals, &qh, &mut self.state);
         self.state.conn = Some(conn);
         self.state.qh = Some(qh);
 
@@ -2624,6 +2636,25 @@ impl Backend for WaylandBackend {
             self.state.update_cursor(false);
         }
         Ok(())
+    }
+
+    fn clipboard_supported(&self, selection: ClipboardSelection) -> bool {
+        self.clip_supported(selection)
+    }
+
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.clip_set_text(selection, text)
+    }
+
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        self.clip_get_text(selection)
     }
 
     fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {

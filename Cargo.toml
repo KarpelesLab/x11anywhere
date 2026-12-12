@@ -25,7 +25,7 @@ x11rb = { version = "0.13", optional = true, default-features = false, features 
 # Not built on macOS, which has no Wayland compositor.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
 wayland-client = { version = "0.31", optional = true }
-wayland-protocols = { version = "0.32", optional = true, features = ["client"] }
+wayland-protocols = { version = "0.32", optional = true, features = ["client", "unstable"] }
 wayland-cursor = { version = "0.31", optional = true }
 
 # macOS backend uses Swift via FFI (compiled separately)
