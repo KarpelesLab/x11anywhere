@@ -83,6 +83,33 @@ impl ExtState {
     }
 }
 
+impl Server {
+    /// The XKB view of the keyboard layout (cached, refreshed by
+    /// `keyboard_changed`)
+    pub(crate) fn xkb_keymap(&mut self) -> xkb::Keymap {
+        if self.ext.xkb.keymap.is_none() {
+            self.ext.xkb.keymap = Some(xkb::Keymap::from_layout(&self.keyboard));
+        }
+        self.ext.xkb.keymap.clone().unwrap()
+    }
+
+    /// Push XFIXES HideCursor/ShowCursor state to the backend when it changed
+    pub(crate) fn sync_cursor_visibility(&mut self) {
+        let visible = !self.ext.cursor_hidden();
+        if visible != self.cursor_visible {
+            self.cursor_visible = visible;
+            if let Err(e) = self.backend.set_cursor_visible(visible) {
+                log::warn!("Backend failed to change cursor visibility: {}", e);
+            }
+        }
+    }
+
+    /// The core keyboard or modifier mapping changed: rebuild the XKB keymap
+    pub(crate) fn keyboard_changed(&mut self) {
+        self.ext.xkb.keymap = Some(xkb::Keymap::from_layout(&self.keyboard));
+    }
+}
+
 /// Queue an event (32-byte or XGE GenericEvent) for one client. Events for
 /// disconnected clients are dropped; the listener patches the sequence.
 fn queue_to(server: &mut Server, client: u32, event: Vec<u8>) {
@@ -118,6 +145,16 @@ fn drawable_geometry(server: &Server, drawable: u32) -> Option<(i16, i16, u16, u
 /// Origin (inside the border) of a window in root coordinates.
 fn window_abs_origin(server: &Server, window: u32) -> (i32, i32) {
     server.window_origin(Window::new(window))
+}
+
+/// Did `client` select XI2 event type `xi_type` on `window` (from either
+/// master device)? Used for XI2-over-core precedence.
+pub(crate) fn xi2_selected(server: &Server, window: Window, client: u32, xi_type: u16) -> bool {
+    server.ext.xi.has_selections()
+        && server
+            .ext
+            .xi
+            .client_selected(window.id().get(), client, xi_type)
 }
 
 /// Hook for every backend event, called by `Server::poll_and_queue_events`
@@ -323,24 +360,18 @@ pub fn handle_extension_request<S: Write>(
         SHAPE_MAJOR => run(&mut |s, o| shape::handle(s, client, minor, seq, data, o)),
         SHM_MAJOR => run(&mut |s, o| shm::handle(s, client, minor, seq, data, o)),
         XI_MAJOR => run(&mut |s, o| xinput::handle(s, client, minor, seq, data, o)),
-        XTEST_MAJOR => {
-            let needs_keymap = server.lock().unwrap().ext.xkb.keymap.is_none();
-            let keymap = needs_keymap.then(|| xkb::Keymap::from_core(server));
-            run(&mut |s, o| {
-                if let Some(k) = keymap.clone() {
-                    s.ext.xkb.keymap = Some(k);
-                }
-                xtest::handle(s, client, minor, seq, data, o)
-            })
-        }
-        XKB_MAJOR => {
-            let keymap = xkb::Keymap::from_core(server);
-            run(&mut |s, o| xkb::handle(s, client, &keymap, minor, seq, data, o))
-        }
+        XTEST_MAJOR => run(&mut |s, o| xtest::handle(s, client, minor, seq, data, o)),
+        XKB_MAJOR => run(&mut |s, o| {
+            let keymap = s.xkb_keymap();
+            xkb::handle(s, client, &keymap, minor, seq, data, o)
+        }),
         DAMAGE_MAJOR => run(&mut |s, o| damage::handle(s, client, minor, seq, data, o)),
         XFIXES_MAJOR => {
             let mut handled = false;
-            let out = run(&mut |s, o| handled = xfixes::handle(s, client, minor, seq, data, o));
+            let out = run(&mut |s, o| {
+                handled = xfixes::handle(s, client, minor, seq, data, o);
+                s.sync_cursor_visibility();
+            });
             if !handled {
                 return handle_xfixes_request(stream, minor_opcode, sequence, data);
             }
@@ -2326,7 +2357,7 @@ mod tests {
     }
 
     fn caps_lock_keycode(s: &Srv) -> Option<u8> {
-        let km = xkb::Keymap::from_core(s);
+        let km = s.lock().unwrap().xkb_keymap();
         (km.min..=km.max).find(|&k| km.keysyms(k).first() == Some(&0xffe5))
     }
 

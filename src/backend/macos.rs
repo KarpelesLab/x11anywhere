@@ -1610,7 +1610,7 @@ impl MacOSBackend {
         match event_type {
             2 => Some(BackendEvent::KeyPress {
                 window,
-                keycode: keycode as u8,
+                keycode: super::keymap::macos_keycode(keycode),
                 state: state as u16,
                 time: time as u32,
                 x: x as i16,
@@ -1618,7 +1618,7 @@ impl MacOSBackend {
             }),
             3 => Some(BackendEvent::KeyRelease {
                 window,
-                keycode: keycode as u8,
+                keycode: super::keymap::macos_keycode(keycode),
                 state: state as u16,
                 time: time as u32,
                 x: x as i16,

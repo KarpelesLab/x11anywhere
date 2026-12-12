@@ -2526,6 +2526,52 @@ impl Backend for X11Backend {
 
         Ok(())
     }
+
+    /// Forward the upstream server's keymap: key events carry upstream
+    /// keycodes, so GetKeyboardMapping/GetModifierMapping must describe them.
+    fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
+        let (min, max) = self
+            .setup_info
+            .as_ref()
+            .map(|s| (s.min_keycode, s.max_keycode))?;
+        if min == 0 || max < min {
+            return None;
+        }
+        let count = max - min + 1;
+        // GetKeyboardMapping: opcode 101, length 2, first-keycode, count
+        let reply = self
+            .send_request_with_reply(&[101, 0, 2, 0, min, count, 0, 0])
+            .map_err(|e| log::warn!("Upstream GetKeyboardMapping failed: {}", e))
+            .ok()?;
+        let per = reply[1];
+        let keysyms: Vec<u32> = reply[32..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        if per == 0 || keysyms.len() != count as usize * per as usize {
+            return None;
+        }
+        // GetModifierMapping: opcode 119, length 1
+        let reply = self
+            .send_request_with_reply(&[119, 0, 1, 0])
+            .map_err(|e| log::warn!("Upstream GetModifierMapping failed: {}", e))
+            .ok()?;
+        let kpm = reply[1];
+        let keycodes = reply.get(32..32 + 8 * kpm as usize)?.to_vec();
+        Some(KeyboardLayout {
+            mapping: KeyboardMapping {
+                min_keycode: min,
+                keysyms_per_keycode: per,
+                keysyms,
+            },
+            modifiers: ModifierMapping {
+                keycodes_per_modifier: kpm,
+                keycodes,
+            },
+        })
+    }
 }
 
 impl X11Backend {

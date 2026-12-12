@@ -9,6 +9,10 @@
 mod r#trait;
 pub use r#trait::*;
 
+// Keyboard layout shared by the server and the backends
+pub mod keymap;
+pub use keymap::{KeyboardLayout, KeyboardMapping, ModifierMapping};
+
 // Null backend (always available for testing)
 pub mod null;
 

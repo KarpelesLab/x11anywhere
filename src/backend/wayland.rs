@@ -2552,6 +2552,7 @@ mod tests {
                 border_width: 0,
                 class: WindowClass::InputOutput,
                 background_pixel: Some(0xffffff),
+                border_pixel: None,
                 event_mask: 0,
                 override_redirect: false,
             })
@@ -2566,6 +2567,7 @@ mod tests {
                 border_width: 1,
                 class: WindowClass::InputOutput,
                 background_pixel: Some(0xff0000),
+                border_pixel: None,
                 event_mask: 0,
                 override_redirect: false,
             })
@@ -2647,6 +2649,7 @@ mod tests {
                 border_width: 0,
                 class: WindowClass::InputOutput,
                 background_pixel: None,
+                border_pixel: None,
                 event_mask: 0,
                 override_redirect: false,
             })
@@ -2797,6 +2800,7 @@ mod tests {
             border_width: 1,
             class: WindowClass::InputOutput,
             background_pixel: None,
+            border_pixel: None,
             event_mask: 0,
             override_redirect: true,
         };

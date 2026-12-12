@@ -11,6 +11,10 @@ pub struct NullBackend {
     next_window_id: usize,
     next_pixmap_id: usize,
     next_cursor_id: usize,
+    /// Optional record of window-hierarchy/decoration calls, for tests
+    log: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Keyboard layout reported by `keyboard_layout` (None = default)
+    layout: Option<KeyboardLayout>,
 }
 
 impl NullBackend {
@@ -19,6 +23,26 @@ impl NullBackend {
             next_window_id: 1,
             next_pixmap_id: 1,
             next_cursor_id: 1,
+            log: None,
+            layout: None,
+        }
+    }
+
+    /// Record reparent / border / cursor-visibility calls into `log`
+    pub fn with_log(mut self, log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    /// Report a custom keyboard layout (as an upstream-forwarding backend would)
+    pub fn with_layout(mut self, layout: KeyboardLayout) -> Self {
+        self.layout = Some(layout);
+        self
+    }
+
+    fn record(&self, entry: String) {
+        if let Some(log) = &self.log {
+            log.lock().unwrap().push(entry);
         }
     }
 }
@@ -329,5 +353,41 @@ impl Backend for NullBackend {
                 encoding: "1".to_string(),
             },
         ])
+    }
+
+    fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
+        self.layout.clone()
+    }
+
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        self.record(format!(
+            "reparent {} {:?} {} {}",
+            window.0,
+            new_parent.map(|p| p.0),
+            x,
+            y
+        ));
+        Ok(())
+    }
+
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        self.record(format!("border {} {} {:?}", window.0, width, pixel));
+        Ok(())
+    }
+
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        self.record(format!("cursor_visible {}", visible));
+        Ok(())
     }
 }

@@ -126,6 +126,17 @@ impl XiState {
         !self.selecting(window, evtype, dev).is_empty()
     }
 
+    /// Did `client` select `evtype` on `window` for any device?
+    pub fn client_selected(&self, window: u32, client: u32, evtype: u16) -> bool {
+        let byte = (evtype / 8) as usize;
+        let bit = 1u8 << (evtype % 8);
+        self.selections.get(&(window, client)).is_some_and(|masks| {
+            masks
+                .values()
+                .any(|m| m.get(byte).is_some_and(|b| b & bit != 0))
+        })
+    }
+
     pub fn has_selections(&self) -> bool {
         !self.selections.is_empty()
     }

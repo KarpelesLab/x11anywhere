@@ -2366,7 +2366,7 @@ impl Backend for WindowsBackend {
                         {
                             self.event_queue.push(BackendEvent::KeyPress {
                                 window: BackendWindow(*id),
-                                keycode: msg.wParam as u8,
+                                keycode: super::keymap::windows_keycode(msg.wParam, msg.lParam),
                                 state: 0,
                                 time: msg.time,
                                 x: 0,
@@ -2380,7 +2380,7 @@ impl Backend for WindowsBackend {
                         {
                             self.event_queue.push(BackendEvent::KeyRelease {
                                 window: BackendWindow(*id),
-                                keycode: msg.wParam as u8,
+                                keycode: super::keymap::windows_keycode(msg.wParam, msg.lParam),
                                 state: 0,
                                 time: msg.time,
                                 x: 0,
@@ -2737,7 +2737,7 @@ impl Backend for WindowsBackend {
                         {
                             return Ok(BackendEvent::KeyPress {
                                 window: BackendWindow(*id),
-                                keycode: msg.wParam as u8,
+                                keycode: super::keymap::windows_keycode(msg.wParam, msg.lParam),
                                 state: 0,
                                 time: msg.time,
                                 x: 0,
@@ -2751,7 +2751,7 @@ impl Backend for WindowsBackend {
                         {
                             return Ok(BackendEvent::KeyRelease {
                                 window: BackendWindow(*id),
-                                keycode: msg.wParam as u8,
+                                keycode: super::keymap::windows_keycode(msg.wParam, msg.lParam),
                                 state: 0,
                                 time: msg.time,
                                 x: 0,

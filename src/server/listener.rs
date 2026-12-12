@@ -281,7 +281,13 @@ fn handle_client<S: TimeoutStream>(
                     &server,
                     client_id,
                 )?,
-                13 => handle_circulate_window(&mut stream, &header, &request_data, &server)?,
+                13 => handle_circulate_window(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 14 => handle_get_geometry(&mut stream, &header, &request_data, &server)?,
                 15 => handle_query_tree(&mut stream, &header, &request_data, &server)?,
                 16 => handle_intern_atom(&mut stream, &header, &request_data, &server)?,
@@ -548,8 +554,8 @@ fn create_setup_response(server: &Server, client_id: u32) -> SetupResponse {
         bitmap_format_bit_order: ByteOrder::LSBFirst,
         bitmap_format_scanline_unit: 32,
         bitmap_format_scanline_pad: 32,
-        min_keycode: 8,
-        max_keycode: 255,
+        min_keycode: server.keyboard_layout().min_keycode(),
+        max_keycode: server.keyboard_layout().max_keycode(),
         vendor: "X11Anywhere".to_string(),
         pixmap_formats: vec![Format {
             depth: 24,
@@ -947,34 +953,40 @@ fn handle_change_save_set<S: Write>(
 }
 
 fn handle_circulate_window<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse CirculateWindow request: direction(1 in header), window(4)
+    // direction(header[1]: 0=RaiseLowest, 1=LowerHighest), window(4)
     if data.len() < 4 {
         log::warn!("CirculateWindow request too short");
         return Ok(());
     }
-
-    let direction = header[1]; // 0=RaiseLowest, 1=LowerHighest
-    let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-
+    let direction = header[1];
+    let window = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     log::debug!(
-        "CirculateWindow: direction={} ({}), window=0x{:x}",
+        "CirculateWindow: direction={}, window=0x{:x}",
         direction,
-        if direction == 0 {
-            "RaiseLowest"
-        } else {
-            "LowerHighest"
-        },
         window
     );
-
-    // Circulate changes the stacking order of children
-    // This is primarily used by window managers. For this implementation,
-    // we acknowledge the request but don't modify stacking order.
+    if direction > 1 {
+        return send_x_error(
+            stream,
+            error_code::BAD_VALUE,
+            sequence,
+            direction as u32,
+            13,
+        );
+    }
+    let w = crate::protocol::Window::new(window);
+    let mut server = server.lock().unwrap();
+    if !server.window_exists(w) {
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window, 13);
+    }
+    server.circulate_window(w, direction, client_id)?;
     Ok(())
 }
 
@@ -3231,11 +3243,12 @@ fn handle_query_pointer<S: Write>(
     let sequence = request_sequence(header);
     log::debug!("QueryPointer: window=0x{:x}", window);
 
-    let server = server.lock().unwrap();
+    let mut server = server.lock().unwrap();
     let win = crate::protocol::Window::new(window);
     if !server.window_exists(win) {
         return send_x_error(stream, error_code::BAD_WINDOW, sequence, window, 38);
     }
+    server.reset_motion_hint();
     let root = server.root_window();
     let (pointer_x, pointer_y, _) = server.get_pointer_position();
     let (win_x, win_y, child) = server.translate_coordinates(root, win, pointer_x, pointer_y);
@@ -3261,7 +3274,7 @@ fn handle_get_motion_events<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Parse GetMotionEvents request: window(4), start(4), stop(4)
     if data.len() < 12 {
@@ -3282,6 +3295,8 @@ fn handle_get_motion_events<S: Write>(
 
     // Get the sequence number from header
     let sequence = u16::from_le_bytes([header[2], header[3]]);
+
+    server.lock().unwrap().reset_motion_hint();
 
     // Return empty list of motion events (motion history not tracked)
     // Reply: reply(1), pad(1), sequence(2), length(4), n_events(4), pad(20)
@@ -3341,15 +3356,11 @@ fn handle_query_keymap<S: Write>(
     stream: &mut S,
     header: &[u8],
     _data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     log::debug!("QueryKeymap");
-
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    // Return empty keymap (no keys pressed)
-    let keys = [0u8; 32];
+    let sequence = request_sequence(header);
+    let keys = server.lock().unwrap().query_keymap();
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
@@ -3398,6 +3409,8 @@ fn handle_grab_pointer<S: Write>(
         crate::protocol::Window::new(grab_window),
         owner_events,
         event_mask,
+        data[6],
+        data[7],
         crate::protocol::Window::new(confine_to),
         cursor,
         time,
@@ -3511,7 +3524,17 @@ fn handle_grab_keyboard<S: Write>(
     if !server.window_exists(window) {
         return send_x_error(stream, error_code::BAD_WINDOW, sequence, grab_window, 31);
     }
-    let status = server.grab_keyboard(client_id, window, owner_events, time);
+    // pointer-mode / keyboard-mode default to Asynchronous if truncated
+    let pointer_mode = data.get(8).copied().unwrap_or(1);
+    let keyboard_mode = data.get(9).copied().unwrap_or(1);
+    let status = server.grab_keyboard(
+        client_id,
+        window,
+        owner_events,
+        pointer_mode,
+        keyboard_mode,
+        time,
+    );
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
     stream.write_all(&encoder.encode_grab_keyboard_reply(sequence, status))?;
@@ -3551,7 +3574,7 @@ fn handle_allow_events<S: Write>(
             35,
         );
     }
-    server.lock().unwrap().allow_events(client_id, mode);
+    server.lock().unwrap().allow_events(client_id, mode, time);
     Ok(())
 }
 
@@ -3965,239 +3988,81 @@ fn handle_query_best_size<S: Write>(
 }
 
 fn handle_change_keyboard_mapping<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ChangeKeyboardMapping request: keycode_count(1 in header), first_keycode(1), keysyms_per_keycode(1)
-    if data.len() < 2 {
+    // keycode-count(header[1]), first-keycode(1), keysyms-per-keycode(1),
+    // pad(2), keysyms(count * per * 4)
+    if data.len() < 4 {
         log::warn!("ChangeKeyboardMapping request too short");
         return Ok(());
     }
-
-    let keycode_count = header[1];
-    let first_keycode = data[0];
-    let keysyms_per_keycode = data[1];
-
+    let count = header[1];
+    let first = data[0];
+    let per = data[1];
+    let syms: Vec<u32> = data[4..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
     log::debug!(
-        "ChangeKeyboardMapping: keycode_count={}, first_keycode={}, keysyms_per_keycode={}",
-        keycode_count,
-        first_keycode,
-        keysyms_per_keycode
+        "ChangeKeyboardMapping: first={}, count={}, per={}",
+        first,
+        count,
+        per
     );
-
-    // No reply for ChangeKeyboardMapping
-    // This would normally update the keyboard mapping table
-    Ok(())
-}
-
-/// Map macOS keycode (after +8 offset) to X11 keysym
-/// macOS keycodes are not sequential - this provides the correct mapping
-fn macos_keycode_to_keysym(keycode: u8) -> u32 {
-    // macOS keycode + 8 = our keycode, so subtract 8 to get macOS keycode
-    let mac_keycode = keycode.saturating_sub(8);
-
-    // macOS virtual key codes to X11 keysyms
-    // Reference: Carbon/HIToolbox/Events.h (kVK_* constants)
-    match mac_keycode {
-        // Letters (QWERTY layout)
-        0 => 0x61,  // kVK_ANSI_A -> 'a'
-        1 => 0x73,  // kVK_ANSI_S -> 's'
-        2 => 0x64,  // kVK_ANSI_D -> 'd'
-        3 => 0x66,  // kVK_ANSI_F -> 'f'
-        4 => 0x68,  // kVK_ANSI_H -> 'h'
-        5 => 0x67,  // kVK_ANSI_G -> 'g'
-        6 => 0x7a,  // kVK_ANSI_Z -> 'z'
-        7 => 0x78,  // kVK_ANSI_X -> 'x'
-        8 => 0x63,  // kVK_ANSI_C -> 'c'
-        9 => 0x76,  // kVK_ANSI_V -> 'v'
-        11 => 0x62, // kVK_ANSI_B -> 'b'
-        12 => 0x71, // kVK_ANSI_Q -> 'q'
-        13 => 0x77, // kVK_ANSI_W -> 'w'
-        14 => 0x65, // kVK_ANSI_E -> 'e'
-        15 => 0x72, // kVK_ANSI_R -> 'r'
-        16 => 0x79, // kVK_ANSI_Y -> 'y'
-        17 => 0x74, // kVK_ANSI_T -> 't'
-        18 => 0x31, // kVK_ANSI_1 -> '1'
-        19 => 0x32, // kVK_ANSI_2 -> '2'
-        20 => 0x33, // kVK_ANSI_3 -> '3'
-        21 => 0x34, // kVK_ANSI_4 -> '4'
-        22 => 0x36, // kVK_ANSI_6 -> '6'
-        23 => 0x35, // kVK_ANSI_5 -> '5'
-        24 => 0x3d, // kVK_ANSI_Equal -> '='
-        25 => 0x39, // kVK_ANSI_9 -> '9'
-        26 => 0x37, // kVK_ANSI_7 -> '7'
-        27 => 0x2d, // kVK_ANSI_Minus -> '-'
-        28 => 0x38, // kVK_ANSI_8 -> '8'
-        29 => 0x30, // kVK_ANSI_0 -> '0'
-        30 => 0x5d, // kVK_ANSI_RightBracket -> ']'
-        31 => 0x6f, // kVK_ANSI_O -> 'o'
-        32 => 0x75, // kVK_ANSI_U -> 'u'
-        33 => 0x5b, // kVK_ANSI_LeftBracket -> '['
-        34 => 0x69, // kVK_ANSI_I -> 'i'
-        35 => 0x70, // kVK_ANSI_P -> 'p'
-        37 => 0x6c, // kVK_ANSI_L -> 'l'
-        38 => 0x6a, // kVK_ANSI_J -> 'j'
-        39 => 0x27, // kVK_ANSI_Quote -> '''
-        40 => 0x6b, // kVK_ANSI_K -> 'k'
-        41 => 0x3b, // kVK_ANSI_Semicolon -> ';'
-        42 => 0x5c, // kVK_ANSI_Backslash -> '\'
-        43 => 0x2c, // kVK_ANSI_Comma -> ','
-        44 => 0x2f, // kVK_ANSI_Slash -> '/'
-        45 => 0x6e, // kVK_ANSI_N -> 'n'
-        46 => 0x6d, // kVK_ANSI_M -> 'm'
-        47 => 0x2e, // kVK_ANSI_Period -> '.'
-        50 => 0x60, // kVK_ANSI_Grave -> '`'
-
-        // Special keys
-        36 => 0xff0d, // kVK_Return -> XK_Return
-        48 => 0xff09, // kVK_Tab -> XK_Tab
-        49 => 0x20,   // kVK_Space -> ' '
-        51 => 0xff08, // kVK_Delete (backspace) -> XK_BackSpace
-        53 => 0xff1b, // kVK_Escape -> XK_Escape
-
-        // Arrow keys
-        123 => 0xff51, // kVK_LeftArrow -> XK_Left
-        124 => 0xff53, // kVK_RightArrow -> XK_Right
-        125 => 0xff54, // kVK_DownArrow -> XK_Down
-        126 => 0xff52, // kVK_UpArrow -> XK_Up
-
-        // Function keys
-        122 => 0xffbe, // kVK_F1 -> XK_F1
-        120 => 0xffbf, // kVK_F2 -> XK_F2
-        99 => 0xffc0,  // kVK_F3 -> XK_F3
-        118 => 0xffc1, // kVK_F4 -> XK_F4
-        96 => 0xffc2,  // kVK_F5 -> XK_F5
-        97 => 0xffc3,  // kVK_F6 -> XK_F6
-        98 => 0xffc4,  // kVK_F7 -> XK_F7
-        100 => 0xffc5, // kVK_F8 -> XK_F8
-        101 => 0xffc6, // kVK_F9 -> XK_F9
-        109 => 0xffc7, // kVK_F10 -> XK_F10
-        103 => 0xffc8, // kVK_F11 -> XK_F11
-        111 => 0xffc9, // kVK_F12 -> XK_F12
-
-        // Modifier keys
-        56 => 0xffe1, // kVK_Shift -> XK_Shift_L
-        60 => 0xffe2, // kVK_RightShift -> XK_Shift_R
-        58 => 0xffe9, // kVK_Option -> XK_Alt_L
-        61 => 0xffea, // kVK_RightOption -> XK_Alt_R
-        59 => 0xffe3, // kVK_Control -> XK_Control_L
-        62 => 0xffe4, // kVK_RightControl -> XK_Control_R
-        55 => 0xffeb, // kVK_Command -> XK_Super_L
-        54 => 0xffec, // kVK_RightCommand -> XK_Super_R
-        57 => 0xffe5, // kVK_CapsLock -> XK_Caps_Lock
-
-        // Keypad
-        65 => 0xffae, // kVK_ANSI_KeypadDecimal -> XK_KP_Decimal
-        67 => 0xffaa, // kVK_ANSI_KeypadMultiply -> XK_KP_Multiply
-        69 => 0xffab, // kVK_ANSI_KeypadPlus -> XK_KP_Add
-        71 => 0xff7f, // kVK_ANSI_KeypadClear -> XK_Num_Lock
-        75 => 0xffaf, // kVK_ANSI_KeypadDivide -> XK_KP_Divide
-        76 => 0xff8d, // kVK_ANSI_KeypadEnter -> XK_KP_Enter
-        78 => 0xffad, // kVK_ANSI_KeypadMinus -> XK_KP_Subtract
-        81 => 0xffbd, // kVK_ANSI_KeypadEquals -> XK_KP_Equal
-        82 => 0xffb0, // kVK_ANSI_Keypad0 -> XK_KP_0
-        83 => 0xffb1, // kVK_ANSI_Keypad1 -> XK_KP_1
-        84 => 0xffb2, // kVK_ANSI_Keypad2 -> XK_KP_2
-        85 => 0xffb3, // kVK_ANSI_Keypad3 -> XK_KP_3
-        86 => 0xffb4, // kVK_ANSI_Keypad4 -> XK_KP_4
-        87 => 0xffb5, // kVK_ANSI_Keypad5 -> XK_KP_5
-        88 => 0xffb6, // kVK_ANSI_Keypad6 -> XK_KP_6
-        89 => 0xffb7, // kVK_ANSI_Keypad7 -> XK_KP_7
-        91 => 0xffb8, // kVK_ANSI_Keypad8 -> XK_KP_8
-        92 => 0xffb9, // kVK_ANSI_Keypad9 -> XK_KP_9
-
-        // Navigation keys
-        115 => 0xff50, // kVK_Home -> XK_Home
-        116 => 0xff55, // kVK_PageUp -> XK_Page_Up
-        117 => 0xffff, // kVK_ForwardDelete -> XK_Delete
-        119 => 0xff57, // kVK_End -> XK_End
-        121 => 0xff56, // kVK_PageDown -> XK_Page_Down
-
-        // Unknown key
-        _ => 0, // NoSymbol
+    let result = server
+        .lock()
+        .unwrap()
+        .change_keyboard_mapping(first, count, per, &syms);
+    if let Err((code, value)) = result {
+        return send_x_error(stream, code, request_sequence(header), value, 100);
     }
+    Ok(())
 }
 
 pub(crate) fn handle_get_keyboard_mapping<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GetKeyboardMapping request: first_keycode(1), count(1)
+    // first-keycode(1), count(1)
     if data.len() < 2 {
         log::warn!("GetKeyboardMapping request too short");
         return Ok(());
     }
-
     let first_keycode = data[0];
     let count = data[1];
-
+    let sequence = request_sequence(header);
     log::debug!(
         "GetKeyboardMapping: first_keycode={}, count={}",
         first_keycode,
         count
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    // Return keyboard mapping with 2 keysyms per keycode (normal + shifted)
-    let keysyms_per_keycode = 2u8;
-    let n_keysyms = (count as usize) * (keysyms_per_keycode as usize);
-    let reply_length = n_keysyms; // in 4-byte units (each keysym is 4 bytes)
-
-    // Reply header: reply(1), keysyms_per_keycode(1), sequence(2), length(4)
-    let mut reply = vec![0u8; 32 + n_keysyms * 4];
-    reply[0] = 1; // Reply
-    reply[1] = keysyms_per_keycode;
+    let result = server
+        .lock()
+        .unwrap()
+        .get_keyboard_mapping(first_keycode, count);
+    let (per, keysyms) = match result {
+        Ok(v) => v,
+        Err(value) => {
+            return send_x_error(stream, error_code::BAD_VALUE, sequence, value, 101);
+        }
+    };
+    let mut reply = vec![0u8; 32 + keysyms.len() * 4];
+    reply[0] = 1;
+    reply[1] = per;
     reply[2..4].copy_from_slice(&sequence.to_le_bytes());
-    reply[4..8].copy_from_slice(&(reply_length as u32).to_le_bytes());
-
-    // Fill in keysyms using macOS keycode mapping
-    for i in 0..count as usize {
-        let keycode = (first_keycode as usize + i) as u8;
-        let keysym = macos_keycode_to_keysym(keycode);
-
-        // Calculate shifted keysym for letters and some symbols
-        let shifted_keysym = match keysym {
-            // Lowercase letters -> uppercase
-            0x61..=0x7a => keysym - 0x20, // 'a'-'z' -> 'A'-'Z'
-            // Number row shifted symbols
-            0x31 => 0x21, // '1' -> '!'
-            0x32 => 0x40, // '2' -> '@'
-            0x33 => 0x23, // '3' -> '#'
-            0x34 => 0x24, // '4' -> '$'
-            0x35 => 0x25, // '5' -> '%'
-            0x36 => 0x5e, // '6' -> '^'
-            0x37 => 0x26, // '7' -> '&'
-            0x38 => 0x2a, // '8' -> '*'
-            0x39 => 0x28, // '9' -> '('
-            0x30 => 0x29, // '0' -> ')'
-            0x2d => 0x5f, // '-' -> '_'
-            0x3d => 0x2b, // '=' -> '+'
-            0x5b => 0x7b, // '[' -> '{'
-            0x5d => 0x7d, // ']' -> '}'
-            0x5c => 0x7c, // '\' -> '|'
-            0x3b => 0x3a, // ';' -> ':'
-            0x27 => 0x22, // ''' -> '"'
-            0x60 => 0x7e, // '`' -> '~'
-            0x2c => 0x3c, // ',' -> '<'
-            0x2e => 0x3e, // '.' -> '>'
-            0x2f => 0x3f, // '/' -> '?'
-            // For other keys, shifted is the same
-            _ => keysym,
-        };
-
-        let offset = 32 + i * 8; // 2 keysyms * 4 bytes each
-        reply[offset..offset + 4].copy_from_slice(&keysym.to_le_bytes());
-        reply[offset + 4..offset + 8].copy_from_slice(&shifted_keysym.to_le_bytes());
+    reply[4..8].copy_from_slice(&(keysyms.len() as u32).to_le_bytes());
+    for (i, sym) in keysyms.iter().enumerate() {
+        reply[32 + i * 4..36 + i * 4].copy_from_slice(&sym.to_le_bytes());
     }
-
     stream.write_all(&reply)?;
-
     Ok(())
 }
 
@@ -4933,18 +4798,26 @@ fn handle_force_screen_saver<S: Write>(
 fn handle_set_modifier_mapping<S: Write>(
     stream: &mut S,
     header: &[u8],
-    _data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    data: &[u8],
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let keycodes_per_mod = header[1];
-    log::debug!(
-        "SetModifierMapping: keycodes_per_modifier={}",
-        keycodes_per_mod
-    );
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let per = header[1];
+    let sequence = request_sequence(header);
+    log::debug!("SetModifierMapping: keycodes_per_modifier={}", per);
+    if data.len() < 8 * per as usize {
+        log::warn!("SetModifierMapping request too short");
+        return Ok(());
+    }
+    let result = server.lock().unwrap().set_modifier_mapping(per, data);
+    let status = match result {
+        Ok(status) => status,
+        Err(value) => {
+            return send_x_error(stream, error_code::BAD_VALUE, sequence, value, 118);
+        }
+    };
     let mut reply = vec![0u8; 32];
     reply[0] = 1;
-    reply[1] = 0;
+    reply[1] = status;
     reply[2..4].copy_from_slice(&sequence.to_le_bytes());
     stream.write_all(&reply)?;
     Ok(())
@@ -4954,31 +4827,18 @@ fn handle_get_modifier_mapping<S: Write>(
     stream: &mut S,
     header: &[u8],
     _data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     log::debug!("GetModifierMapping");
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-    let mut reply = vec![0u8; 48];
+    let sequence = request_sequence(header);
+    let (per, keycodes) = server.lock().unwrap().get_modifier_mapping();
+    let mut reply = vec![0u8; 32];
     reply[0] = 1;
-    reply[1] = 2;
+    reply[1] = per;
     reply[2..4].copy_from_slice(&sequence.to_le_bytes());
-    reply[4..8].copy_from_slice(&4u32.to_le_bytes());
-    reply[32] = 50;
-    reply[33] = 62;
-    reply[34] = 66;
-    reply[35] = 0;
-    reply[36] = 37;
-    reply[37] = 105;
-    reply[38] = 64;
-    reply[39] = 108;
-    reply[40] = 77;
-    reply[41] = 0;
-    reply[42] = 0;
-    reply[43] = 0;
-    reply[44] = 133;
-    reply[45] = 134;
-    reply[46] = 0;
-    reply[47] = 0;
+    reply[4..8].copy_from_slice(&(2 * per as u32).to_le_bytes());
+    reply.extend_from_slice(&keycodes);
+    reply.resize(32 + 8 * per as usize, 0);
     stream.write_all(&reply)?;
     Ok(())
 }

@@ -9,6 +9,7 @@
 mod client;
 pub mod dispatch;
 pub mod extensions;
+mod keyboard;
 pub mod listener;
 
 use crate::backend::{
@@ -133,6 +134,8 @@ pub struct WindowInfo {
     pub save_under: bool,
     /// Colormap attribute
     pub colormap: u32,
+    /// border-pixel attribute (None until set)
+    pub border_pixel: Option<u32>,
 }
 
 impl WindowInfo {
@@ -157,6 +160,7 @@ impl WindowInfo {
             backing_store: 0,
             save_under: false,
             colormap: 0x20,
+            border_pixel: None,
         }
     }
 
@@ -319,6 +323,25 @@ pub struct Server {
     last_time: u32,
     /// State of the extensions implemented in `extensions`
     ext: extensions::ExtState,
+
+    /// Keyboard layout (core keyboard + modifier mapping), from the backend
+    keyboard: crate::backend::KeyboardLayout,
+
+    /// Logical key state (QueryKeymap bit vector)
+    keys_down: [u8; 32],
+
+    /// Synchronous-grab freeze state and queued device events
+    sync: dispatch::SyncState,
+
+    /// Window that received the last PointerMotionHint MotionNotify
+    motion_hint_window: Window,
+
+    /// Cursor visibility last pushed to the backend (XFIXES Hide/ShowCursor)
+    cursor_visible: bool,
+
+    /// (client, window) pairs where window isolation is lifted: the
+    /// requestor windows of selection conversions sent to that client
+    isolation_grants: std::collections::HashSet<(u32, Window)>,
 }
 
 impl Server {
@@ -326,6 +349,7 @@ impl Server {
     pub fn new(mut backend: Box<dyn Backend>) -> Result<Self, Box<dyn Error + Send + Sync>> {
         // Initialize backend
         backend.init()?;
+        let keyboard = backend.keyboard_layout().unwrap_or_default();
 
         // Create root window. The ID must not collide with the special values
         // PointerRoot/InputFocus (1) and PointerWindow/None (0).
@@ -374,7 +398,14 @@ impl Server {
             start_instant: std::time::Instant::now(),
             last_time: 0,
             ext: extensions::ExtState::default(),
+            keyboard,
+            keys_down: [0; 32],
+            sync: dispatch::SyncState::default(),
+            motion_hint_window: Window::NONE,
+            cursor_visible: true,
+            isolation_grants: std::collections::HashSet::new(),
         };
+        server.keyboard_changed();
 
         // Root window metadata: always mapped, covers the whole screen
         let screen = server.get_screen_info();
@@ -811,6 +842,8 @@ impl Server {
     /// are kept until a KillClient request targets them.
     pub fn disconnect_client(&mut self, client_id: u32) {
         self.ext.client_disconnected(client_id);
+        self.sync_cursor_visibility();
+        self.isolation_grants.retain(|(c, _)| *c != client_id);
         self.release_client_state(client_id);
         let mode = self.close_down_modes.remove(&client_id).unwrap_or(0);
         let killed = self.killed_clients.remove(&client_id);

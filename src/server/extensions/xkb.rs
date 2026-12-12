@@ -76,13 +76,16 @@ const NUM_TYPES: u8 = 4;
 /// Supported per-client flags.
 const PCF_ALL: u32 = 0x1f;
 
-/// Snapshot of the core keyboard mapping (2 keysyms per keycode).
+/// Snapshot of the core keyboard mapping and modifier map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Keymap {
     pub min: u8,
     pub max: u8,
     /// Keysyms per keycode, indexed by `keycode - min`.
     pub syms: Vec<Vec<u32>>,
+    /// Real modifiers per keycode (the core modifier map), indexed by
+    /// `keycode - min`.
+    pub mods: Vec<u8>,
 }
 
 /// Per-key XKB data derived from the keysyms.
@@ -97,7 +100,8 @@ pub struct KeyDesc {
 }
 
 impl Keymap {
-    /// Build from a core GetKeyboardMapping reply.
+    /// Build from a core GetKeyboardMapping reply. The modifier map is
+    /// derived from the keysyms.
     pub fn from_core_reply(min: u8, reply: &[u8]) -> Option<Keymap> {
         if reply.len() < 32 || reply[0] != 1 {
             return None;
@@ -119,28 +123,39 @@ impl Keymap {
             syms.push(v);
         }
         let max = (min as usize + keys).saturating_sub(1).min(255) as u8;
-        Some(Keymap { min, max, syms })
+        let mods = syms
+            .iter()
+            .map(|v| modifier_for_keysym(v.first().copied().unwrap_or(0)).0)
+            .collect();
+        Some(Keymap {
+            min,
+            max,
+            syms,
+            mods,
+        })
     }
 
-    /// Query the server's core keyboard mapping through the core request
-    /// handler, so XKB stays consistent with GetKeyboardMapping.
-    pub fn from_core(server: &std::sync::Arc<std::sync::Mutex<Server>>) -> Keymap {
-        let (min, max) = (8u8, 255u8);
-        let header = [101u8, 0, 0, 0];
-        let req = [min, max - min + 1, 0, 0];
-        let mut buf: Vec<u8> = Vec::new();
-        let ok =
-            crate::server::listener::handle_get_keyboard_mapping(&mut buf, &header, &req, server)
-                .is_ok();
-        if ok {
-            if let Some(k) = Keymap::from_core_reply(min, &buf) {
-                return k;
-            }
-        }
+    /// Build from the server's keyboard layout, the single source of the
+    /// core keyboard and modifier mappings.
+    pub fn from_layout(layout: &crate::backend::KeyboardLayout) -> Keymap {
+        let (min, max) = (layout.min_keycode(), layout.max_keycode());
+        let syms = (min..=max)
+            .map(|kc| {
+                let mut v = layout.mapping.keysyms(kc).to_vec();
+                while v.last() == Some(&0) {
+                    v.pop();
+                }
+                v
+            })
+            .collect();
+        let mods = (min..=max)
+            .map(|kc| layout.modifiers.modifiers_of(kc))
+            .collect();
         Keymap {
             min,
             max,
-            syms: vec![Vec::new(); (max - min) as usize + 1],
+            syms,
+            mods,
         }
     }
 
@@ -171,7 +186,10 @@ impl Keymap {
             _ if is_lower_upper(s0, s1) => TYPE_ALPHABETIC,
             _ => TYPE_TWO_LEVEL,
         };
-        let (mods, vmods, action) = modifier_for_keysym(s0);
+        let (_, vmods, action) = modifier_for_keysym(s0);
+        let mods = self.modmap(keycode);
+        // A modifier key acts on the modifiers it is bound to
+        let action = action.map(|(kind, m)| (kind, if mods != 0 { mods } else { m }));
         KeyDesc {
             kt,
             syms,
@@ -183,7 +201,13 @@ impl Keymap {
 
     /// Real modifiers bound to a keycode (the XKB/core modifier map).
     pub fn modmap(&self, keycode: u8) -> u8 {
-        modifier_for_keysym(self.keysyms(keycode).first().copied().unwrap_or(0)).0
+        if keycode < self.min || keycode > self.max {
+            return 0;
+        }
+        self.mods
+            .get((keycode - self.min) as usize)
+            .copied()
+            .unwrap_or(0)
     }
 
     fn nkeys(&self) -> usize {
@@ -233,8 +257,8 @@ pub struct XkbState {
     /// Core button mask (Button1Mask = 0x100 ...)
     pub ptr_buttons: u16,
     pub clients: HashMap<u32, XkbClient>,
-    /// Cached keymap for code paths that cannot call the core handler
-    /// (they run with the server lock held).
+    /// Keymap derived from the server keyboard layout; refreshed whenever
+    /// the core mapping changes (`Server::keyboard_changed`).
     pub keymap: Option<Keymap>,
     pub debug_flags: u32,
     pub debug_ctrls: u32,
@@ -265,6 +289,9 @@ impl XkbState {
 /// Update modifier state for a key press/release and emit StateNotify.
 /// Returns the core state mask after the transition.
 pub fn key_transition(server: &mut Server, keycode: u8, press: bool, event_type: u8) -> u16 {
+    if server.ext.xkb.keymap.is_none() {
+        server.keyboard_changed();
+    }
     let desc = server.ext.xkb.keymap.as_ref().map(|k| k.key(keycode));
     let before = (
         server.ext.xkb.base_mods,
@@ -980,8 +1007,8 @@ fn check_device(spec: u16) -> bool {
     spec == USE_CORE_KBD || spec == KBD_DEVICE_ID as u16
 }
 
-/// Handle an XKB request. `keymap` is a fresh snapshot of the core keyboard
-/// mapping (taken before the server lock was acquired).
+/// Handle an XKB request. `keymap` is the current snapshot of the server
+/// keyboard layout.
 pub fn handle(
     server: &mut Server,
     client: u32,
@@ -991,7 +1018,6 @@ pub fn handle(
     data: &[u8],
     out: &mut Vec<u8>,
 ) {
-    server.ext.xkb.keymap = Some(keymap.clone());
     let bad = |code: u8, val: u32| error(code, seq, val, minor as u16, XKB_MAJOR);
     // All requests except UseExtension and SetDebuggingFlags start with a deviceSpec.
     if minor != 0 && minor != 101 && !check_device(r16(data, 0)) {
@@ -1192,10 +1218,15 @@ mod tests {
         set(&mut syms, 50, &[0xffe1]); // Shift_L
         set(&mut syms, 66, &[0xffe5]); // Caps_Lock
         set(&mut syms, 65, &[0x20]); // space
+        let mods = syms
+            .iter()
+            .map(|v| modifier_for_keysym(v.first().copied().unwrap_or(0)).0)
+            .collect();
         Keymap {
             min: 8,
             max: 255,
             syms,
+            mods,
         }
     }
 

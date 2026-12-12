@@ -3,6 +3,7 @@
 //! This module defines the trait that all display backends must implement.
 //! Backends translate X11 operations to native window system operations.
 
+use super::keymap::KeyboardLayout;
 use crate::protocol::*;
 use std::error::Error;
 
@@ -638,6 +639,9 @@ pub struct WindowParams {
     pub border_width: u16,
     pub class: WindowClass,
     pub background_pixel: Option<u32>,
+    /// Border pixel (CWBorderPixel); None when unset (border pixmap
+    /// CopyFromParent / not specified)
+    pub border_pixel: Option<u32>,
     pub event_mask: u32,
     /// Override-redirect window (menus, tooltips): not managed by the
     /// window manager. Backends may map such windows as popups.
@@ -1322,6 +1326,48 @@ pub trait Backend: Send {
 
     /// Called when font `font_id` (previously passed to `open_font`) is closed
     fn close_font(&mut self, _font_id: u32) -> BackendResult<()> {
+        Ok(())
+    }
+
+    // Keyboard
+
+    /// The keyboard layout matching the keycodes this backend reports in
+    /// key events. None selects the default evdev (+8) US layout, which
+    /// every backend that does not forward an upstream keymap must use
+    /// (see `backend::keymap`).
+    fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
+        None
+    }
+
+    // Window hierarchy and decoration
+
+    /// Move `window` under `new_parent` at (x, y) in the parent's
+    /// coordinate space (ReparentWindow). `new_parent` None means the root.
+    fn reparent_window(
+        &mut self,
+        window: BackendWindow,
+        new_parent: Option<BackendWindow>,
+        x: i16,
+        y: i16,
+    ) -> BackendResult<()> {
+        let _ = (window, new_parent, x, y);
+        Ok(())
+    }
+
+    /// Set the border width and border pixel of a window
+    fn set_window_border(
+        &mut self,
+        window: BackendWindow,
+        width: u16,
+        pixel: Option<u32>,
+    ) -> BackendResult<()> {
+        let _ = (window, width, pixel);
+        Ok(())
+    }
+
+    /// Show or hide the pointer cursor (XFIXES HideCursor / ShowCursor)
+    fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
+        let _ = visible;
         Ok(())
     }
 }
