@@ -80,15 +80,15 @@ This document tracks the implementation status of X11 protocol features across d
 | CreateGC | ✅ | ✅ | ✅ | ✅ | Opcode 55 handler; GC tracked in BackendGC struct |
 | ChangeGC | ✅ | ✅ | ✅ | ✅ | Opcode 56 handler; all 23 GC attributes parsed into BackendGC (tile/stipple/clip-mask resolved to backend pixmaps) |
 | CopyGC | ✅ | ✅ | ✅ | ✅ | Opcode 57 handler; copies every GC attribute selected by the mask (incl. dashes, clip) |
-| SetDashes | ✅ | ✅ | 🟡 | 🟡 | Opcode 58 stores dash offset/list in BackendGC; X11: SetDashes upstream; Windows: ExtCreatePen PS_USERSTYLE with offset; macOS: stored, not yet rendered |
-| SetClipRectangles | ✅ | ✅ | 🟡 | 🟡 | Opcode 59 stores rectangles/origin/ordering; X11: SetClipRectangles upstream; Windows: SelectClipRgn per op (clip-mask bitmaps too); macOS: stored, not yet applied |
+| SetDashes | ✅ | ✅ | 🟡 | ✅ | Opcode 58 stores dash offset/list in BackendGC; X11: SetDashes upstream; Windows: ExtCreatePen PS_USERSTYLE with offset; macOS: stored, not yet rendered; Wayland: software dashes with offset, continuous along polylines/rectangles/arcs |
+| SetClipRectangles | ✅ | ✅ | 🟡 | ✅ | Opcode 59 stores rectangles/origin/ordering; X11: SetClipRectangles upstream; Windows: SelectClipRgn per op (clip-mask bitmaps too); macOS: stored, not yet applied; Wayland: clip rectangles and clip-mask bitmaps applied by the rasterizer to every GC op (incl. CopyArea/PutImage) |
 | FreeGC | ✅ | ✅ | ✅ | ✅ | Opcode 60 handler; GC cleanup |
 | SetForeground | ✅ | ✅ | ✅ | 🟡 | Applied via create_pen/create_brush; CGColor on macOS; X11 via ChangeGC |
 | SetBackground | ✅ | ✅ | ✅ | 🟡 | Applied during drawing operations; X11 via ChangeGC |
 | SetLineWidth | ✅ | ✅ | ✅ | 🟡 | CreatePen with width on Windows; line_width on macOS; X11 via ChangeGC |
-| SetLineStyle | ✅ | ✅ | 🟡 | 🟡 | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; basic on macOS |
-| SetFunction | ✅ | ✅ | ❌ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); not implemented on macOS |
-| Fill style / tile / stipple | ✅ | ✅ | ❌ | ❌ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode |
+| SetLineStyle | ✅ | ✅ | 🟡 | ✅ | X11: forwarded with dashes; Windows: OnOffDash via user-style pens, DoubleDash = background stroke + foreground dashes, cap/join styles honoured; basic on macOS; Wayland: OnOffDash/DoubleDash for thin and wide lines (caps on every dash) |
+| SetFunction | ✅ | ✅ | ❌ | ✅ | X11: function + plane mask forwarded; Windows: SetROP2 for pens/brushes, ROP3 for PatBlt/BitBlt (not applied to text/PutImage; plane mask ignored); not implemented on macOS; Wayland: all 16 functions + plane mask on every op |
+| Fill style / tile / stipple | ✅ | ✅ | ❌ | ✅ | X11: forwarded; Windows: pattern brushes for Tiled/Stippled/OpaqueStippled with ts-origin, fill rule, arc mode; Wayland: software Tiled/Stippled/OpaqueStippled with ts-origin, chord/pie-slice arc mode |
 
 ### Pixmaps (Off-screen Drawables)
 
@@ -196,10 +196,10 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: falls back to arrow |
+| CreateCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 93 -> Backend::create_pixmap_cursor; X11: CreateCursor upstream; Windows: CreateIconIndirect from source/mask bitmaps; macOS: falls back to arrow; Wayland: source/mask rendered into an ARGB wl_shm cursor surface with hotspot (not runtime-tested) |
 | CreateGlyphCursor | ✅ | ✅ | ✅ | ✅ | Opcode 94 -> Backend::create_glyph_cursor (with colours); glyphs mapped to standard cursors |
 | FreeCursor | ✅ | ✅ | ✅ | ✅ | Opcode 95 handler; no-op for system cursors |
-| RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: no-op |
+| RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: no-op; Wayland: bitmap cursors re-rendered (theme cursors keep colours) |
 | DefineCursor | ✅ | ✅ | ✅ | 🟡 | X11: ChangeWindowAttributes with CWCursor; SetCursor on Windows; NSCursor.set on macOS |
 
 ### Extensions
@@ -397,17 +397,26 @@ This document tracks the implementation status of X11 protocol features across d
   - Every window/pixmap has a software framebuffer; all drawing ops (rectangles, wide lines
     with caps/joins, polygons, arcs, pie slices, trapezoids with alpha, CopyArea, Put/GetImage
     incl. XY formats, text) are rasterized in software with all 16 GC raster functions
+  - Full GC state: plane mask, clip rectangles / clip-mask bitmaps, OnOffDash / DoubleDash
+    lines (dash offset, pattern continuous along polylines), Tiled / Stippled /
+    OpaqueStippled fills with tile-stipple origin, chord / pie-slice arc mode
+  - Override-redirect top-level windows are mapped as `xdg_popup`s of the surface under the
+    pointer (or the focused / last toplevel), positioned with `xdg_positioner` from their
+    root coordinates
   - Frames are presented through `wl_shm` buffers (up to 3 per window), throttled with
     `wl_surface.frame` callbacks
   - Input: `wl_seat` pointer/keyboard → Button/Motion/Enter/Leave/Key/Focus events
     (keycode = evdev + 8, wheel → buttons 4-7, implicit pointer grab, client-side key repeat)
   - `xdg_toplevel` configure → ConfigureNotify + Expose, close → DestroyNotify
-  - Cursors from the Xcursor theme (`wayland-cursor`), standard cursor font names
+  - Cursors from the Xcursor theme (`wayland-cursor`), standard cursor font names; bitmap
+    cursors (CreateCursor / RecolorCursor) rendered into ARGB `wl_shm` cursor buffers
 - **Known Limitations**:
   - Built-in 5x7 bitmap font only (8px advance, matches default server font metrics)
-  - Dashed line styles, GC clip rectangles, tiles/stipples, window borders not rendered
+  - Window borders not drawn: the server does not pass the border pixel/pixmap to backends
   - Top-level window positions are compositor-controlled (X11 x/y ignored)
-  - Override-redirect windows (menus) become regular toplevels (no xdg_popup yet)
+  - Override-redirect: the server does not parse CWOverrideRedirect yet and always passes
+    `WindowParams::override_redirect = false`, so menus are still regular toplevels until
+    that is wired; popups take no input grab and are re-created (not repositioned) on move
   - No clipboard bridging to Wayland data devices
 
 ---
