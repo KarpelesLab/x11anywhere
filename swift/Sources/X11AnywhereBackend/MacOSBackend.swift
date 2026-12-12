@@ -486,6 +486,8 @@ class MacOSBackendImpl {
     var windowCursors: [Int: NSCursor] = [:]  // Per-window cursor
     var bitmapCursors: [Int: X11BitmapCursor] = [:]  // Pixmap cursors (for RecolorCursor)
     var gc = X11GCState()  // GC for the next drawing operation (set via macos_backend_set_gc)
+    var fonts: [UInt32: CTFont] = [:]  // X11 font id -> Core Text font (macos_backend_open_font)
+    var defaultFont: CTFont? = nil  // `fixed` equivalent, created on first use
     var nextId: Int = 1
     var screenWidth: Int = 1920  // Default fallback
     var screenHeight: Int = 1080 // Default fallback
@@ -1740,10 +1742,169 @@ public func macos_backend_flush(_ handle: BackendHandle) -> Int32 {
     return BackendResult.success.rawValue
 }
 
+// MARK: - Text
+
+/// Installed font family names keyed by their lowercased form (X11 font
+/// names are case-insensitive)
+let x11FontFamilies: [String: String] = {
+    var map: [String: String] = [:]
+    if let names = CTFontManagerCopyAvailableFontFamilyNames() as? [String] {
+        for name in names {
+            map[name.lowercased()] = name
+        }
+    }
+    return map
+}()
+
+/// A font of the installed `family` (exact family name) at `size` points,
+/// with the bold/italic traits when the family has them; nil if Core Text
+/// substitutes another family
+func x11FontInFamily(_ family: String, size: CGFloat, bold: Bool, italic: Bool) -> CTFont? {
+    let attributes: [String: Any] = [kCTFontFamilyNameAttribute as String: family]
+    let descriptor = CTFontDescriptorCreateWithAttributes(attributes as CFDictionary)
+    let plain = CTFontCreateWithFontDescriptor(descriptor, size, nil)
+    let realized = CTFontCopyFamilyName(plain) as String
+    if realized.caseInsensitiveCompare(family) != .orderedSame {
+        return nil
+    }
+    let boldTrait = CTFontSymbolicTraits(rawValue: 1 << 1)   // kCTFontTraitBold
+    let italicTrait = CTFontSymbolicTraits(rawValue: 1 << 0) // kCTFontTraitItalic
+    var wanted = CTFontSymbolicTraits(rawValue: 0)
+    if bold {
+        wanted.insert(boldTrait)
+    }
+    if italic {
+        wanted.insert(italicTrait)
+    }
+    if wanted.rawValue == 0 {
+        return plain
+    }
+    if let styled = CTFontCreateCopyWithSymbolicTraits(plain, size, nil, wanted, wanted) {
+        return styled
+    }
+    // The family may have only one of the two (e.g. bold but no italic)
+    if bold, let styled = CTFontCreateCopyWithSymbolicTraits(plain, size, nil, boldTrait, boldTrait) {
+        return styled
+    }
+    if italic, let styled = CTFontCreateCopyWithSymbolicTraits(plain, size, nil, italicTrait, italicTrait) {
+        return styled
+    }
+    return plain
+}
+
+/// Core Text font for an X11 font request (see src/backend/xlfd.rs):
+/// `family` if installed (empty = none), else a face of the `generic` class
+/// (0 monospace, 1 sans-serif, 2 serif). Scaled so that ascent + descent
+/// equals `pixelSize`, like the cell height of X bitmap fonts.
+func x11CreateFont(family: String, generic: Int32, weight: Int32, italic: Bool, pixelSize: Int32) -> CTFont {
+    var candidates: [String] = []
+    if !family.isEmpty {
+        candidates.append(family)
+    }
+    switch generic {
+    case 1:
+        candidates += ["Helvetica", "Arial", "Helvetica Neue"]
+    case 2:
+        candidates += ["Times New Roman", "Times", "Georgia"]
+    default:
+        candidates += ["Menlo", "Monaco", "Courier New", "Courier"]
+    }
+    let size = CGFloat(max(pixelSize, 1))
+    var found: CTFont? = nil
+    for candidate in candidates {
+        if let name = x11FontFamilies[candidate.lowercased()],
+           let font = x11FontInFamily(name, size: size, bold: weight >= 600, italic: italic) {
+            found = font
+            break
+        }
+    }
+    let font = found ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
+    let height = CTFontGetAscent(font) + CTFontGetDescent(font)
+    if height > 0 {
+        let scaled = size * size / height
+        if abs(scaled - size) > 0.01 {
+            return CTFontCreateCopyWithAttributes(font, scaled, nil, nil)
+        }
+    }
+    return font
+}
+
+/// Integer ascent and descent of a font, as reported to X clients and used
+/// for the ImageText background box
+func x11FontAscentDescent(_ font: CTFont) -> (Int32, Int32) {
+    let ascent = Int32(CTFontGetAscent(font).rounded())
+    let total = Int32((CTFontGetAscent(font) + CTFontGetDescent(font)).rounded())
+    return (max(ascent, 0), max(total - ascent, 0))
+}
+
+/// Advance of "0" in pixels (the per-character width reported to X clients)
+func x11FontCharWidth(_ font: CTFont) -> Int32 {
+    var chars: [UniChar] = [0x30] // "0"
+    var glyphs: [CGGlyph] = [0]
+    if CTFontGetGlyphsForCharacters(font, &chars, &glyphs, 1) {
+        let advance = CTFontGetAdvancesForGlyphs(font, .horizontal, &glyphs, nil, 1)
+        return Int32(max(advance.rounded(), 1))
+    }
+    return Int32(max((CTFontGetSize(font) * 0.6).rounded(), 1))
+}
+
+extension MacOSBackendImpl {
+    /// Font for text drawn with X11 font `fontId` (0 or unknown = `fixed`)
+    func textFont(_ fontId: UInt32) -> CTFont {
+        if fontId != 0, let font = fonts[fontId] {
+            return font
+        }
+        if let font = defaultFont {
+            return font
+        }
+        let font = x11CreateFont(family: "", generic: 0, weight: 400, italic: false, pixelSize: 13)
+        defaultFont = font
+        return font
+    }
+}
+
+@_cdecl("macos_backend_open_font")
+public func macos_backend_open_font(_ handle: BackendHandle, fontId: UInt32,
+                                    family: UnsafePointer<CChar>, generic: Int32,
+                                    weight: Int32, italic: Int32, pixelSize: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    backend.fonts[fontId] = x11CreateFont(family: String(cString: family), generic: generic,
+                                          weight: weight, italic: italic != 0, pixelSize: pixelSize)
+    return BackendResult.success.rawValue
+}
+
+@_cdecl("macos_backend_close_font")
+public func macos_backend_close_font(_ handle: BackendHandle, fontId: UInt32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    backend.fonts.removeValue(forKey: fontId)
+    return BackendResult.success.rawValue
+}
+
+@_cdecl("macos_backend_font_metrics")
+public func macos_backend_font_metrics(_ handle: BackendHandle,
+                                       family: UnsafePointer<CChar>, generic: Int32,
+                                       weight: Int32, italic: Int32, pixelSize: Int32,
+                                       ascent: UnsafeMutablePointer<Int32>,
+                                       descent: UnsafeMutablePointer<Int32>,
+                                       charWidth: UnsafeMutablePointer<Int32>) -> Int32 {
+    let font = x11CreateFont(family: String(cString: family), generic: generic,
+                             weight: weight, italic: italic != 0, pixelSize: pixelSize)
+    let (a, d) = x11FontAscentDescent(font)
+    ascent.pointee = a
+    descent.pointee = d
+    charWidth.pointee = x11FontCharWidth(font)
+    return BackendResult.success.rawValue
+}
+
+/// Draw text with X11 ImageText semantics: fill the box from the baseline
+/// origin up by the font ascent, down by its descent and as wide as the
+/// text advance with the GC background, then draw the glyphs (aliased, like
+/// X bitmap fonts) in the foreground. Both go through the GC function, plane
+/// mask and clip in one pass; the fill style is ignored, as in X11.
 @_cdecl("macos_backend_draw_text")
 public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                     x: Int32, y: Int32,
-                                    text: UnsafePointer<CChar>) -> Int32 {
+                                    text: UnsafePointer<CChar>, fontId: UInt32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
     let textStr = String(cString: text)
 
@@ -1752,8 +1913,7 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
         return BackendResult.error.rawValue
     }
 
-    // Fixed-width font; colour comes from the GC foreground
-    let font = CTFontCreateWithName("Menlo" as CFString, 12, nil)
+    let font = backend.textFont(fontId)
     let attributes: [NSAttributedString.Key: Any] = [
         .font: font,
         NSAttributedString.Key(kCTForegroundColorAttributeName as String): x11Color(backend.gc.foreground)
@@ -1765,12 +1925,22 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
     var descent: CGFloat = 0
     var leading: CGFloat = 0
     let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
-    let bounds = CGRect(x: CGFloat(x), y: CGFloat(y) - ascent, width: textWidth, height: ascent + descent)
+    let (fontAscent, fontDescent) = x11FontAscentDescent(font)
+    let box = CGRect(x: CGFloat(x), y: CGFloat(y - fontAscent),
+                     width: textWidth.rounded(), height: CGFloat(fontAscent + fontDescent))
+    let glyphBounds = CGRect(x: CGFloat(x), y: CGFloat(y) - ascent, width: textWidth, height: ascent + descent)
+    let bounds = box.union(glyphBounds)
+    let background = x11Color(backend.gc.background)
 
-    backend.renderOp(ctx, bounds: bounds, usesFillStyle: true) { c in
+    backend.renderOp(ctx, bounds: bounds, usesFillStyle: false) { c in
+        if box.width > 0 && box.height > 0 {
+            c.setFillColor(background)
+            c.fill(box)
+        }
         // Core Text draws Y-up; flip locally around the baseline origin so
         // glyphs are upright in the X11 (Y-down) user space
         c.saveGState()
+        c.setShouldAntialias(false)
         c.translateBy(x: CGFloat(x), y: CGFloat(y))
         c.scaleBy(x: 1.0, y: -1.0)
         c.textPosition = CGPoint(x: 0, y: 0)

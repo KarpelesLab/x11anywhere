@@ -4,6 +4,7 @@
 //! around native Cocoa and Core Graphics APIs. The Swift code handles all
 //! Cocoa interactions and exposes a C API that Rust calls via FFI.
 
+use super::xlfd::{parse_font_name, FontRequest, FontTable};
 use super::*;
 use crate::protocol::*;
 use std::collections::HashMap;
@@ -184,6 +185,9 @@ extern "C" {
 
     fn macos_backend_flush(handle: BackendHandle) -> i32;
 
+    // Draws `text` with ImageText semantics: background box (font ascent +
+    // descent high, text advance wide) then glyphs, baseline at (x, y).
+    // `font_id` 0 (or unknown) selects the default `fixed` equivalent.
     fn macos_backend_draw_text(
         handle: BackendHandle,
         is_window: i32,
@@ -191,6 +195,33 @@ extern "C" {
         x: i32,
         y: i32,
         text: *const c_char,
+        font_id: u32,
+    ) -> i32;
+
+    // Core Text font for X11 font `font_id`: `family` (UTF-8, "" = none)
+    // if installed, else a face of `generic` (0 mono, 1 sans, 2 serif);
+    // `weight` CSS 100-900, `italic` 0/1, `pixel_size` = ascent + descent.
+    fn macos_backend_open_font(
+        handle: BackendHandle,
+        font_id: u32,
+        family: *const c_char,
+        generic: i32,
+        weight: i32,
+        italic: i32,
+        pixel_size: i32,
+    ) -> i32;
+    fn macos_backend_close_font(handle: BackendHandle, font_id: u32) -> i32;
+    // Integer metrics of the font the same arguments would open
+    fn macos_backend_font_metrics(
+        handle: BackendHandle,
+        family: *const c_char,
+        generic: i32,
+        weight: i32,
+        italic: i32,
+        pixel_size: i32,
+        ascent: *mut i32,
+        descent: *mut i32,
+        char_width: *mut i32,
     ) -> i32;
 
     fn macos_backend_poll_event(
@@ -346,12 +377,10 @@ fn pack_gc(
 /// Convert X11 PutImage data to 32bpp little-endian BGRX (top row first,
 /// `width * 4` bytes per row), the only layout the Swift side accepts.
 ///
-/// Handles XYBitmap (format 0: 1 bits -> `foreground`, 0 bits ->
-/// `background`), XYPixmap (format 1) and ZPixmap (format 2) at depth 1,
-/// 2-8, 9-16 and 17-32, using the server's announced layout: LSB-first bit
-/// and byte order, 32-bit scanline pad, 32 bits per pixel for depth 24.
-/// Pixel values are used as-is (TrueColor 0xRRGGBB). For a depth-1 target
-/// only the low bit of each pixel is kept (stored as black/white).
+/// Decoding (every format and depth, server-announced layout) is done by
+/// [`super::ximage::decode_image`]. Pixel values are used as-is (TrueColor
+/// 0xRRGGBB). For a depth-1 target only the low bit of each pixel is kept
+/// (stored as black/white).
 #[allow(clippy::too_many_arguments)]
 fn image_to_bgrx(
     width: u16,
@@ -363,88 +392,9 @@ fn image_to_bgrx(
     background: u32,
     depth1_target: bool,
 ) -> Option<Vec<u8>> {
-    let (w, h) = (width as usize, height as usize);
-    let bitmap_stride = w.div_ceil(32) * 4;
-    let plane_size = bitmap_stride * h;
-    let bit = |plane: usize, x: usize, y: usize| -> bool {
-        let idx = plane * plane_size + y * bitmap_stride + x / 8;
-        data.get(idx).is_some_and(|b| (b >> (x % 8)) & 1 != 0)
-    };
-    let byte = |idx: usize| -> u32 { data.get(idx).copied().unwrap_or(0) as u32 };
-
-    let mut pixels = vec![0u32; w * h];
-    match format {
-        0 => {
-            for y in 0..h {
-                for x in 0..w {
-                    pixels[y * w + x] = if bit(0, x, y) { foreground } else { background };
-                }
-            }
-        }
-        1 => {
-            let planes = (depth.max(1) as usize).min(32);
-            for y in 0..h {
-                for x in 0..w {
-                    let mut pixel = 0u32;
-                    for p in 0..planes {
-                        if bit(p, x, y) {
-                            pixel |= 1 << (planes - 1 - p);
-                        }
-                    }
-                    pixels[y * w + x] = pixel;
-                }
-            }
-        }
-        2 => match depth {
-            1 => {
-                for y in 0..h {
-                    for x in 0..w {
-                        pixels[y * w + x] = bit(0, x, y) as u32;
-                    }
-                }
-            }
-            2..=8 => {
-                let stride = w.next_multiple_of(4);
-                for y in 0..h {
-                    for x in 0..w {
-                        pixels[y * w + x] = byte(y * stride + x);
-                    }
-                }
-            }
-            9..=16 => {
-                let stride = (w * 2).next_multiple_of(4);
-                for y in 0..h {
-                    for x in 0..w {
-                        let o = y * stride + x * 2;
-                        pixels[y * w + x] = byte(o) | (byte(o + 1) << 8);
-                    }
-                }
-            }
-            17..=32 => {
-                // Depth 24 is announced as 32 bits per pixel; accept tightly
-                // or 32-bit padded 24bpp data from clients that send it.
-                let (bpp, stride) = if data.len() >= w * 4 * h {
-                    (4, w * 4)
-                } else if data.len() >= (w * 3).next_multiple_of(4) * h {
-                    (3, (w * 3).next_multiple_of(4))
-                } else if data.len() >= w * 3 * h {
-                    (3, w * 3)
-                } else {
-                    return None;
-                };
-                for y in 0..h {
-                    for x in 0..w {
-                        let o = y * stride + x * bpp;
-                        pixels[y * w + x] = byte(o) | (byte(o + 1) << 8) | (byte(o + 2) << 16);
-                    }
-                }
-            }
-            _ => return None,
-        },
-        _ => return None,
-    }
-
-    let mut out = Vec::with_capacity(w * h * 4);
+    let pixels =
+        super::ximage::decode_image(width, height, depth, format, data, foreground, background)?;
+    let mut out = Vec::with_capacity(pixels.len() * 4);
     for p in pixels {
         let p = if depth1_target {
             bit_pixel(p)
@@ -454,6 +404,11 @@ fn image_to_bgrx(
         out.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8, 0xff]);
     }
     Some(out)
+}
+
+/// Family of a font request as a C string for the Swift side ("" = none)
+fn font_family_cstring(req: &FontRequest) -> CString {
+    CString::new(req.family.clone().unwrap_or_default().replace('\0', "")).unwrap_or_default()
 }
 
 /// Map a CoreText weight trait (-1.0..1.0, scaled by 1000) to an XLFD weight
@@ -536,6 +491,9 @@ pub struct MacOSBackend {
     /// Cursor handle mapping (cursor ID -> Swift cursor ID)
     cursors: HashMap<usize, i32>,
 
+    /// X11 font ids opened on the Swift side (value = the id itself)
+    fonts: FontTable<u32>,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -559,6 +517,7 @@ impl MacOSBackend {
             windows: HashMap::new(),
             pixmaps: HashMap::new(),
             cursors: HashMap::new(),
+            fonts: FontTable::default(),
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
@@ -1116,8 +1075,16 @@ impl Backend for MacOSBackend {
         y: i16,
         text: &str,
     ) -> BackendResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
         let t = self.set_gc(drawable, gc)?;
-        let text_cstr = CString::new(text).unwrap_or_default();
+        let text_cstr = CString::new(text.replace('\0', "")).unwrap_or_default();
+        // Fonts closed by the client stay usable by GCs (FontTable)
+        let font_id = gc
+            .font
+            .filter(|&id| self.fonts.get(id).is_some())
+            .unwrap_or(0);
         unsafe {
             macos_backend_draw_text(
                 self.handle,
@@ -1126,6 +1093,7 @@ impl Backend for MacOSBackend {
                 x as i32 + t.x_off,
                 y as i32 + t.y_off,
                 text_cstr.as_ptr(),
+                font_id,
             );
         }
         Ok(())
@@ -1560,6 +1528,81 @@ impl Backend for MacOSBackend {
             // If no valid event, return an error
             Err("Failed to get event".into())
         }
+    }
+
+    fn open_font(&mut self, font_id: u32, name: &str) -> BackendResult<()> {
+        if self.handle.is_null() {
+            return Err("Backend not initialized".into());
+        }
+        let req = parse_font_name(name);
+        let family = font_family_cstring(&req);
+        let result = unsafe {
+            macos_backend_open_font(
+                self.handle,
+                font_id,
+                family.as_ptr(),
+                req.generic.code(),
+                req.weight as i32,
+                req.italic as i32,
+                req.pixel_size as i32,
+            )
+        };
+        if result != 0 {
+            return Err(format!("Failed to open font {:?}", name).into());
+        }
+        // Re-opening an id replaces the Swift font in place: nothing to free
+        let _ = self.fonts.insert(font_id, font_id);
+        Ok(())
+    }
+
+    fn close_font(&mut self, font_id: u32) -> BackendResult<()> {
+        // Kept for GCs still using it; only evicted fonts are released
+        for evicted in self.fonts.close(font_id) {
+            unsafe {
+                macos_backend_close_font(self.handle, evicted);
+            }
+        }
+        Ok(())
+    }
+
+    /// Metrics of the Core Text font `font_name` maps to, so QueryFont
+    /// matches what draw_text renders
+    fn query_font_metrics(&mut self, font_name: &str) -> BackendResult<Option<BackendFontInfo>> {
+        if self.handle.is_null() {
+            return Ok(None);
+        }
+        let req = parse_font_name(font_name);
+        let family = font_family_cstring(&req);
+        let (mut ascent, mut descent, mut char_width) = (0i32, 0i32, 0i32);
+        let result = unsafe {
+            macos_backend_font_metrics(
+                self.handle,
+                family.as_ptr(),
+                req.generic.code(),
+                req.weight as i32,
+                req.italic as i32,
+                req.pixel_size as i32,
+                &mut ascent,
+                &mut descent,
+                &mut char_width,
+            )
+        };
+        if result != 0 {
+            return Ok(None);
+        }
+        Ok(Some(BackendFontInfo {
+            xlfd_name: font_name.to_string(),
+            family: req.family.clone().unwrap_or_default(),
+            weight: if req.is_bold() { "bold" } else { "medium" }.to_string(),
+            slant: if req.italic { "i" } else { "r" }.to_string(),
+            pixel_size: req.pixel_size,
+            point_size: ((req.pixel_size as u32 * 720) / 72) as u16,
+            char_width: char_width.clamp(1, u16::MAX as i32) as u16,
+            ascent: ascent.clamp(0, i16::MAX as i32) as i16,
+            descent: descent.clamp(0, i16::MAX as i32) as i16,
+            registry: "iso10646".to_string(),
+            encoding: "1".to_string(),
+        }))
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
