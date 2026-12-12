@@ -50,6 +50,8 @@ pub struct X11Backend {
     // Upstream fonts by lower-cased name: (upstream XID, number of client
     // fonts using it). Several client fonts with the same name share one.
     upstream_fonts: HashMap<String, (u32, usize)>,
+    // Names of upstream atoms seen in font properties
+    upstream_atom_names: HashMap<u32, String>,
 
     // Events read from the connection while waiting for a reply; delivered
     // by the next poll_events / wait_for_event
@@ -202,6 +204,78 @@ fn open_font_request(font_id: u32, name: &[u8]) -> Vec<u8> {
     req
 }
 
+/// Build a PolyText8 (opcode 74) or, when `text` has characters beyond
+/// Latin-1, PolyText16 (opcode 75) request drawing `text` at `(x, y)`, split
+/// into items of at most 254 characters (the item length limit)
+fn poly_text_request(drawable: u32, gc_id: u32, x: i16, y: i16, text: &str) -> Vec<u8> {
+    let chars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+    let wide = chars.iter().any(|&c| c > 0xff);
+    let mut items = Vec::new();
+    for chunk in chars.chunks(254) {
+        items.push(chunk.len() as u8);
+        items.push(0); // delta
+        for &c in chunk {
+            if wide {
+                let c = if c > 0xffff { u32::from('?') } else { c };
+                items.extend_from_slice(&[(c >> 8) as u8, c as u8]);
+            } else {
+                items.push(c as u8);
+            }
+        }
+    }
+    let pad = (4 - items.len() % 4) % 4;
+    let mut req = Vec::with_capacity(16 + items.len() + pad);
+    req.push(if wide { 75 } else { 74 });
+    req.push(0);
+    req.extend_from_slice(&((4 + (items.len() + pad) / 4) as u16).to_le_bytes());
+    req.extend_from_slice(&drawable.to_le_bytes());
+    req.extend_from_slice(&gc_id.to_le_bytes());
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req.extend_from_slice(&items);
+    // Zero padding parses as empty items with no effect
+    req.extend(std::iter::repeat_n(0u8, pad));
+    req
+}
+
+/// Parse a QueryFont reply (little-endian) into metrics; the property
+/// list is returned as raw (name atom, value) pairs of the replying server
+fn parse_query_font_reply(reply: &[u8]) -> Option<(FontMetrics, Vec<(u32, u32)>)> {
+    if reply.len() < 60 || reply[0] != 1 {
+        return None;
+    }
+    let u16_at = |o: usize| u16::from_le_bytes([reply[o], reply[o + 1]]);
+    let u32_at =
+        |o: usize| u32::from_le_bytes([reply[o], reply[o + 1], reply[o + 2], reply[o + 3]]);
+    let n_props = u16_at(46) as usize;
+    let n_infos = u32_at(56) as usize;
+    let infos_at = 60 + n_props * 8;
+    if reply.len() < infos_at + n_infos * 12 {
+        return None;
+    }
+    let props = (0..n_props)
+        .map(|i| (u32_at(60 + i * 8), u32_at(64 + i * 8)))
+        .collect();
+    let metrics = FontMetrics {
+        min_bounds: CharInfo::decode(&reply[8..20]),
+        max_bounds: CharInfo::decode(&reply[24..36]),
+        min_char_or_byte2: u16_at(40),
+        max_char_or_byte2: u16_at(42),
+        default_char: u16_at(44),
+        draw_direction: reply[48],
+        min_byte1: reply[49],
+        max_byte1: reply[50],
+        all_chars_exist: reply[51] != 0,
+        font_ascent: i16::from_le_bytes([reply[52], reply[53]]),
+        font_descent: i16::from_le_bytes([reply[54], reply[55]]),
+        properties: Vec::new(),
+        char_infos: (0..n_infos)
+            .map(|i| CharInfo::decode(&reply[infos_at + i * 12..]))
+            .collect(),
+    };
+    Some((metrics, props))
+}
+
 /// Build an ImageText8 (opcode 76) or, when `text` has characters beyond
 /// Latin-1, ImageText16 (opcode 77, big-endian CHAR2B) request. At most 255
 /// characters are sent (the protocol limit for one request).
@@ -254,6 +328,7 @@ impl X11Backend {
             cursor_font_id: None,
             fonts: HashMap::new(),
             upstream_fonts: HashMap::new(),
+            upstream_atom_names: HashMap::new(),
             pending_events: std::collections::VecDeque::new(),
             xfixes_opcode: None,
             cursor_hidden: false,
@@ -1648,6 +1723,42 @@ impl Backend for X11Backend {
         Ok(())
     }
 
+    fn draw_poly_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        let Some(font_id) = self.text_font_for(gc) else {
+            return Ok(());
+        };
+        if text.is_empty() {
+            return Ok(());
+        }
+        let server_drawable = match drawable {
+            BackendDrawable::Window(w) => *self
+                .window_map
+                .lock()
+                .unwrap()
+                .get(&w.0)
+                .ok_or("Window not found")?,
+            BackendDrawable::Pixmap(p) => *self
+                .pixmap_map
+                .lock()
+                .unwrap()
+                .get(&p)
+                .ok_or("Pixmap not found")?,
+        };
+        // PolyText upstream: glyphs only, through the GC function and fill
+        let gc_id = self.alloc_gc_id();
+        self.create_server_gc_with_font(server_drawable, gc_id, gc, Some(font_id))?;
+        self.send_request(&poly_text_request(server_drawable, gc_id, x, y, text))?;
+        self.free_server_gc(gc_id)?;
+        Ok(())
+    }
+
     fn draw_arcs(
         &mut self,
         drawable: BackendDrawable,
@@ -2399,6 +2510,93 @@ impl Backend for X11Backend {
         }))
     }
 
+    /// The upstream server's font names (ListFonts passthrough)
+    fn list_font_names(
+        &mut self,
+        pattern: &str,
+        max_names: u16,
+    ) -> BackendResult<Option<Vec<String>>> {
+        if self.connection.is_none() {
+            return Ok(None);
+        }
+        let reply =
+            self.send_request_with_reply(&Self::font_pattern_request(49, pattern, max_names))?;
+        if reply.len() < 32 {
+            return Ok(None);
+        }
+        let count = u16::from_le_bytes([reply[8], reply[9]]) as usize;
+        let mut names = Vec::with_capacity(count);
+        let mut o = 32;
+        for _ in 0..count {
+            let Some(&len) = reply.get(o) else { break };
+            let Some(bytes) = reply.get(o + 1..o + 1 + len as usize) else {
+                break;
+            };
+            names.push(String::from_utf8_lossy(bytes).into_owned());
+            o += 1 + len as usize;
+        }
+        Ok(Some(names))
+    }
+
+    /// The upstream server's ListFontsWithInfo replies (font info and
+    /// properties; no per-character metrics)
+    fn list_fonts_with_info(
+        &mut self,
+        pattern: &str,
+        max_names: u16,
+    ) -> BackendResult<Option<Vec<(String, FontMetrics)>>> {
+        if self.connection.is_none() {
+            return Ok(None);
+        }
+        self.send_request(&Self::font_pattern_request(50, pattern, max_names))?;
+        self.flush()?;
+        let mut fonts = Vec::new();
+        loop {
+            let reply = self.read_reply()?;
+            let name_len = reply[1] as usize;
+            if name_len == 0 {
+                break; // last-reply indicator
+            }
+            // Same layout as QueryFont with no CHARINFOs; the name follows
+            // the properties
+            let mut as_query = reply.clone();
+            as_query[56..60].copy_from_slice(&0u32.to_le_bytes());
+            let Some((mut metrics, raw_props)) = parse_query_font_reply(&as_query) else {
+                continue;
+            };
+            let name_at = 60 + raw_props.len() * 8;
+            let Some(name) = reply.get(name_at..name_at + name_len) else {
+                continue;
+            };
+            let name = String::from_utf8_lossy(name).into_owned();
+            metrics.properties = self.resolve_font_properties(raw_props)?;
+            fonts.push((name, metrics));
+        }
+        Ok(Some(fonts))
+    }
+
+    /// The upstream server's QueryFont data for `font_name` (the font text
+    /// is drawn with), properties included
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        if self.connection.is_none() {
+            return Ok(None);
+        }
+        // Already open (OpenFont): query it directly
+        if let Some(&(id, _)) = self.upstream_fonts.get(&font_name.to_ascii_lowercase()) {
+            return self.query_upstream_font(id);
+        }
+        // Opening a missing font makes the upstream server send an
+        // asynchronous error; check first
+        if !self.upstream_font_exists(font_name)? {
+            return Ok(None);
+        }
+        let id = self.allocate_server_resource_id();
+        self.send_request(&open_font_request(id, font_name.as_bytes()))?;
+        let metrics = self.query_upstream_font(id);
+        let _ = self.close_upstream_font(id);
+        metrics
+    }
+
     fn open_font(&mut self, font_id: u32, name: &str) -> BackendResult<()> {
         if self.connection.is_none() {
             return Ok(());
@@ -2949,6 +3147,118 @@ impl X11Backend {
     }
 
     /// Close a font on the upstream X server (opcode 46)
+    /// Read one reply from the upstream server (events read meanwhile are
+    /// queued; an error is returned as Err)
+    fn read_reply(&mut self) -> BackendResult<Vec<u8>> {
+        let conn = self
+            .connection
+            .as_mut()
+            .ok_or("Not connected to X server")?;
+        let mut header = [0u8; 32];
+        loop {
+            conn.read_exact(&mut header)
+                .map_err(|e| format!("Failed to read reply header: {}", e))?;
+            match header[0] {
+                0 => return Err(format!("X11 error: code={}", header[1]).into()),
+                1 => break,
+                _ => self.pending_events.push_back(header),
+            }
+        }
+        let extra = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize * 4;
+        let mut reply = header.to_vec();
+        reply.resize(32 + extra, 0);
+        conn.read_exact(&mut reply[32..])
+            .map_err(|e| format!("Failed to read reply data: {}", e))?;
+        Ok(reply)
+    }
+
+    /// Request with a pattern: max-names(2), pattern-length(2), pattern
+    /// (ListFonts = 49, ListFontsWithInfo = 50)
+    fn font_pattern_request(opcode: u8, pattern: &str, max_names: u16) -> Vec<u8> {
+        let name = &pattern.as_bytes()[..pattern.len().min(u16::MAX as usize - 8)];
+        let pad = (4 - name.len() % 4) % 4;
+        let mut req = Vec::with_capacity(8 + name.len() + pad);
+        req.push(opcode);
+        req.push(0);
+        req.extend_from_slice(&((2 + (name.len() + pad) / 4) as u16).to_le_bytes());
+        req.extend_from_slice(&max_names.to_le_bytes());
+        req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        req.extend_from_slice(name);
+        req.extend(std::iter::repeat_n(0u8, pad));
+        req
+    }
+
+    /// Resolve the (name atom, value) properties of an upstream font reply
+    fn resolve_font_properties(
+        &mut self,
+        raw_props: Vec<(u32, u32)>,
+    ) -> BackendResult<Vec<FontProp>> {
+        let mut props = Vec::with_capacity(raw_props.len());
+        for (name_atom, value) in raw_props {
+            let Some(name) = self.upstream_atom_name(name_atom)? else {
+                continue;
+            };
+            let value = if fontmetrics::is_atom_property(&name) {
+                match self.upstream_atom_name(value)? {
+                    Some(v) => FontPropValue::Atom(v),
+                    None => continue,
+                }
+            } else {
+                FontPropValue::Card(value)
+            };
+            props.push(FontProp { name, value });
+        }
+        Ok(props)
+    }
+
+    /// Name of an upstream atom (GetAtomName), cached
+    fn upstream_atom_name(&mut self, atom: u32) -> BackendResult<Option<String>> {
+        if atom == 0 {
+            return Ok(None);
+        }
+        if let Some(name) = self.upstream_atom_names.get(&atom) {
+            return Ok(Some(name.clone()));
+        }
+        // GetAtomName (opcode 17): atom(4)
+        let mut req = vec![17, 0];
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&atom.to_le_bytes());
+        let reply = match self.send_request_with_reply(&req) {
+            Ok(r) => r,
+            Err(_) => return Ok(None), // BadAtom
+        };
+        if reply.len() < 32 {
+            return Ok(None);
+        }
+        let len = u16::from_le_bytes([reply[8], reply[9]]) as usize;
+        let Some(bytes) = reply.get(32..32 + len) else {
+            return Ok(None);
+        };
+        let name = String::from_utf8_lossy(bytes).into_owned();
+        self.upstream_atom_names.insert(atom, name.clone());
+        Ok(Some(name))
+    }
+
+    /// The upstream QueryFont reply for upstream font `font_id`, with the
+    /// property atoms resolved to names
+    fn query_upstream_font(&mut self, font_id: u32) -> BackendResult<Option<FontMetrics>> {
+        let mut req = vec![47, 0]; // QueryFont
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&font_id.to_le_bytes());
+        let reply = match self.send_request_with_reply(&req) {
+            Ok(r) => r,
+            Err(e) => {
+                log::debug!("Upstream QueryFont 0x{:x} failed: {}", font_id, e);
+                return Ok(None);
+            }
+        };
+        let Some((mut metrics, raw_props)) = parse_query_font_reply(&reply) else {
+            return Ok(None);
+        };
+        metrics.properties = self.resolve_font_properties(raw_props)?;
+        Ok(Some(metrics))
+    }
+
     fn close_upstream_font(&mut self, font_id: u32) -> BackendResult<()> {
         let mut req = Vec::new();
         req.push(46); // Opcode: CloseFont
@@ -3374,6 +3684,62 @@ mod gc_tests {
         let long: String = std::iter::repeat_n('x', 300).collect();
         let req = image_text_request(0, 0, 0, 0, &long);
         assert_eq!(req[1], 255);
+    }
+
+    #[test]
+    fn poly_text_requests() {
+        let req = poly_text_request(0x10, 0x20, 3, -4, "hi");
+        assert_eq!(req[0], 74);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        assert_eq!(&req[16..20], &[2, 0, b'h', b'i']);
+
+        let req = poly_text_request(0, 0, 0, 0, "\u{263a}");
+        assert_eq!(req[0], 75);
+        assert_eq!(&req[16..20], &[1, 0, 0x26, 0x3a]);
+
+        // Long strings are split into items of at most 254 characters
+        let long: String = std::iter::repeat_n('x', 300).collect();
+        let req = poly_text_request(0, 0, 0, 0, &long);
+        assert_eq!(req[16], 254);
+        assert_eq!(req[16 + 2 + 254], 46);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+    }
+
+    #[test]
+    fn query_font_reply_parsing() {
+        let m = FontMetrics::from_char_infos(
+            (0, 0),
+            (0x41, 0x42),
+            0x41,
+            10,
+            2,
+            Vec::new(),
+            vec![CharInfo::new(0, 5, 6, 9, 0), CharInfo::new(1, 7, 8, 10, 2)],
+        );
+        // Encode as the upstream server would: 60 bytes, 1 prop, 2 infos
+        let mut r = vec![0u8; 60 + 8 + 24];
+        r[0] = 1;
+        r[8..20].copy_from_slice(&m.min_bounds.encode());
+        r[24..36].copy_from_slice(&m.max_bounds.encode());
+        r[40..42].copy_from_slice(&0x41u16.to_le_bytes());
+        r[42..44].copy_from_slice(&0x42u16.to_le_bytes());
+        r[44..46].copy_from_slice(&0x41u16.to_le_bytes());
+        r[46..48].copy_from_slice(&1u16.to_le_bytes());
+        r[52..54].copy_from_slice(&10i16.to_le_bytes());
+        r[54..56].copy_from_slice(&2i16.to_le_bytes());
+        r[56..60].copy_from_slice(&2u32.to_le_bytes());
+        r[60..64].copy_from_slice(&18u32.to_le_bytes());
+        r[64..68].copy_from_slice(&99u32.to_le_bytes());
+        r[68..80].copy_from_slice(&m.char_infos[0].encode());
+        r[80..92].copy_from_slice(&m.char_infos[1].encode());
+        let (parsed, props) = parse_query_font_reply(&r).unwrap();
+        assert_eq!(props, vec![(18, 99)]);
+        assert_eq!(parsed.char_infos, m.char_infos);
+        assert_eq!(parsed.min_bounds, m.min_bounds);
+        assert_eq!(parsed.max_bounds, m.max_bounds);
+        assert_eq!(parsed.text_width(&[0x41, 0x42, 0x43]), 6 + 8 + 6);
+        // Truncated replies are rejected
+        assert!(parse_query_font_reply(&r[..80]).is_none());
     }
 
     #[test]

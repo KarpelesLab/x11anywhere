@@ -12,10 +12,12 @@ pub mod dispatch;
 pub mod extensions;
 mod keyboard;
 pub mod listener;
+pub mod text;
 
 use crate::backend::{
     Backend, BackendCursor, BackendGC, BackendWindow, CursorColor, StandardCursor,
 };
+use crate::backend::{CharInfo, FontMetrics};
 use crate::protocol::*;
 use crate::resources::ResourceTracker;
 use crate::security::SecurityPolicy;
@@ -52,21 +54,13 @@ pub struct SelectionInfo {
     pub client: u32,
 }
 
-/// Font information for QueryFont replies
+/// An open font
 #[derive(Debug, Clone)]
 pub struct FontInfo {
     /// Font name as opened
     pub name: String,
-    /// Font ascent (pixels above baseline)
-    pub ascent: i16,
-    /// Font descent (pixels below baseline)
-    pub descent: i16,
-    /// Average character width
-    pub char_width: i16,
-    /// Minimum character code
-    pub min_char: u16,
-    /// Maximum character code
-    pub max_char: u16,
+    /// Metrics of the font the backend renders it with (QueryFont data)
+    pub metrics: std::sync::Arc<FontMetrics>,
 }
 
 /// RENDER extension Picture resource
@@ -182,20 +176,24 @@ pub struct PixmapInfo {
     pub depth: u8,
 }
 
-impl FontInfo {
-    /// Create FontInfo with default metrics for a given font name
-    pub fn new(name: &str) -> Self {
-        // Default metrics for a typical fixed-width font
-        // These are reasonable defaults for most text rendering
-        FontInfo {
-            name: name.to_string(),
-            ascent: 12,
-            descent: 4,
-            char_width: 8,
-            min_char: 0,
-            max_char: 255,
-        }
+/// Metrics used when the backend knows no font at all: an 8x16 cell
+/// monospace font (the built-in software font's cell)
+fn fallback_font_metrics() -> FontMetrics {
+    let mut m = FontMetrics::uniform(0, 255, CharInfo::new(0, 8, 8, 12, 4), 12, 4);
+    m.properties = crate::backend::fontmetrics::FontDescription {
+        foundry: "misc",
+        family: "fixed",
+        weight: "medium",
+        slant: "r",
+        pixel_size: 16,
+        resolution: 75,
+        spacing: 'c',
+        average_width: 8,
+        registry: "iso8859",
+        encoding: "1",
     }
+    .properties(12, 4);
+    m
 }
 
 /// The main X11 server
@@ -248,8 +246,8 @@ pub struct Server {
     /// Extension name -> info mapping
     extensions: HashMap<String, ExtensionInfo>,
 
-    /// Font ID -> font info mapping
-    fonts: HashMap<u32, FontInfo>,
+    /// Open fonts and the font metrics cache
+    fonts: text::FontRegistry,
 
     /// Window properties: Window -> (Property Atom -> PropertyValue)
     properties: HashMap<Window, HashMap<Atom, PropertyValue>>,
@@ -376,7 +374,7 @@ impl Server {
             atom_ids: HashMap::new(),
             next_atom_id: 69, // Predefined atoms use 1-68
             extensions: HashMap::new(),
-            fonts: HashMap::new(),
+            fonts: text::FontRegistry::default(),
             properties: HashMap::new(),
             selections: HashMap::new(),
             resource_tracker: ResourceTracker::new(),
@@ -1799,74 +1797,232 @@ impl Server {
             .get_image(backend_drawable, x, y, width, height, plane_mask, format)
     }
 
-    /// Draw text
-    pub fn draw_text(
+    /// ImageText8/16: fill the text box with the GC background, then draw
+    /// the glyphs in the foreground. ImageText ignores the GC function and
+    /// fill style (Copy, Solid); plane mask and clip apply.
+    pub fn image_text(
         &mut self,
         drawable: Drawable,
         gc: GContext,
         x: i16,
         y: i16,
-        text: &str,
+        codes: &[u16],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
+        let mut backend_gc = match self.gcs.get(&gc) {
+            Some(gc) => gc.clone(),
             None => return Err("Invalid GC".into()),
         };
-
+        backend_gc.function = GCFunction::Copy;
+        backend_gc.fill_style = FillStyle::Solid;
         let backend_drawable = self.get_backend_drawable(drawable)?;
-
+        let text = text::codes_to_string(codes);
         self.backend
-            .draw_text(backend_drawable, backend_gc, x, y, text)?;
+            .draw_text(backend_drawable, &backend_gc, x, y, &text)?;
         self.backend.flush()?;
         Ok(())
     }
 
-    /// Open a font
+    /// PolyText8/16: draw each text item's glyphs (foreground only, through
+    /// the GC fill) after moving the pen by its delta, advancing by the
+    /// string width in the current font. Font-shift items change the GC
+    /// font for the following items and stay in the GC afterwards.
+    ///
+    /// Returns `Ok(Some(font))` if a font-shift item names an unknown font
+    /// (BadFont; the items before it were drawn).
+    pub fn poly_text(
+        &mut self,
+        drawable: Drawable,
+        gc: GContext,
+        x: i16,
+        y: i16,
+        items: &[text::TextItem],
+    ) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
+        if !self.gcs.contains_key(&gc) {
+            return Err("Invalid GC".into());
+        }
+        let backend_drawable = self.get_backend_drawable(drawable)?;
+        let mut pen = x as i32;
+        let mut bad_font = None;
+        for item in items {
+            match item {
+                text::TextItem::Font(font) => {
+                    if self.fonts.get(*font).is_none() {
+                        bad_font = Some(*font);
+                        break;
+                    }
+                    if let Some(g) = self.gcs.get_mut(&gc) {
+                        g.font = Some(*font);
+                    }
+                }
+                text::TextItem::Text { delta, chars } => {
+                    pen += *delta as i32;
+                    if chars.is_empty() {
+                        continue;
+                    }
+                    let metrics = self.gc_font_metrics(gc);
+                    let Ok(px) = i16::try_from(pen) else {
+                        break; // the rest is off any drawable
+                    };
+                    let text = text::codes_to_string(chars);
+                    let backend_gc = &self.gcs[&gc];
+                    self.backend
+                        .draw_poly_text(backend_drawable, backend_gc, px, y, &text)?;
+                    pen += metrics.text_width(chars);
+                }
+            }
+        }
+        self.backend.flush()?;
+        Ok(bad_font)
+    }
+
+    /// Metrics for font `name`, from the cache or the backend
+    fn load_font_metrics(&mut self, name: &str) -> Option<std::sync::Arc<FontMetrics>> {
+        if let Some(m) = self.fonts.cached(name) {
+            return Some(m);
+        }
+        match self.backend.query_font(name) {
+            Ok(Some(m)) => {
+                let m = std::sync::Arc::new(m);
+                self.fonts.cache(name, m.clone());
+                Some(m)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                log::debug!("Backend font query for {:?} failed: {}", name, e);
+                None
+            }
+        }
+    }
+
+    /// Metrics of the font text is drawn with when a GC has no (known)
+    /// font: the backend's `fixed`
+    pub fn default_font_metrics(&mut self) -> std::sync::Arc<FontMetrics> {
+        if let Some(m) = &self.fonts.default {
+            return m.clone();
+        }
+        let m = self
+            .load_font_metrics("fixed")
+            .unwrap_or_else(|| std::sync::Arc::new(fallback_font_metrics()));
+        self.fonts.default = Some(m.clone());
+        m
+    }
+
+    /// Metrics of the font of `gc` (the default font if it has none)
+    pub fn gc_font_metrics(&mut self, gc: GContext) -> std::sync::Arc<FontMetrics> {
+        let font = self.gcs.get(&gc).and_then(|g| g.font);
+        match font.and_then(|f| self.fonts.get_for_gc(f)) {
+            Some(info) => info.metrics.clone(),
+            None => self.default_font_metrics(),
+        }
+    }
+
+    /// Open a font. Fonts the backend does not know are drawn (and
+    /// measured) with its default font.
     pub fn open_font(&mut self, font_id: u32, font_name: &str) {
         log::debug!("Opening font: id=0x{:x}, name={}", font_id, font_name);
-
-        // Try to get real font metrics from the backend
-        let font_info = if let Ok(Some(metrics)) = self.backend.query_font_metrics(font_name) {
-            log::debug!(
-                "Got font metrics from backend: ascent={}, descent={}, char_width={}",
-                metrics.ascent,
-                metrics.descent,
-                metrics.char_width
-            );
+        let _ = self.backend.open_font(font_id, font_name);
+        let metrics = match self.load_font_metrics(font_name) {
+            Some(m) => m,
+            None => {
+                log::debug!(
+                    "Font {:?} unknown to the backend; using the default font",
+                    font_name
+                );
+                self.default_font_metrics()
+            }
+        };
+        self.fonts.insert(
+            font_id,
             FontInfo {
                 name: font_name.to_string(),
-                ascent: metrics.ascent,
-                descent: metrics.descent,
-                char_width: metrics.char_width as i16,
-                min_char: 0,
-                max_char: 255,
-            }
-        } else {
-            // Fall back to default metrics
-            FontInfo::new(font_name)
-        };
-
-        self.fonts.insert(font_id, font_info);
-        let _ = self.backend.open_font(font_id, font_name);
+                metrics,
+            },
+        );
     }
 
     /// Close a font
     pub fn close_font(&mut self, font_id: u32) {
         log::debug!("Closing font: id=0x{:x}", font_id);
-        self.fonts.remove(&font_id);
+        self.fonts.close(font_id);
         let _ = self.backend.close_font(font_id);
     }
 
-    /// Query font information
-    pub fn query_font(&self, font_id: u32) -> Option<&FontInfo> {
-        self.fonts.get(&font_id)
+    /// Metrics of a FONTABLE: an open font, or the font of a GC
+    pub fn query_font(&mut self, fontable: u32) -> Option<std::sync::Arc<FontMetrics>> {
+        if let Some(info) = self.fonts.get(fontable) {
+            return Some(info.metrics.clone());
+        }
+        let gc = GContext::new(fontable);
+        if self.gcs.contains_key(&gc) {
+            return Some(self.gc_font_metrics(gc));
+        }
+        None
     }
 
-    /// List fonts matching a pattern
-    /// Pattern uses X11 font pattern syntax: * matches any sequence, ? matches any char
-    pub fn list_fonts(&self, pattern: &str, max_names: u16) -> Vec<String> {
-        // Built-in fonts that we can report
-        let available_fonts = vec![
+    /// Use `metrics` for fonts named `name` (tests)
+    #[cfg(test)]
+    pub fn cache_font_metrics(&mut self, name: &str, metrics: FontMetrics) {
+        self.fonts.cache(name, std::sync::Arc::new(metrics));
+    }
+
+    /// Whether `font_id` is an open font
+    pub fn font_exists(&self, font_id: u32) -> bool {
+        self.fonts.get(font_id).is_some()
+    }
+
+    /// Font properties of `metrics` as (name atom, value) pairs, interning
+    /// the atom names
+    pub fn font_property_atoms(&mut self, metrics: &FontMetrics) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(metrics.properties.len());
+        for prop in &metrics.properties {
+            let Some(name) = self.intern_atom(&prop.name, false) else {
+                continue;
+            };
+            let value = match &prop.value {
+                crate::backend::FontPropValue::Card(v) => *v,
+                crate::backend::FontPropValue::Atom(a) => match self.intern_atom(a, false) {
+                    Some(atom) => atom.0,
+                    None => continue,
+                },
+            };
+            out.push((name.0, value));
+        }
+        out
+    }
+
+    /// Fonts matching `pattern` with their metrics (ListFontsWithInfo)
+    pub fn list_fonts_with_info(
+        &mut self,
+        pattern: &str,
+        max_names: u16,
+    ) -> Vec<(String, std::sync::Arc<FontMetrics>)> {
+        if let Ok(Some(fonts)) = self.backend.list_fonts_with_info(pattern, max_names) {
+            return fonts
+                .into_iter()
+                .map(|(name, m)| (name, std::sync::Arc::new(m)))
+                .collect();
+        }
+        let names = self.list_fonts(pattern, max_names);
+        names
+            .into_iter()
+            .map(|name| {
+                let metrics = self
+                    .load_font_metrics(&name)
+                    .unwrap_or_else(|| self.default_font_metrics());
+                (name, metrics)
+            })
+            .collect()
+    }
+
+    /// List fonts matching a pattern (X11 syntax: case-insensitive, `*`
+    /// matches any sequence, `?` any one character). Backends with their
+    /// own font catalogue (the X11 backend) answer; otherwise the built-in
+    /// names, which every backend maps to a native font, are matched.
+    pub fn list_fonts(&mut self, pattern: &str, max_names: u16) -> Vec<String> {
+        if let Ok(Some(names)) = self.backend.list_font_names(pattern, max_names) {
+            return names;
+        }
+        const BUILTIN_FONTS: &[&str] = &[
             "fixed",
             "6x10",
             "6x12",
@@ -1884,49 +2040,12 @@ impl Server {
             "-misc-fixed-bold-r-normal--13-120-75-75-c-80-iso8859-1",
             "-misc-fixed-bold-r-normal--15-140-75-75-c-90-iso8859-1",
         ];
-
-        // Convert X11 glob pattern to simple matching
-        let pattern_lower = pattern.to_lowercase();
-        let is_wildcard_all = pattern == "*";
-
-        let mut result: Vec<String> = available_fonts
-            .into_iter()
-            .filter(|font| {
-                if is_wildcard_all {
-                    true
-                } else {
-                    // Simple pattern matching: convert * to any sequence
-                    let font_lower = font.to_lowercase();
-                    if pattern_lower.contains('*') {
-                        // Split pattern by * and check each part
-                        let parts: Vec<&str> = pattern_lower.split('*').collect();
-                        let mut pos = 0;
-                        for (i, part) in parts.iter().enumerate() {
-                            if part.is_empty() {
-                                continue;
-                            }
-                            if let Some(found_pos) = font_lower[pos..].find(part) {
-                                // First part must match at start
-                                if i == 0 && found_pos != 0 {
-                                    return false;
-                                }
-                                pos += found_pos + part.len();
-                            } else {
-                                return false;
-                            }
-                        }
-                        true
-                    } else {
-                        font_lower.contains(&pattern_lower)
-                    }
-                }
-            })
+        BUILTIN_FONTS
+            .iter()
+            .filter(|font| text::font_pattern_matches(pattern, font))
+            .take(max_names as usize)
             .map(|s| s.to_string())
-            .collect();
-
-        // Limit to max_names
-        result.truncate(max_names as usize);
-        result
+            .collect()
     }
 
     /// Convert RGB values (0-65535 range) to a pixel value

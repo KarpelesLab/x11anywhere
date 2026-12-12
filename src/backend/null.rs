@@ -72,7 +72,7 @@ impl NullBackend {
         self
     }
 
-    /// Record reparent / border / cursor-visibility calls into `log`
+    /// Record reparent / border / cursor-visibility and text calls into `log`
     pub fn with_log(mut self, log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
         self.log = Some(log);
         self
@@ -218,11 +218,30 @@ impl Backend for NullBackend {
     fn draw_text(
         &mut self,
         _drawable: BackendDrawable,
-        _gc: &BackendGC,
-        _x: i16,
-        _y: i16,
-        _text: &str,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
     ) -> BackendResult<()> {
+        self.record(format!(
+            "image_text {} {} {:?} {:?} {:?}",
+            x, y, text, gc.font, gc.function
+        ));
+        Ok(())
+    }
+
+    fn draw_poly_text(
+        &mut self,
+        _drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.record(format!(
+            "poly_text {} {} {:?} {:?} {:?}",
+            x, y, text, gc.font, gc.function
+        ));
         Ok(())
     }
 

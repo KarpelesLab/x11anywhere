@@ -2008,7 +2008,7 @@ fn handle_query_font<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse QueryFont request: font(4)
+    // Parse QueryFont request: font(4) (a FONTABLE: font or GC)
     if data.len() < 4 {
         log::warn!("QueryFont request too short");
         return Ok(());
@@ -2016,83 +2016,82 @@ fn handle_query_font<S: Write>(
 
     let font_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     log::debug!("QueryFont: font=0x{:x}", font_id);
-
-    // Get the sequence number from header
     let sequence = u16::from_le_bytes([header[2], header[3]]);
 
-    let server = server.lock().unwrap();
-
-    // Get font info
-    let (ascent, descent, char_width) = if let Some(font_info) = server.query_font(font_id) {
-        (font_info.ascent, font_info.descent, font_info.char_width)
-    } else {
-        // Return default values if font not found
-        log::warn!("QueryFont: font 0x{:x} not found, using defaults", font_id);
-        (12, 4, 8)
+    let mut server = server.lock().unwrap();
+    let Some(metrics) = server.query_font(font_id) else {
+        return send_x_error(stream, BAD_FONT, sequence, font_id, 47);
     };
+    let props = server.font_property_atoms(&metrics);
+    drop(server);
 
-    // Encode and send reply
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
-    let reply =
-        encoder.encode_query_font_reply(sequence, ascent, descent, char_width, ascent + descent);
-
-    stream.write_all(&reply)?;
-
+    stream.write_all(&encoder.encode_query_font_reply(sequence, &metrics, &props))?;
     Ok(())
+}
+
+/// BadFont error code
+const BAD_FONT: u8 = 7;
+/// BadGC error code
+const BAD_GC: u8 = 13;
+
+/// QueryTextExtents reply for `codes` in a font with metrics `m`
+fn query_text_extents_reply(
+    sequence: u16,
+    m: &crate::backend::FontMetrics,
+    codes: &[u16],
+) -> [u8; 32] {
+    let ext = m.text_extents(codes);
+    // Reply: reply(1), draw_direction(1), sequence(2), length(4),
+    //        font_ascent(2), font_descent(2), overall_ascent(2), overall_descent(2),
+    //        overall_width(4), overall_left(4), overall_right(4)
+    let mut reply = [0u8; 32];
+    reply[0] = 1;
+    reply[1] = m.draw_direction;
+    reply[2..4].copy_from_slice(&sequence.to_le_bytes());
+    reply[8..10].copy_from_slice(&m.font_ascent.to_le_bytes());
+    reply[10..12].copy_from_slice(&m.font_descent.to_le_bytes());
+    reply[12..14].copy_from_slice(&ext.ascent.to_le_bytes());
+    reply[14..16].copy_from_slice(&ext.descent.to_le_bytes());
+    reply[16..20].copy_from_slice(&ext.width.to_le_bytes());
+    reply[20..24].copy_from_slice(&ext.left.to_le_bytes());
+    reply[24..28].copy_from_slice(&ext.right.to_le_bytes());
+    reply
 }
 
 fn handle_query_text_extents<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse QueryTextExtents request: font(4), string(n)
-    // Note: header[1] contains odd_length flag
+    // Parse QueryTextExtents request: odd-length(1) in header[1], font(4),
+    // string (CHAR2B, padded)
     if data.len() < 4 {
         log::warn!("QueryTextExtents request too short");
         return Ok(());
     }
 
     let font_or_gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let string_bytes = &data[4..];
-    // String is CHAR2B (2 bytes per character)
-    let string_len = string_bytes.len() / 2;
-
+    let odd = header[1] != 0;
+    let mut n = (data.len() - 4) / 2;
+    if odd {
+        n = n.saturating_sub(1);
+    }
+    let codes = crate::server::text::codes16(&data[4..4 + n * 2]);
+    let sequence = u16::from_le_bytes([header[2], header[3]]);
     log::debug!(
-        "QueryTextExtents: font=0x{:x}, string_len={}",
+        "QueryTextExtents: font=0x{:x}, {} chars",
         font_or_gc,
-        string_len
+        codes.len()
     );
 
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
-    // Return approximate text metrics (assuming 8-pixel wide monospace font)
-    let char_width = 8i16;
-    let ascent = 10i16;
-    let descent = 3i16;
-    let overall_width = (string_len as i32) * (char_width as i32);
-
-    // Reply: reply(1), draw_direction(1), sequence(2), length(4),
-    //        font_ascent(2), font_descent(2), overall_ascent(2), overall_descent(2),
-    //        overall_width(4), overall_left(4), overall_right(4)
-    let mut reply = vec![0u8; 32];
-    reply[0] = 1; // Reply
-    reply[1] = 0; // draw_direction = LeftToRight
-    reply[2..4].copy_from_slice(&sequence.to_le_bytes());
-    reply[4..8].copy_from_slice(&0u32.to_le_bytes()); // length = 0
-    reply[8..10].copy_from_slice(&ascent.to_le_bytes()); // font_ascent
-    reply[10..12].copy_from_slice(&descent.to_le_bytes()); // font_descent
-    reply[12..14].copy_from_slice(&ascent.to_le_bytes()); // overall_ascent
-    reply[14..16].copy_from_slice(&descent.to_le_bytes()); // overall_descent
-    reply[16..20].copy_from_slice(&overall_width.to_le_bytes()); // overall_width
-    reply[20..24].copy_from_slice(&0i32.to_le_bytes()); // overall_left
-    reply[24..28].copy_from_slice(&overall_width.to_le_bytes()); // overall_right
-
-    stream.write_all(&reply)?;
-
+    let metrics = server.lock().unwrap().query_font(font_or_gc);
+    let Some(metrics) = metrics else {
+        return send_x_error(stream, BAD_FONT, sequence, font_or_gc, 48);
+    };
+    stream.write_all(&query_text_extents_reply(sequence, &metrics, &codes))?;
     Ok(())
 }
 
@@ -2118,8 +2117,7 @@ fn handle_list_fonts<S: Write>(
     // Get the sequence number from header
     let sequence = u16::from_le_bytes([header[2], header[3]]);
 
-    let server = server.lock().unwrap();
-    let font_names = server.list_fonts(&pattern, max_names);
+    let font_names = server.lock().unwrap().list_fonts(&pattern, max_names);
 
     log::debug!("ListFonts: returning {} fonts", font_names.len());
 
@@ -2156,32 +2154,39 @@ fn handle_list_fonts_with_info<S: Write>(
         pattern
     );
 
-    // Get the sequence number from header
     let sequence = u16::from_le_bytes([header[2], header[3]]);
 
-    // Get matching fonts
-    let font_names = {
-        let server = server.lock().unwrap();
-        server.list_fonts(&pattern, max_names)
+    // Matching fonts with the metrics QueryFont would report for them
+    let fonts: Vec<_> = {
+        let mut server = server.lock().unwrap();
+        server
+            .list_fonts_with_info(&pattern, max_names)
+            .into_iter()
+            .map(|(name, metrics)| {
+                let props = server.font_property_atoms(&metrics);
+                (name, metrics, props)
+            })
+            .collect()
     };
 
-    log::debug!("ListFontsWithInfo: found {} fonts", font_names.len());
+    log::debug!("ListFontsWithInfo: found {} fonts", fonts.len());
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
 
-    // Send a reply for each matching font
-    for (idx, font_name) in font_names.iter().enumerate() {
-        let replies_remaining = font_names.len() - idx - 1;
+    for (idx, (name, metrics, props)) in fonts.iter().enumerate() {
+        let replies_remaining = (fonts.len() - idx - 1) as u32;
         let reply = encoder.encode_list_fonts_with_info_reply(
             sequence,
-            font_name,
-            replies_remaining as u32,
+            name,
+            metrics,
+            props,
+            replies_remaining,
         );
         stream.write_all(&reply)?;
     }
 
-    // Send final reply with name-len=0 to indicate end of list
+    // Final reply with name-len=0 ends the list
     let final_reply = encoder.encode_list_fonts_with_info_final_reply(sequence);
     stream.write_all(&final_reply)?;
 
@@ -2594,244 +2599,136 @@ fn handle_bell<S: Write>(
 }
 
 fn handle_image_text8<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ImageText8 request: drawable(4), gc(4), x(2), y(2), string(n)
-    if data.len() < 12 {
-        log::warn!("ImageText8 request too short");
-        return Ok(());
-    }
-
-    let string_len = header[1] as usize;
-    let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let gc = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let x = i16::from_le_bytes([data[8], data[9]]);
-    let y = i16::from_le_bytes([data[10], data[11]]);
-
-    let text_end = (12 + string_len).min(data.len());
-    let text = String::from_utf8_lossy(&data[12..text_end]).to_string();
-
-    log::debug!(
-        "ImageText8: drawable=0x{:x}, gc=0x{:x}, ({},{}), text={:?}",
-        drawable,
-        gc,
-        x,
-        y,
-        text
-    );
-
-    let mut server = server.lock().unwrap();
-    let resolved_drawable = server.resolve_drawable(drawable);
-    server.draw_text(
-        resolved_drawable,
-        crate::protocol::GContext::new(gc),
-        x,
-        y,
-        &text,
-    )?;
-
-    Ok(())
+    handle_image_text(stream, header, data, server, false)
 }
 
 fn handle_image_text16<S: Write>(
-    _stream: &mut S,
+    stream: &mut S,
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse ImageText16 request: drawable(4), gc(4), x(2), y(2), chars(n*2)
+    handle_image_text(stream, header, data, server, true)
+}
+
+/// ImageText8/16: drawable(4), gc(4), x(2), y(2), string; the string
+/// length (in characters) is in header[1]
+fn handle_image_text<S: Write>(
+    stream: &mut S,
+    header: &[u8],
+    data: &[u8],
+    server: &Arc<Mutex<Server>>,
+    wide: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if data.len() < 12 {
-        log::warn!("ImageText16 request too short");
+        log::warn!("ImageText request too short");
         return Ok(());
     }
 
-    let string_len = header[1] as usize;
+    let string_len = header[1] as usize * if wide { 2 } else { 1 };
     let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let gc = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     let x = i16::from_le_bytes([data[8], data[9]]);
     let y = i16::from_le_bytes([data[10], data[11]]);
-
-    // Parse 16-bit characters (CHAR2B format: byte1=high, byte2=low)
-    let char_data = &data[12..];
-    let mut text = String::new();
-    for i in (0..string_len * 2).step_by(2) {
-        if i + 1 < char_data.len() {
-            let high = char_data[i] as u16;
-            let low = char_data[i + 1] as u16;
-            let codepoint = (high << 8) | low;
-            if let Some(ch) = char::from_u32(codepoint as u32) {
-                text.push(ch);
-            }
-        }
-    }
+    let bytes = &data[12..(12 + string_len).min(data.len())];
+    let codes = if wide {
+        crate::server::text::codes16(bytes)
+    } else {
+        crate::server::text::codes8(bytes)
+    };
+    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let opcode = if wide { 77 } else { 76 };
 
     log::debug!(
-        "ImageText16: drawable=0x{:x}, gc=0x{:x}, ({},{}), text={:?}",
+        "ImageText{}: drawable=0x{:x}, gc=0x{:x}, ({},{}), {} chars",
+        if wide { 16 } else { 8 },
         drawable,
         gc,
         x,
         y,
-        text
+        codes.len()
     );
 
     let mut server = server.lock().unwrap();
+    let gc = crate::protocol::GContext::new(gc);
+    if server.get_gc(gc).is_none() {
+        return send_x_error(stream, BAD_GC, sequence, gc.id().get(), opcode);
+    }
+    if codes.is_empty() {
+        return Ok(());
+    }
     let resolved_drawable = server.resolve_drawable(drawable);
-    server.draw_text(
-        resolved_drawable,
-        crate::protocol::GContext::new(gc),
-        x,
-        y,
-        &text,
-    )?;
-
-    Ok(())
+    server.image_text(resolved_drawable, gc, x, y, &codes)
 }
 
 fn handle_poly_text8<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse PolyText8 request: drawable(4), gc(4), x(2), y(2), items(...)
-    if data.len() < 12 {
-        log::warn!("PolyText8 request too short");
-        return Ok(());
-    }
-
-    let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let gc = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let mut x = i16::from_le_bytes([data[8], data[9]]);
-    let y = i16::from_le_bytes([data[10], data[11]]);
-
-    // Parse text items (each item: len(1), delta(1), string(len))
-    // If len=255, it's a font-shift item (4 bytes total: 255, font(3))
-    let mut offset = 12;
-    let mut server = server.lock().unwrap();
-    let resolved_drawable = server.resolve_drawable(drawable);
-
-    while offset < data.len() {
-        let len = data[offset] as usize;
-        if len == 0 {
-            break; // End of items
-        }
-        if len == 255 {
-            // Font-shift item - skip for now
-            offset += 4;
-            continue;
-        }
-        if offset + 2 + len > data.len() {
-            break;
-        }
-
-        let delta = data[offset + 1] as i16;
-        x += delta;
-
-        let text = String::from_utf8_lossy(&data[offset + 2..offset + 2 + len]).to_string();
-
-        log::debug!(
-            "PolyText8 item: drawable=0x{:x}, gc=0x{:x}, ({},{}), text={:?}",
-            drawable,
-            gc,
-            x,
-            y,
-            text
-        );
-
-        server.draw_text(
-            resolved_drawable,
-            crate::protocol::GContext::new(gc),
-            x,
-            y,
-            &text,
-        )?;
-
-        // Advance x by approximate text width (crude estimate)
-        x += (len * 8) as i16;
-        offset += 2 + len;
-    }
-
-    Ok(())
+    handle_poly_text(stream, header, data, server, false)
 }
 
 fn handle_poly_text16<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse PolyText16 request: drawable(4), gc(4), x(2), y(2), items(...)
+    handle_poly_text(stream, header, data, server, true)
+}
+
+/// PolyText8/16: drawable(4), gc(4), x(2), y(2), items (text elements
+/// with a delta, and font shifts)
+fn handle_poly_text<S: Write>(
+    stream: &mut S,
+    header: &[u8],
+    data: &[u8],
+    server: &Arc<Mutex<Server>>,
+    wide: bool,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     if data.len() < 12 {
-        log::warn!("PolyText16 request too short");
+        log::warn!("PolyText request too short");
         return Ok(());
     }
 
     let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let gc = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let mut x = i16::from_le_bytes([data[8], data[9]]);
+    let x = i16::from_le_bytes([data[8], data[9]]);
     let y = i16::from_le_bytes([data[10], data[11]]);
+    let items = crate::server::text::parse_text_items(&data[12..], wide);
+    let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let opcode = if wide { 75 } else { 74 };
 
-    // Parse text items (each item: len(1), delta(1), chars(len*2))
-    let mut offset = 12;
+    log::debug!(
+        "PolyText{}: drawable=0x{:x}, gc=0x{:x}, ({},{}), {} items",
+        if wide { 16 } else { 8 },
+        drawable,
+        gc,
+        x,
+        y,
+        items.len()
+    );
+
     let mut server = server.lock().unwrap();
-    let resolved_drawable = server.resolve_drawable(drawable);
-
-    while offset < data.len() {
-        let len = data[offset] as usize;
-        if len == 0 {
-            break; // End of items
-        }
-        if len == 255 {
-            // Font-shift item - skip for now
-            offset += 4;
-            continue;
-        }
-        if offset + 2 + len * 2 > data.len() {
-            break;
-        }
-
-        let delta = data[offset + 1] as i16;
-        x += delta;
-
-        // Parse 16-bit characters
-        let char_data = &data[offset + 2..offset + 2 + len * 2];
-        let mut text = String::new();
-        for i in (0..len * 2).step_by(2) {
-            if i + 1 < char_data.len() {
-                let high = char_data[i] as u16;
-                let low = char_data[i + 1] as u16;
-                let codepoint = (high << 8) | low;
-                if let Some(ch) = char::from_u32(codepoint as u32) {
-                    text.push(ch);
-                }
-            }
-        }
-
-        log::debug!(
-            "PolyText16 item: drawable=0x{:x}, gc=0x{:x}, ({},{}), text={:?}",
-            drawable,
-            gc,
-            x,
-            y,
-            text
-        );
-
-        server.draw_text(
-            resolved_drawable,
-            crate::protocol::GContext::new(gc),
-            x,
-            y,
-            &text,
-        )?;
-
-        // Advance x by approximate text width
-        x += (len * 8) as i16;
-        offset += 2 + len * 2;
+    let gc = crate::protocol::GContext::new(gc);
+    if server.get_gc(gc).is_none() {
+        return send_x_error(stream, BAD_GC, sequence, gc.id().get(), opcode);
     }
-
+    if items.is_empty() {
+        return Ok(());
+    }
+    let resolved_drawable = server.resolve_drawable(drawable);
+    if let Some(font) = server.poly_text(resolved_drawable, gc, x, y, &items)? {
+        drop(server);
+        return send_x_error(stream, BAD_FONT, sequence, font, opcode);
+    }
     Ok(())
 }
 
@@ -5827,5 +5724,155 @@ mod fd_passing_tests {
         (&ours).write_all(&request(shm, 6, &af)).unwrap();
         let e = packet(&ours, &mut fds);
         assert_eq!((e[0], e[1], e[10]), (0, 8, shm));
+    }
+}
+
+#[cfg(test)]
+mod text_request_tests {
+    use super::*;
+    use crate::backend::{CharInfo, FontMetrics};
+    use crate::protocol::{Drawable, GContext, Pixmap};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    fn test_server() -> (Arc<Mutex<Server>>, Log) {
+        let log: Log = Arc::new(Mutex::new(Vec::new()));
+        let backend = Box::new(crate::backend::null::NullBackend::new().with_log(log.clone()));
+        let server = Arc::new(Mutex::new(Server::new(backend).unwrap()));
+        {
+            let mut s = server.lock().unwrap();
+            // "narrow": 0x41 'A' 5 wide, 0x42 'B' 7 wide; "wide": all 10 wide
+            s.cache_font_metrics(
+                "narrow",
+                FontMetrics::from_char_infos(
+                    (0, 0),
+                    (0x41, 0x42),
+                    0x41,
+                    9,
+                    2,
+                    Vec::new(),
+                    vec![CharInfo::new(0, 4, 5, 9, 0), CharInfo::new(-1, 7, 7, 8, 2)],
+                ),
+            );
+            s.cache_font_metrics(
+                "wide",
+                FontMetrics::uniform(0, 255, CharInfo::new(0, 10, 10, 12, 3), 12, 3),
+            );
+            s.open_font(0x10, "narrow");
+            s.open_font(0x11, "wide");
+            s.create_pixmap(0x500, 64, 64, 24).unwrap();
+            s.create_gc(
+                GContext::new(0x100),
+                Drawable::Pixmap(Pixmap::new(0x500)),
+                &[],
+            )
+            .unwrap();
+            // GC font = narrow, function = Xor
+            s.change_gc(
+                GContext::new(0x100),
+                &[
+                    (crate::backend::gc_mask::FONT, 0x10),
+                    (crate::backend::gc_mask::FUNCTION, 6),
+                ],
+            )
+            .unwrap();
+        }
+        log.lock().unwrap().clear();
+        (server, log)
+    }
+
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn poly_text8_items_and_font_shift() {
+        let (server, log) = test_server();
+        let mut req = words(&[0x500, 0x100]);
+        req.extend_from_slice(&10i16.to_le_bytes());
+        req.extend_from_slice(&20i16.to_le_bytes());
+        // "AB" delta 0; font shift to "wide"; "A" delta -3; delta-only item
+        req.extend_from_slice(&[2, 0, b'A', b'B', 255, 0, 0, 0, 0x11, 1, 0xfd, b'A']);
+        req.extend_from_slice(&[0, 4]);
+        let mut out = Vec::new();
+        handle_poly_text8(&mut out, &[74, 0, 1, 0], &req, &server).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                "poly_text 10 20 \"AB\" Some(16) Xor".to_string(),
+                // 10 + 5 + 7 - 3
+                "poly_text 19 20 \"A\" Some(17) Xor".to_string(),
+            ]
+        );
+        // The font change persists in the GC
+        let s = server.lock().unwrap();
+        assert_eq!(s.get_gc(GContext::new(0x100)).unwrap().font, Some(0x11));
+    }
+
+    #[test]
+    fn poly_text_bad_font_stops() {
+        let (server, log) = test_server();
+        let mut req = words(&[0x500, 0x100]);
+        req.extend_from_slice(&[0, 0, 0, 0]);
+        req.extend_from_slice(&[1, 0, 0, 0x41, 255, 0, 0, 0x0b, 0xad, 1, 0, 0, 0x41]);
+        let mut out = Vec::new();
+        handle_poly_text16(&mut out, &[75, 0, 7, 0], &req, &server).unwrap();
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert_eq!(out.len(), 32);
+        assert_eq!((out[0], out[1]), (0, BAD_FONT));
+        assert_eq!(u32::from_le_bytes([out[4], out[5], out[6], out[7]]), 0xbad);
+        assert_eq!(out[10], 75);
+    }
+
+    #[test]
+    fn image_text_uses_copy_and_latin1() {
+        let (server, log) = test_server();
+        let mut req = words(&[0x500, 0x100]);
+        req.extend_from_slice(&[1, 0, 2, 0]);
+        req.extend_from_slice(&[0xe9, b'x', 0, 0]);
+        let mut out = Vec::new();
+        handle_image_text8(&mut out, &[76, 2, 1, 0], &req, &server).unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["image_text 1 2 \"\u{e9}x\" Some(16) Copy".to_string()]
+        );
+        // The GC itself keeps its function
+        let s = server.lock().unwrap();
+        assert_eq!(
+            s.get_gc(GContext::new(0x100)).unwrap().function,
+            crate::protocol::GCFunction::Xor
+        );
+    }
+
+    #[test]
+    fn query_text_extents_and_font() {
+        let (server, _) = test_server();
+        let mut out = Vec::new();
+        // "BA" + odd-length padding, queried through the GC
+        let mut req = words(&[0x100]);
+        req.extend_from_slice(&[0, 0x42, 0, 0x41, 0, 0x43, 0, 0]);
+        handle_query_text_extents(&mut out, &[48, 1, 5, 0], &req, &server).unwrap();
+        assert_eq!(out.len(), 32);
+        let i32_at = |o: usize| i32::from_le_bytes([out[o], out[o + 1], out[o + 2], out[o + 3]]);
+        let i16_at = |o: usize| i16::from_le_bytes([out[o], out[o + 1]]);
+        // B(7) + A(5) + C->default A(5)
+        assert_eq!(i32_at(16), 17);
+        assert_eq!(i32_at(20), -1); // B's lsb
+        assert_eq!(i32_at(24), 12 + 4); // last A: 12 + rsb 4
+        assert_eq!((i16_at(8), i16_at(10)), (9, 2));
+        assert_eq!((i16_at(12), i16_at(14)), (9, 2));
+
+        // QueryFont on the font: 2 char infos
+        out.clear();
+        handle_query_font(&mut out, &[47, 0, 6, 0], &words(&[0x10]), &server).unwrap();
+        let len = u32::from_le_bytes([out[4], out[5], out[6], out[7]]) as usize;
+        assert_eq!(out.len(), 32 + len * 4);
+        assert_eq!(u32::from_le_bytes([out[56], out[57], out[58], out[59]]), 2);
+
+        // Unknown fontable -> BadFont
+        out.clear();
+        handle_query_font(&mut out, &[47, 0, 7, 0], &words(&[0x999]), &server).unwrap();
+        assert_eq!((out[0], out[1]), (0, BAD_FONT));
     }
 }

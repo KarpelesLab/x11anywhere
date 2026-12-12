@@ -308,64 +308,65 @@ impl ProtocolEncoder {
         buffer
     }
 
-    /// Encode QueryFont reply
+    fn write_char_info(&self, out: &mut [u8], c: &crate::backend::CharInfo) {
+        out[0..2].copy_from_slice(&self.write_i16(c.left_side_bearing));
+        out[2..4].copy_from_slice(&self.write_i16(c.right_side_bearing));
+        out[4..6].copy_from_slice(&self.write_i16(c.character_width));
+        out[6..8].copy_from_slice(&self.write_i16(c.ascent));
+        out[8..10].copy_from_slice(&self.write_i16(c.descent));
+        out[10..12].copy_from_slice(&self.write_u16(c.attributes));
+    }
+
+    /// Bytes 8..56 shared by the QueryFont and ListFontsWithInfo replies
+    /// (bounds, character range, properties count, directions, ascent and
+    /// descent), plus the FONTPROP list that follows byte 60
+    fn write_font_info(
+        &self,
+        buffer: &mut [u8],
+        m: &crate::backend::FontMetrics,
+        props: &[(u32, u32)],
+    ) {
+        self.write_char_info(&mut buffer[8..20], &m.min_bounds);
+        self.write_char_info(&mut buffer[24..36], &m.max_bounds);
+        buffer[40..42].copy_from_slice(&self.write_u16(m.min_char_or_byte2));
+        buffer[42..44].copy_from_slice(&self.write_u16(m.max_char_or_byte2));
+        buffer[44..46].copy_from_slice(&self.write_u16(m.default_char));
+        buffer[46..48].copy_from_slice(&self.write_u16(props.len() as u16));
+        buffer[48] = m.draw_direction;
+        buffer[49] = m.min_byte1;
+        buffer[50] = m.max_byte1;
+        buffer[51] = m.all_chars_exist as u8;
+        buffer[52..54].copy_from_slice(&self.write_i16(m.font_ascent));
+        buffer[54..56].copy_from_slice(&self.write_i16(m.font_descent));
+        for (i, &(name, value)) in props.iter().enumerate() {
+            let o = 60 + i * 8;
+            buffer[o..o + 4].copy_from_slice(&self.write_u32(name));
+            buffer[o + 4..o + 8].copy_from_slice(&self.write_u32(value));
+        }
+    }
+
+    /// Encode a QueryFont reply: font info, `props` (name atom, value)
+    /// and the per-character metrics of `m`
     pub fn encode_query_font_reply(
         &self,
         sequence: u16,
-        font_ascent: i16,
-        font_descent: i16,
-        char_width: i16,
-        _char_height: i16,
+        m: &crate::backend::FontMetrics,
+        props: &[(u32, u32)],
     ) -> Vec<u8> {
-        // X11 QueryFont reply structure (60 bytes for n=0 properties, m=0 char infos):
-        // bytes 0-7:   reply header (type, unused, sequence, length)
-        // bytes 8-19:  min_bounds CHARINFO (12 bytes)
-        // bytes 20-23: unused (4 bytes)
-        // bytes 24-35: max_bounds CHARINFO (12 bytes)
-        // bytes 36-39: unused (4 bytes)
-        // bytes 40-59: font info (20 bytes)
-        // reply_length = (60 - 32) / 4 = 7
-        let mut buffer = vec![0u8; 60];
-
-        // CHARINFO for min_bounds (all zeros for simplicity)
-        let min_bounds = [0u8; 12];
-
-        // CHARINFO for max_bounds
-        let mut max_bounds = [0u8; 12];
-        max_bounds[0..2].copy_from_slice(&self.write_i16(0)); // left_side_bearing
-        max_bounds[2..4].copy_from_slice(&self.write_i16(char_width)); // right_side_bearing
-        max_bounds[4..6].copy_from_slice(&self.write_i16(char_width)); // character_width
-        max_bounds[6..8].copy_from_slice(&self.write_i16(font_ascent)); // ascent
-        max_bounds[8..10].copy_from_slice(&self.write_i16(font_descent)); // descent
-        max_bounds[10..12].copy_from_slice(&self.write_u16(0)); // attributes
-
-        // Reply header
+        // 60 fixed bytes, 8 per FONTPROP, 12 per CHARINFO
+        let props = &props[..props.len().min(u16::MAX as usize)];
+        let n_infos = m.char_infos.len();
+        let total = 60 + props.len() * 8 + n_infos * 12;
+        let mut buffer = vec![0u8; total];
         buffer[0] = 1; // Reply
-                       // buffer[1] = unused (already 0)
         buffer[2..4].copy_from_slice(&self.write_u16(sequence));
-        buffer[4..8].copy_from_slice(&self.write_u32(7)); // reply_length = 7 for n=0, m=0
-
-        // min_bounds at bytes 8-19
-        buffer[8..20].copy_from_slice(&min_bounds);
-        // bytes 20-23 unused (already 0)
-
-        // max_bounds at bytes 24-35
-        buffer[24..36].copy_from_slice(&max_bounds);
-        // bytes 36-39 unused (already 0)
-
-        // Font info at bytes 40-59
-        buffer[40..42].copy_from_slice(&self.write_u16(0)); // min_char_or_byte2
-        buffer[42..44].copy_from_slice(&self.write_u16(255)); // max_char_or_byte2
-        buffer[44..46].copy_from_slice(&self.write_u16(0)); // default_char
-        buffer[46..48].copy_from_slice(&self.write_u16(0)); // n_font_props
-        buffer[48] = 0; // draw_direction (LeftToRight)
-        buffer[49] = 0; // min_byte1
-        buffer[50] = 0; // max_byte1
-        buffer[51] = 1; // all_chars_exist
-        buffer[52..54].copy_from_slice(&self.write_i16(font_ascent)); // font_ascent
-        buffer[54..56].copy_from_slice(&self.write_i16(font_descent)); // font_descent
-        buffer[56..60].copy_from_slice(&self.write_u32(0)); // n_char_infos (m)
-
+        buffer[4..8].copy_from_slice(&self.write_u32(((total - 32) / 4) as u32));
+        self.write_font_info(&mut buffer, m, props);
+        buffer[56..60].copy_from_slice(&self.write_u32(n_infos as u32));
+        let base = 60 + props.len() * 8;
+        for (i, c) in m.char_infos.iter().enumerate() {
+            self.write_char_info(&mut buffer[base + i * 12..base + i * 12 + 12], c);
+        }
         buffer
     }
 
@@ -409,69 +410,30 @@ impl ProtocolEncoder {
         buffer
     }
 
-    /// Encode ListFontsWithInfo reply for a single font
-    /// The X11 protocol sends one reply per matching font, each with font metrics
+    /// Encode one ListFontsWithInfo reply: the font info of `m` (no
+    /// per-character metrics), `props` and the font name
     pub fn encode_list_fonts_with_info_reply(
         &self,
         sequence: u16,
         font_name: &str,
+        m: &crate::backend::FontMetrics,
+        props: &[(u32, u32)],
         replies_hint: u32,
     ) -> Vec<u8> {
+        let props = &props[..props.len().min(u16::MAX as usize)];
         let name_bytes = font_name.as_bytes();
-        let name_len = name_bytes.len().min(255) as u8;
-
-        // Calculate reply length: 7 (base 60 bytes - 32 header = 28 / 4) + name padding
-        let name_padded_len = (name_len as usize + 3) & !3; // Round up to 4
-        let reply_length = 7 + (name_padded_len / 4);
-
-        let mut buffer = vec![0u8; 60 + name_padded_len];
-
-        // Header
+        let name_len = name_bytes.len().min(255);
+        let name_padded_len = (name_len + 3) & !3;
+        let name_at = 60 + props.len() * 8;
+        let total = name_at + name_padded_len;
+        let mut buffer = vec![0u8; total];
         buffer[0] = 1; // Reply
-        buffer[1] = name_len; // name-len in byte 1
+        buffer[1] = name_len as u8;
         buffer[2..4].copy_from_slice(&self.write_u16(sequence));
-        buffer[4..8].copy_from_slice(&self.write_u32(reply_length as u32));
-
-        // min-bounds CHARINFO (12 bytes) at offset 8
-        // left-side-bearing, right-side-bearing, character-width, ascent, descent, attributes
-        buffer[8..10].copy_from_slice(&self.write_i16(0)); // left-side-bearing
-        buffer[10..12].copy_from_slice(&self.write_i16(8)); // right-side-bearing
-        buffer[12..14].copy_from_slice(&self.write_i16(8)); // character-width
-        buffer[14..16].copy_from_slice(&self.write_i16(10)); // ascent
-        buffer[16..18].copy_from_slice(&self.write_i16(2)); // descent
-        buffer[18..20].copy_from_slice(&self.write_u16(0)); // attributes
-
-        // unused 4 bytes at offset 20
-        // (already zeroed)
-
-        // max-bounds CHARINFO (12 bytes) at offset 24
-        buffer[24..26].copy_from_slice(&self.write_i16(0)); // left-side-bearing
-        buffer[26..28].copy_from_slice(&self.write_i16(8)); // right-side-bearing
-        buffer[28..30].copy_from_slice(&self.write_i16(8)); // character-width
-        buffer[30..32].copy_from_slice(&self.write_i16(10)); // ascent
-        buffer[32..34].copy_from_slice(&self.write_i16(2)); // descent
-        buffer[34..36].copy_from_slice(&self.write_u16(0)); // attributes
-
-        // unused 4 bytes at offset 36
-        // (already zeroed)
-
-        // Font metrics at offset 40
-        buffer[40..42].copy_from_slice(&self.write_u16(0)); // min-char-or-byte2
-        buffer[42..44].copy_from_slice(&self.write_u16(255)); // max-char-or-byte2
-        buffer[44..46].copy_from_slice(&self.write_u16(0)); // default-char
-        buffer[46..48].copy_from_slice(&self.write_u16(0)); // n-properties
-        buffer[48] = 0; // draw-direction (LeftToRight)
-        buffer[49] = 0; // min-byte1
-        buffer[50] = 0; // max-byte1
-        buffer[51] = 0; // all-chars-exist
-        buffer[52..54].copy_from_slice(&self.write_i16(10)); // font-ascent
-        buffer[54..56].copy_from_slice(&self.write_i16(2)); // font-descent
-        buffer[56..60].copy_from_slice(&self.write_u32(replies_hint)); // replies-hint
-
-        // Font name at offset 60
-        buffer[60..60 + name_len as usize].copy_from_slice(&name_bytes[..name_len as usize]);
-        // Rest is padding (already zeroed)
-
+        buffer[4..8].copy_from_slice(&self.write_u32(((total - 32) / 4) as u32));
+        self.write_font_info(&mut buffer, m, props);
+        buffer[56..60].copy_from_slice(&self.write_u32(replies_hint));
+        buffer[name_at..name_at + name_len].copy_from_slice(&name_bytes[..name_len]);
         buffer
     }
 
@@ -691,5 +653,68 @@ impl ProtocolEncoder {
         // bytes 13-31 unused
 
         buffer
+    }
+}
+
+#[cfg(test)]
+mod font_reply_tests {
+    use super::*;
+    use crate::backend::{CharInfo, FontMetrics};
+
+    fn metrics() -> FontMetrics {
+        FontMetrics::from_char_infos(
+            (0, 0),
+            (0x20, 0x22),
+            0x20,
+            11,
+            2,
+            Vec::new(),
+            vec![
+                CharInfo::new(0, 0, 5, 0, 0),
+                CharInfo::new(1, 4, 5, 9, 0),
+                CharInfo::new(0, 9, 10, 11, 2),
+            ],
+        )
+    }
+
+    #[test]
+    fn query_font_reply_layout() {
+        let enc = ProtocolEncoder::new(ByteOrder::LSBFirst);
+        let m = metrics();
+        let props = [(18u32, 100u32), (200, 7)];
+        let r = enc.encode_query_font_reply(9, &m, &props);
+        assert_eq!(r.len(), 60 + 2 * 8 + 3 * 12);
+        assert_eq!(r[0], 1);
+        assert_eq!(u16::from_le_bytes([r[2], r[3]]), 9);
+        let len = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
+        assert_eq!(32 + len * 4, r.len());
+        assert_eq!(CharInfo::decode(&r[8..20]), m.min_bounds);
+        assert_eq!(CharInfo::decode(&r[24..36]), m.max_bounds);
+        assert_eq!(u16::from_le_bytes([r[40], r[41]]), 0x20);
+        assert_eq!(u16::from_le_bytes([r[42], r[43]]), 0x22);
+        assert_eq!(u16::from_le_bytes([r[44], r[45]]), 0x20);
+        assert_eq!(u16::from_le_bytes([r[46], r[47]]), 2);
+        assert_eq!((r[48], r[49], r[50], r[51]), (0, 0, 0, 1));
+        assert_eq!(i16::from_le_bytes([r[52], r[53]]), 11);
+        assert_eq!(i16::from_le_bytes([r[54], r[55]]), 2);
+        assert_eq!(u32::from_le_bytes([r[56], r[57], r[58], r[59]]), 3);
+        assert_eq!(u32::from_le_bytes([r[68], r[69], r[70], r[71]]), 200);
+        assert_eq!(u32::from_le_bytes([r[72], r[73], r[74], r[75]]), 7);
+        assert_eq!(CharInfo::decode(&r[76 + 12..76 + 24]), m.char_infos[1]);
+    }
+
+    #[test]
+    fn list_fonts_with_info_reply_layout() {
+        let enc = ProtocolEncoder::new(ByteOrder::LSBFirst);
+        let m = metrics();
+        let r = enc.encode_list_fonts_with_info_reply(3, "fixed", &m, &[(18, 1)], 4);
+        assert_eq!(r.len(), 60 + 8 + 8);
+        assert_eq!(r[1], 5);
+        let len = u32::from_le_bytes([r[4], r[5], r[6], r[7]]) as usize;
+        assert_eq!(32 + len * 4, r.len());
+        assert_eq!(CharInfo::decode(&r[24..36]), m.max_bounds);
+        assert_eq!(u16::from_le_bytes([r[46], r[47]]), 1);
+        assert_eq!(u32::from_le_bytes([r[56], r[57], r[58], r[59]]), 4);
+        assert_eq!(&r[68..73], b"fixed");
     }
 }

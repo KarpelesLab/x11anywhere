@@ -26,6 +26,10 @@ pub mod x11;
 // Software rasterizer used by backends without a native drawing API
 pub mod softraster;
 
+// X11 font metrics (QueryFont data) shared by the server and backends
+pub mod fontmetrics;
+pub use fontmetrics::{CharInfo, FontMetrics, FontProp, FontPropValue};
+
 // X11 font name (XLFD/alias) parsing for backends with native fonts
 pub mod xlfd;
 

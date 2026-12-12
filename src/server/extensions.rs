@@ -466,15 +466,18 @@ fn points_bbox(pts: &[(i32, i32)], margin: i32) -> Region {
 /// (ascent, descent, character width) of a font for damage bounds: the
 /// opened font's metrics, else the server's default font estimate
 fn font_extents(server: &Server, font: Option<u32>) -> (i32, i32, i32) {
-    let default = super::FontInfo::new("");
-    let f = font
-        .and_then(|id| server.fonts.get(&id))
-        .unwrap_or(&default);
-    (
-        f.ascent.max(1) as i32,
-        f.descent.max(0) as i32,
-        f.char_width.max(1) as i32,
-    )
+    match font.and_then(|id| server.fonts.get(id)) {
+        Some(f) => {
+            let m = &f.metrics;
+            (
+                (m.font_ascent.max(m.max_bounds.ascent) as i32).max(1),
+                (m.font_descent.max(m.max_bounds.descent) as i32).max(0),
+                (m.max_bounds.character_width as i32).max(1),
+            )
+        }
+        // Default "fixed" estimate when the font is unknown
+        None => (12, 4, 8),
+    }
 }
 
 /// Damage of a PolyText8/16 or ImageText8/16 request: one box per string,

@@ -3,6 +3,7 @@
 //! This module defines the trait that all display backends must implement.
 //! Backends translate X11 operations to native window system operations.
 
+use super::fontmetrics::{CharInfo, FontDescription, FontMetrics};
 use super::keymap::KeyboardLayout;
 use crate::protocol::*;
 use std::error::Error;
@@ -1022,7 +1023,12 @@ pub trait Backend: Send {
         points: &[Point],
     ) -> BackendResult<()>;
 
-    /// Draw text
+    /// Draw text with X11 ImageText semantics: the box from the baseline
+    /// origin `(x, y)` up by the font ascent, down by its descent and as
+    /// wide as the text advance is filled with the GC background, then the
+    /// glyphs are drawn in the foreground with the GC font. The server
+    /// passes a GC with function Copy and fill style Solid (ImageText
+    /// ignores both); plane mask and clip apply.
     fn draw_text(
         &mut self,
         drawable: BackendDrawable,
@@ -1031,6 +1037,23 @@ pub trait Backend: Send {
         y: i16,
         text: &str,
     ) -> BackendResult<()>;
+
+    /// Draw text with X11 PolyText semantics: only the glyph foreground is
+    /// drawn (baseline origin `(x, y)`, GC font), through the GC function,
+    /// plane mask, fill style and clip; the background is left untouched.
+    ///
+    /// The default falls back to [`Backend::draw_text`] (which also fills
+    /// the background box).
+    fn draw_poly_text(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        text: &str,
+    ) -> BackendResult<()> {
+        self.draw_text(drawable, gc, x, y, text)
+    }
 
     /// Draw arcs (elliptical arcs)
     fn draw_arcs(
@@ -1378,6 +1401,71 @@ pub trait Backend: Send {
         // Default implementation returns None
         // Backends can override to query real font metrics from the system
         Ok(None)
+    }
+
+    /// Names of the fonts matching X11 pattern `pattern` (at most
+    /// `max_names`), for backends with their own font catalogue whose
+    /// names can be opened as is. `None` (the default) makes the server
+    /// match its built-in font names, which every backend maps to a
+    /// native font.
+    fn list_font_names(
+        &mut self,
+        _pattern: &str,
+        _max_names: u16,
+    ) -> BackendResult<Option<Vec<String>>> {
+        Ok(None)
+    }
+
+    /// Fonts matching `pattern` with their font info (bounds, properties;
+    /// per-character metrics may be left out), for backends with their own
+    /// font catalogue. `None` (the default) makes the server list names
+    /// with [`Backend::list_font_names`] / its built-in names and use
+    /// [`Backend::query_font`] for each.
+    fn list_fonts_with_info(
+        &mut self,
+        _pattern: &str,
+        _max_names: u16,
+    ) -> BackendResult<Option<Vec<(String, FontMetrics)>>> {
+        Ok(None)
+    }
+
+    /// Complete X11 metrics (QueryFont data: per-character metrics, bounds,
+    /// properties) of the font `font_name` renders with on this backend,
+    /// or `None` if the backend has no such font.
+    ///
+    /// The default builds uniform metrics (every character as wide as
+    /// `char_width`) from [`Backend::query_font_metrics`].
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        let Some(info) = self.query_font_metrics(font_name)? else {
+            return Ok(None);
+        };
+        // Proportional fonts without a reported width: about half the height
+        let width = if info.char_width > 0 {
+            info.char_width as i16
+        } else {
+            ((info.ascent.max(0) + info.descent.max(0)) / 2).max(1)
+        };
+        let mut metrics = FontMetrics::uniform(
+            0,
+            255,
+            CharInfo::new(0, width, width, info.ascent, info.descent),
+            info.ascent,
+            info.descent,
+        );
+        let description = FontDescription {
+            foundry: "misc",
+            family: &info.family,
+            weight: &info.weight,
+            slant: &info.slant,
+            pixel_size: (info.ascent.max(0) + info.descent.max(0)) as u32,
+            resolution: 75,
+            spacing: if info.char_width > 0 { 'm' } else { 'p' },
+            average_width: width as u32,
+            registry: &info.registry,
+            encoding: &info.encoding,
+        };
+        metrics.properties = description.properties(info.ascent, info.descent);
+        Ok(Some(metrics))
     }
 
     /// Called when a client opens font `font_id` (its X11 XID) by `name`.
