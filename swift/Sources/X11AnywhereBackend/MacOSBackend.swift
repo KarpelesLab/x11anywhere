@@ -484,6 +484,7 @@ class MacOSBackendImpl {
     var pixmapSizes: [Int: (Int, Int)] = [:]  // Pixmap dimensions for coordinate conversion
     var cursors: [Int: NSCursor] = [:]
     var windowCursors: [Int: NSCursor] = [:]  // Per-window cursor
+    var gc = X11GCState()  // GC for the next drawing operation (set via macos_backend_set_gc)
     var nextId: Int = 1
     var screenWidth: Int = 1920  // Default fallback
     var screenHeight: Int = 1080 // Default fallback
@@ -911,7 +912,508 @@ public func macos_backend_free_pixmap(_ handle: BackendHandle, pixmapId: Int32) 
     return BackendResult.success.rawValue
 }
 
-// Drawing operations using CGContext
+// MARK: - X11 Graphics Context
+
+/// Number of Int32 values in the packed GC passed to macos_backend_set_gc.
+/// Layout (must match `MacOSBackend::set_gc` in src/backend/macos.rs):
+///  0 function (X11 GXxxx code 0-15)   1 plane mask (bit pattern)
+///  2 foreground (0xRRGGBB)            3 background (0xRRGGBB)
+///  4 line width                       5 line style (0 Solid, 1 OnOffDash, 2 DoubleDash)
+///  6 cap style (0 NotLast, 1 Butt, 2 Round, 3 Projecting)
+///  7 join style (0 Miter, 1 Round, 2 Bevel)
+///  8 fill style (0 Solid, 1 Tiled, 2 Stippled, 3 OpaqueStippled)
+///  9 fill rule (0 EvenOdd, 1 Winding) 10 arc mode (0 Chord, 1 PieSlice)
+/// 11 tile pixmap id (0 = none)        12 stipple pixmap id (0 = none)
+/// 13 tile/stipple x origin            14 tile/stipple y origin
+/// 15 clip x origin                    16 clip y origin
+/// 17 clip mask pixmap id (0 = none)   18 clip rectangles present (0/1)
+/// 19 dash offset
+/// Origins and clip rectangles are already in drawable (buffer) coordinates.
+let kX11GCValueCount = 20
+
+struct X11GCState {
+    var function: Int32 = 3
+    var planeMask: UInt32 = 0xffff_ffff
+    var foreground: UInt32 = 0
+    var background: UInt32 = 0xffffff
+    var lineWidth: Int32 = 0
+    var lineStyle: Int32 = 0
+    var capStyle: Int32 = 1
+    var joinStyle: Int32 = 0
+    var fillStyle: Int32 = 0
+    var fillRule: Int32 = 0
+    var arcMode: Int32 = 1
+    var tile: Int = 0
+    var stipple: Int = 0
+    var tsX: Int = 0
+    var tsY: Int = 0
+    var clipX: Int = 0
+    var clipY: Int = 0
+    var clipMask: Int = 0
+    /// nil = no rectangle clip; empty = clip everything
+    var clipRects: [CGRect]? = nil
+    var dashOffset: CGFloat = 0
+    var dashes: [CGFloat] = [4, 4]
+}
+
+/// Device RGB colour space shared by all buffers, so pixel values are exact
+let x11DeviceRGB = CGColorSpaceCreateDeviceRGB()
+
+/// Bitmap layout of every backing buffer: RGBA bytes (R at offset 0)
+let x11BufferBitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+/// Convert an X11 pixel (0xRRGGBB) to a CGColor in the device RGB space
+func x11Color(_ pixel: UInt32) -> CGColor {
+    let components: [CGFloat] = [
+        CGFloat((pixel >> 16) & 0xff) / 255.0,
+        CGFloat((pixel >> 8) & 0xff) / 255.0,
+        CGFloat(pixel & 0xff) / 255.0,
+        1.0
+    ]
+    if let color = CGColor(colorSpace: x11DeviceRGB, components: components) {
+        return color
+    }
+    return CGColor(red: components[0], green: components[1], blue: components[2], alpha: 1)
+}
+
+/// Apply an X11 GC function to source and destination pixels (24-bit).
+/// Mirrors `apply_gc_function` in src/backend/trait.rs.
+func x11ApplyFunction(_ function: Int32, _ src: UInt32, _ dst: UInt32) -> UInt32 {
+    let result: UInt32
+    switch function {
+    case 0: result = 0                  // Clear
+    case 1: result = src & dst          // And
+    case 2: result = src & ~dst         // AndReverse
+    case 3: result = src                // Copy
+    case 4: result = ~src & dst         // AndInverted
+    case 5: result = dst                // NoOp
+    case 6: result = src ^ dst          // Xor
+    case 7: result = src | dst          // Or
+    case 8: result = ~(src | dst)       // Nor
+    case 9: result = ~src ^ dst         // Equiv
+    case 10: result = ~dst              // Invert
+    case 11: result = src | ~dst        // OrReverse
+    case 12: result = ~src              // CopyInverted
+    case 13: result = ~src | dst        // OrInverted
+    case 14: result = ~(src & dst)      // Nand
+    case 15: result = 0xffff_ffff       // Set
+    default: result = src
+    }
+    return result & 0x00ff_ffff
+}
+
+/// Non-negative modulo (for tile/stipple wrapping)
+@inline(__always) func x11Mod(_ a: Int, _ n: Int) -> Int {
+    let r = a % n
+    return r < 0 ? r + n : r
+}
+
+@inline(__always) func x11ReadRGB(_ p: UnsafeMutablePointer<UInt8>, _ offset: Int) -> UInt32 {
+    return (UInt32(p[offset]) << 16) | (UInt32(p[offset + 1]) << 8) | UInt32(p[offset + 2])
+}
+
+/// Maps between X11 drawable coordinates (the CG user space of a drawable's
+/// context) and bitmap memory, using the context's CTM. Windows and pixmaps
+/// use different CTMs (pixmaps are Y-flipped), so all pixel-level access goes
+/// through this map to stay consistent with what CoreGraphics draws.
+struct X11PixelMap {
+    let toDevice: CGAffineTransform
+    let toUser: CGAffineTransform
+    let width: Int
+    let height: Int
+    let bytesPerRow: Int
+
+    init(_ ctx: CGContext) {
+        toDevice = ctx.ctm
+        toUser = ctx.ctm.inverted()
+        width = ctx.width
+        height = ctx.height
+        bytesPerRow = ctx.bytesPerRow
+    }
+
+    /// Byte offset of the pixel at X11 coordinates (x, y), or nil if outside
+    func offset(x: Int, y: Int) -> Int? {
+        let d = CGPoint(x: CGFloat(x) + 0.5, y: CGFloat(y) + 0.5).applying(toDevice)
+        let col = Int(floor(d.x))
+        let row = height - 1 - Int(floor(d.y))
+        if col < 0 || col >= width || row < 0 || row >= height {
+            return nil
+        }
+        return row * bytesPerRow + col * 4
+    }
+
+    /// X11 coordinates of the pixel stored at memory (col, row)
+    func user(col: Int, row: Int) -> (Int, Int) {
+        let u = CGPoint(x: CGFloat(col) + 0.5, y: CGFloat(height - row) - 0.5).applying(toUser)
+        return (Int(floor(u.x)), Int(floor(u.y)))
+    }
+}
+
+/// A drawable's pixels in X11 order (row 0 = top), as 0xRRGGBB values
+struct X11PixelGrid {
+    let width: Int
+    let height: Int
+    let pixels: [UInt32]
+
+    @inline(__always) func pixel(_ x: Int, _ y: Int) -> UInt32 {
+        return pixels[y * width + x]
+    }
+}
+
+/// Read a rectangle of a drawable in X11 coordinates (pixels outside the
+/// drawable read as 0)
+func x11ReadRegion(_ ctx: CGContext, x: Int, y: Int, width: Int, height: Int) -> [UInt32] {
+    var out = [UInt32](repeating: 0, count: max(width, 0) * max(height, 0))
+    guard width > 0, height > 0, let data = ctx.data else { return out }
+    let p = data.assumingMemoryBound(to: UInt8.self)
+    let map = X11PixelMap(ctx)
+    for j in 0..<height {
+        for i in 0..<width {
+            if let o = map.offset(x: x + i, y: y + j) {
+                out[j * width + i] = x11ReadRGB(p, o)
+            }
+        }
+    }
+    return out
+}
+
+/// Create a CGImage (row 0 = top) from 32bpp little-endian BGRX pixel data
+func x11ImageFromBGRX(_ bytes: Data, width: Int, height: Int) -> CGImage? {
+    guard width > 0, height > 0, bytes.count >= width * height * 4,
+          let provider = CGDataProvider(data: bytes as CFData) else {
+        return nil
+    }
+    let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+    return CGImage(width: width,
+                   height: height,
+                   bitsPerComponent: 8,
+                   bitsPerPixel: 32,
+                   bytesPerRow: width * 4,
+                   space: x11DeviceRGB,
+                   bitmapInfo: info,
+                   provider: provider,
+                   decode: nil,
+                   shouldInterpolate: false,
+                   intent: .defaultIntent)
+}
+
+/// Create a CGImage (row 0 = top) from 0xRRGGBB pixels
+func x11ImageFromPixels(_ pixels: [UInt32], width: Int, height: Int) -> CGImage? {
+    var bytes = Data(count: width * height * 4)
+    bytes.withUnsafeMutableBytes { (raw: UnsafeMutableRawBufferPointer) -> Void in
+        guard let base = raw.baseAddress else { return }
+        let p = base.assumingMemoryBound(to: UInt8.self)
+        for i in 0..<(width * height) {
+            let px = pixels[i]
+            p[i * 4] = UInt8(px & 0xff)
+            p[i * 4 + 1] = UInt8((px >> 8) & 0xff)
+            p[i * 4 + 2] = UInt8((px >> 16) & 0xff)
+            p[i * 4 + 3] = 0xff
+        }
+    }
+    return x11ImageFromBGRX(bytes, width: width, height: height)
+}
+
+/// Draw an image whose row 0 is the top at X11 position (x, y). The local flip
+/// keeps the image upright in the X11 (Y-down) user space of any drawable.
+func x11DrawImage(_ c: CGContext, _ image: CGImage, x: Int, y: Int) {
+    c.saveGState()
+    c.translateBy(x: CGFloat(x), y: CGFloat(y + image.height))
+    c.scaleBy(x: 1.0, y: -1.0)
+    c.interpolationQuality = .none
+    c.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+    c.restoreGState()
+}
+
+/// Build the path of an X11 arc (angles in 1/64 degree, counter-clockwise
+/// from 3 o'clock). Filled arcs are closed as a pie slice or chord.
+func x11ArcPath(x: Int32, y: Int32, width: Int32, height: Int32,
+                angle1: Int32, angle2: Int32, filled: Bool, arcMode: Int32) -> CGPath {
+    let rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
+    let path = CGMutablePath()
+    if abs(Int(angle2)) >= 360 * 64 {
+        path.addEllipse(in: rect)
+        return path
+    }
+    let cx = rect.midX
+    let cy = rect.midY
+    let transform = CGAffineTransform(translationX: cx, y: cy).scaledBy(x: rect.width / 2.0, y: rect.height / 2.0)
+    // X11 angles run counter-clockwise on screen; user space is Y-down, so negate
+    let start = -CGFloat(angle1) * CGFloat.pi / (180.0 * 64.0)
+    let end = -CGFloat(Int(angle1) + Int(angle2)) * CGFloat.pi / (180.0 * 64.0)
+    if filled && arcMode == 1 {
+        path.move(to: CGPoint(x: cx, y: cy))
+    }
+    path.addArc(center: CGPoint.zero, radius: 1.0, startAngle: start, endAngle: end,
+                clockwise: angle2 >= 0, transform: transform)
+    if filled {
+        path.closeSubpath()
+    }
+    return path
+}
+
+extension MacOSBackendImpl {
+    func drawableContext(_ isWindow: Int32, _ drawableId: Int32) -> CGContext? {
+        if isWindow != 0 {
+            return getWindowContext(id: Int(drawableId))
+        }
+        return getPixmapContext(id: Int(drawableId))
+    }
+
+    func finishDraw(_ isWindow: Int32, _ drawableId: Int32) {
+        if isWindow != 0 {
+            releaseWindowContext(id: Int(drawableId))
+        }
+    }
+
+    /// Snapshot a pixmap in X11 coordinates (for tiles, stipples, clip masks)
+    func pixmapGrid(_ pixmapId: Int) -> X11PixelGrid? {
+        guard pixmapId != 0, let ctx = getPixmapContext(id: pixmapId) else { return nil }
+        let w = ctx.width
+        let h = ctx.height
+        guard w > 0, h > 0 else { return nil }
+        return X11PixelGrid(width: w, height: h, pixels: x11ReadRegion(ctx, x: 0, y: 0, width: w, height: h))
+    }
+
+    func applyClipRects(_ c: CGContext) {
+        if let rects = gc.clipRects {
+            c.clip(to: rects)
+        }
+    }
+
+    /// Run one drawing operation honouring the current GC: clip rectangles,
+    /// clip mask, function, plane mask and (if `usesFillStyle`) the fill style.
+    ///
+    /// `draw` issues plain CoreGraphics calls in X11 user space. Plain Copy
+    /// with solid fill and no clip mask draws straight into the drawable;
+    /// everything else renders aliased into a scratch buffer with the same
+    /// CTM and is then combined pixel by pixel (read-modify-write) into the
+    /// backing buffer, which is exact for every X11 raster op.
+    /// `bounds` is the user-space bounding box of the operation (nil = whole drawable).
+    func renderOp(_ ctx: CGContext, bounds: CGRect?, usesFillStyle: Bool, _ draw: (CGContext) -> Void) {
+        if let rects = gc.clipRects, rects.isEmpty {
+            return
+        }
+        if gc.function == 5 {
+            return // NoOp
+        }
+        let planeMask = gc.planeMask & 0x00ff_ffff
+        if planeMask == 0 {
+            return
+        }
+        let patterned = usesFillStyle && gc.fillStyle != 0
+        if gc.function == 3 && planeMask == 0x00ff_ffff && !patterned && gc.clipMask == 0 {
+            ctx.saveGState()
+            applyClipRects(ctx)
+            draw(ctx)
+            ctx.restoreGState()
+            return
+        }
+        rasterOp(ctx, bounds: bounds, patterned: patterned, planeMask: planeMask, draw)
+    }
+
+    private func rasterOp(_ ctx: CGContext, bounds: CGRect?, patterned: Bool, planeMask: UInt32,
+                          _ draw: (CGContext) -> Void) {
+        let state = gc
+        let width = ctx.width
+        let height = ctx.height
+        guard width > 0, height > 0, let dstData = ctx.data else { return }
+        let dst = dstData.assumingMemoryBound(to: UInt8.self)
+        let dstBytesPerRow = ctx.bytesPerRow
+
+        // Device-space region touched by the operation
+        let full = CGRect(x: 0, y: 0, width: width, height: height)
+        var region = full
+        if let b = bounds {
+            // Generous pad: wide lines, square caps and miter joins reach past the path
+            let pad = CGFloat(max(Int(state.lineWidth), 1)) * 6.0 + 2.0
+            region = b.insetBy(dx: -pad, dy: -pad).applying(ctx.ctm).integral.intersection(full)
+        }
+        if region.isNull || region.isEmpty {
+            return
+        }
+
+        guard let scratch = CGContext(data: nil,
+                                      width: width,
+                                      height: height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: width * 4,
+                                      space: x11DeviceRGB,
+                                      bitmapInfo: x11BufferBitmapInfo),
+              let scratchData = scratch.data else {
+            return
+        }
+        scratch.clear(region)
+        scratch.concatenate(ctx.ctm)
+        scratch.setShouldAntialias(false)
+        scratch.interpolationQuality = .none
+        applyClipRects(scratch)
+        draw(scratch)
+
+        let src = scratchData.assumingMemoryBound(to: UInt8.self)
+        let srcBytesPerRow = scratch.bytesPerRow
+        let map = X11PixelMap(ctx)
+
+        // Pattern and clip-mask sources, read once in X11 coordinates
+        let tileGrid: X11PixelGrid? = (patterned && state.fillStyle == 1) ? pixmapGrid(state.tile) : nil
+        let stippleGrid: X11PixelGrid? = (patterned && state.fillStyle >= 2) ? pixmapGrid(state.stipple) : nil
+        let clipGrid: X11PixelGrid? = state.clipMask != 0 ? pixmapGrid(state.clipMask) : nil
+        let needUser = tileGrid != nil || stippleGrid != nil || clipGrid != nil
+        let fg = state.foreground & 0x00ff_ffff
+        let bg = state.background & 0x00ff_ffff
+
+        let minRow = height - Int(region.maxY)
+        let maxRow = height - Int(region.minY)
+        let minCol = Int(region.minX)
+        let maxCol = Int(region.maxX)
+
+        for row in minRow..<maxRow {
+            for col in minCol..<maxCol {
+                let so = row * srcBytesPerRow + col * 4
+                if src[so + 3] < 128 {
+                    continue
+                }
+                var srcPixel = x11ReadRGB(src, so)
+                if needUser {
+                    let (ux, uy) = map.user(col: col, row: row)
+                    if let clip = clipGrid {
+                        let cx = ux - state.clipX
+                        let cy = uy - state.clipY
+                        if cx < 0 || cy < 0 || cx >= clip.width || cy >= clip.height || clip.pixel(cx, cy) == 0 {
+                            continue
+                        }
+                    }
+                    if let tile = tileGrid {
+                        srcPixel = tile.pixel(x11Mod(ux - state.tsX, tile.width), x11Mod(uy - state.tsY, tile.height))
+                    } else if let stipple = stippleGrid {
+                        let bit = stipple.pixel(x11Mod(ux - state.tsX, stipple.width),
+                                                x11Mod(uy - state.tsY, stipple.height)) != 0
+                        if bit {
+                            srcPixel = fg
+                        } else if state.fillStyle == 3 {
+                            srcPixel = bg
+                        } else {
+                            continue
+                        }
+                    }
+                }
+                let o = row * dstBytesPerRow + col * 4
+                let dstPixel = x11ReadRGB(dst, o)
+                let combined = x11ApplyFunction(state.function, srcPixel, dstPixel)
+                let result = (combined & planeMask) | (dstPixel & ~planeMask)
+                dst[o] = UInt8((result >> 16) & 0xff)
+                dst[o + 1] = UInt8((result >> 8) & 0xff)
+                dst[o + 2] = UInt8(result & 0xff)
+                dst[o + 3] = 0xff
+            }
+        }
+    }
+
+    /// Stroke a path with the GC line attributes (width, cap, join, dashes)
+    func strokeX11Path(_ c: CGContext, _ path: CGPath) {
+        let state = gc
+        c.setLineWidth(state.lineWidth == 0 ? 1.0 : CGFloat(state.lineWidth))
+        switch state.capStyle {
+        case 2: c.setLineCap(.round)
+        case 3: c.setLineCap(.square)
+        default: c.setLineCap(.butt) // NotLast, Butt
+        }
+        switch state.joinStyle {
+        case 1: c.setLineJoin(.round)
+        case 2: c.setLineJoin(.bevel)
+        default: c.setLineJoin(.miter)
+        }
+        if state.lineStyle == 2 {
+            // DoubleDash: the gaps are drawn in the background colour
+            c.setLineDash(phase: 0, lengths: [])
+            c.setStrokeColor(x11Color(state.background))
+            c.addPath(path)
+            c.strokePath()
+        }
+        if state.lineStyle != 0 {
+            c.setLineDash(phase: state.dashOffset, lengths: state.dashes)
+        }
+        c.setStrokeColor(x11Color(state.foreground))
+        c.addPath(path)
+        c.strokePath()
+    }
+
+    /// Fill a path with the GC foreground (fill styles are applied by renderOp)
+    func fillX11Path(_ c: CGContext, _ path: CGPath, rule: CGPathFillRule) {
+        c.setFillColor(x11Color(gc.foreground))
+        c.addPath(path)
+        c.fillPath(using: rule)
+    }
+
+    /// Stroke or fill a path on a drawable with the current GC
+    func drawPath(isWindow: Int32, drawableId: Int32, path: CGPath, fill: Bool, rule: CGPathFillRule) -> Int32 {
+        guard let ctx = drawableContext(isWindow, drawableId) else {
+            return BackendResult.error.rawValue
+        }
+        renderOp(ctx, bounds: path.boundingBoxOfPath, usesFillStyle: true) { c in
+            if fill {
+                self.fillX11Path(c, path, rule: rule)
+            } else {
+                self.strokeX11Path(c, path)
+            }
+        }
+        finishDraw(isWindow, drawableId)
+        return BackendResult.success.rawValue
+    }
+
+}
+
+// MARK: - Drawing operations (C API)
+
+@_cdecl("macos_backend_set_gc")
+public func macos_backend_set_gc(_ handle: BackendHandle,
+                                 values: UnsafePointer<Int32>, valueCount: Int32,
+                                 clipRects: UnsafePointer<Int32>?, clipRectCount: Int32,
+                                 dashes: UnsafePointer<UInt8>?, dashCount: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    guard Int(valueCount) >= kX11GCValueCount else { return BackendResult.error.rawValue }
+
+    var state = X11GCState()
+    state.function = values[0]
+    state.planeMask = UInt32(bitPattern: values[1])
+    state.foreground = UInt32(bitPattern: values[2])
+    state.background = UInt32(bitPattern: values[3])
+    state.lineWidth = values[4]
+    state.lineStyle = values[5]
+    state.capStyle = values[6]
+    state.joinStyle = values[7]
+    state.fillStyle = values[8]
+    state.fillRule = values[9]
+    state.arcMode = values[10]
+    state.tile = Int(values[11])
+    state.stipple = Int(values[12])
+    state.tsX = Int(values[13])
+    state.tsY = Int(values[14])
+    state.clipX = Int(values[15])
+    state.clipY = Int(values[16])
+    state.clipMask = Int(values[17])
+    if values[18] != 0 {
+        var rects: [CGRect] = []
+        if let cr = clipRects, clipRectCount > 0 {
+            for i in 0..<Int(clipRectCount) {
+                rects.append(CGRect(x: CGFloat(cr[i * 4]), y: CGFloat(cr[i * 4 + 1]),
+                                    width: CGFloat(cr[i * 4 + 2]), height: CGFloat(cr[i * 4 + 3])))
+            }
+        }
+        state.clipRects = rects
+    }
+    state.dashOffset = CGFloat(values[19])
+    var dashList: [CGFloat] = []
+    if let dp = dashes, dashCount > 0 {
+        for i in 0..<Int(dashCount) where dp[i] > 0 {
+            dashList.append(CGFloat(dp[i]))
+        }
+    }
+    state.dashes = dashList.isEmpty ? [4, 4] : dashList
+
+    backend.gc = state
+    return BackendResult.success.rawValue
+}
 
 @_cdecl("macos_backend_clear_area")
 public func macos_backend_clear_area(_ handle: BackendHandle, windowId: Int32,
@@ -929,508 +1431,172 @@ public func macos_backend_clear_area(_ handle: BackendHandle, windowId: Int32,
 
 @_cdecl("macos_backend_draw_rectangle")
 public func macos_backend_draw_rectangle(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
-                                        x: Int32, y: Int32, width: Int32, height: Int32,
-                                        r: Float, g: Float, b: Float, lineWidth: Float) -> Int32 {
+                                        x: Int32, y: Int32, width: Int32, height: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else { return BackendResult.error.rawValue }
-
     let rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
-    ctx.setStrokeColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-    ctx.setLineWidth(CGFloat(lineWidth))
-    ctx.stroke(rect)
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
-    }
-    return BackendResult.success.rawValue
+    let path = CGPath(rect: rect, transform: nil)
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: false, rule: .winding)
 }
 
 @_cdecl("macos_backend_fill_rectangle")
 public func macos_backend_fill_rectangle(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
-                                        x: Int32, y: Int32, width: Int32, height: Int32,
-                                        r: Float, g: Float, b: Float, gcFunction: Int32) -> Int32 {
+                                        x: Int32, y: Int32, width: Int32, height: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else {
-        NSLog("fill_rectangle: ERROR - no context!")
-        return BackendResult.error.rawValue
-    }
-
     let rect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
-
-    // X11 GCFunction values:
-    // 0 = Clear, 1 = And, 2 = AndReverse, 3 = Copy (default)
-    // 4 = AndInverted, 5 = NoOp, 6 = Xor, 7 = Or, etc.
-
-    if gcFunction == 6 {
-        // XOR mode - direct pixel manipulation on backing buffer
-        // Our bitmap uses premultipliedLast (RGBA) with byteOrder32Big
-        // This gives us RGBA in memory: R at offset 0, G at 1, B at 2, A at 3
-        if let data = ctx.data {
-            let bytesPerRow = ctx.bytesPerRow
-            let bufWidth = ctx.width
-            let bufHeight = ctx.height
-            let ptr = data.assumingMemoryBound(to: UInt8.self)
-
-            // Convert fill color to 8-bit values
-            let fillR = UInt8(min(max(r * 255.0, 0), 255))
-            let fillG = UInt8(min(max(g * 255.0, 0), 255))
-            let fillB = UInt8(min(max(b * 255.0, 0), 255))
-
-            // Clamp rectangle to buffer bounds
-            let startX = max(0, Int(x))
-            let startY = max(0, Int(y))
-            let endX = min(bufWidth, Int(x) + Int(width))
-            let endY = min(bufHeight, Int(y) + Int(height))
-
-            // XOR each pixel in the rectangle
-            // Memory layout with premultipliedLast + byteOrder32Big:
-            // RGBA format: R at offset 0, G at 1, B at 2, A at 3
-            for py in startY..<endY {
-                for px in startX..<endX {
-                    let offset = py * bytesPerRow + px * 4
-                    ptr[offset + 0] ^= fillR  // R
-                    ptr[offset + 1] ^= fillG  // G
-                    ptr[offset + 2] ^= fillB  // B
-                    // Don't XOR alpha at offset+3
-                }
-            }
-        }
-    } else {
-        // Copy mode (default) - use standard CGContext fill
-        ctx.setFillColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-        ctx.fill(rect)
-    }
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
-    }
-    return BackendResult.success.rawValue
+    let path = CGPath(rect: rect, transform: nil)
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: true, rule: .winding)
 }
 
-@_cdecl("macos_backend_draw_line")
-public func macos_backend_draw_line(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
-                                   x1: Int32, y1: Int32, x2: Int32, y2: Int32,
-                                   r: Float, g: Float, b: Float, lineWidth: Float) -> Int32 {
+/// Draw a polyline (`segments == 0`, points joined in order) or independent
+/// segments (`segments != 0`, consecutive point pairs). `points` holds
+/// `pointCount` (x, y) pairs.
+@_cdecl("macos_backend_draw_lines")
+public func macos_backend_draw_lines(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
+                                     points: UnsafePointer<Int32>, pointCount: Int32,
+                                     segments: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
+    let n = Int(pointCount)
+    if n < 2 {
+        return BackendResult.success.rawValue
+    }
+    func pt(_ i: Int) -> CGPoint {
+        return CGPoint(x: CGFloat(points[i * 2]), y: CGFloat(points[i * 2 + 1]))
+    }
+    let path = CGMutablePath()
+    if segments != 0 {
+        var i = 0
+        while i + 1 < n {
+            path.move(to: pt(i))
+            path.addLine(to: pt(i + 1))
+            i += 2
+        }
     } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
+        path.move(to: pt(0))
+        // A polyline whose last point equals its first is closed (joined)
+        let closed = n > 2 && pt(0) == pt(n - 1)
+        let last = closed ? n - 1 : n
+        for i in 1..<last {
+            path.addLine(to: pt(i))
+        }
+        if closed {
+            path.closeSubpath()
+        }
     }
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: false, rule: .winding)
+}
 
-    guard let ctx = context else { return BackendResult.error.rawValue }
-
-    ctx.setStrokeColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-    ctx.setLineWidth(CGFloat(lineWidth))
-    ctx.move(to: CGPoint(x: CGFloat(x1), y: CGFloat(y1)))
-    ctx.addLine(to: CGPoint(x: CGFloat(x2), y: CGFloat(y2)))
-    ctx.strokePath()
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
+/// Draw single pixels in the foreground colour (fill style does not apply)
+@_cdecl("macos_backend_draw_points")
+public func macos_backend_draw_points(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
+                                      points: UnsafePointer<Int32>, pointCount: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    let n = Int(pointCount)
+    if n < 1 {
+        return BackendResult.success.rawValue
     }
+    guard let ctx = backend.drawableContext(isWindow, drawableId) else {
+        return BackendResult.error.rawValue
+    }
+    let path = CGMutablePath()
+    for i in 0..<n {
+        path.addRect(CGRect(x: CGFloat(points[i * 2]), y: CGFloat(points[i * 2 + 1]), width: 1, height: 1))
+    }
+    backend.renderOp(ctx, bounds: path.boundingBoxOfPath, usesFillStyle: false) { c in
+        c.setFillColor(x11Color(backend.gc.foreground))
+        c.addPath(path)
+        c.fillPath(using: .winding)
+    }
+    backend.finishDraw(isWindow, drawableId)
     return BackendResult.success.rawValue
 }
 
 @_cdecl("macos_backend_draw_arc")
 public func macos_backend_draw_arc(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                    x: Int32, y: Int32, width: Int32, height: Int32,
-                                   angle1: Int32, angle2: Int32,
-                                   r: Float, g: Float, b: Float, lineWidth: Float) -> Int32 {
+                                   angle1: Int32, angle2: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else { return BackendResult.error.rawValue }
-
-    // Convert X11 angles (1/64 degrees, 0 at 3 o'clock counterclockwise) to radians
-    let startAngle = CGFloat(angle1) * CGFloat.pi / (180.0 * 64.0)
-    let endAngle = CGFloat(angle1 + angle2) * CGFloat.pi / (180.0 * 64.0)
-
-    // Calculate ellipse center and radii
-    let centerX = CGFloat(x) + CGFloat(width) / 2.0
-    let centerY = CGFloat(y) + CGFloat(height) / 2.0
-    let radiusX = CGFloat(width) / 2.0
-    let radiusY = CGFloat(height) / 2.0
-
-    ctx.setStrokeColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-
-    // Save context state
-    ctx.saveGState()
-
-    // Transform to draw ellipse as circle, then scale
-    ctx.translateBy(x: centerX, y: centerY)
-    ctx.scaleBy(x: radiusX, y: radiusY)
-
-    // Set line width compensated for the scale transformation
-    // Use the smaller radius to ensure consistent stroke width
-    let scaleFactor = min(radiusX, radiusY)
-    if scaleFactor > 0 {
-        ctx.setLineWidth(CGFloat(lineWidth) / scaleFactor)
-    } else {
-        ctx.setLineWidth(CGFloat(lineWidth))
-    }
-
-    // Draw arc (Core Graphics uses clockwise from 3 o'clock, opposite of X11)
-    ctx.addArc(center: CGPoint.zero, radius: 1.0, startAngle: -startAngle, endAngle: -endAngle, clockwise: true)
-    ctx.strokePath()
-
-    ctx.restoreGState()
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
-    }
-    return BackendResult.success.rawValue
+    let path = x11ArcPath(x: x, y: y, width: width, height: height,
+                          angle1: angle1, angle2: angle2, filled: false, arcMode: backend.gc.arcMode)
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: false, rule: .winding)
 }
 
 @_cdecl("macos_backend_fill_arc")
 public func macos_backend_fill_arc(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                    x: Int32, y: Int32, width: Int32, height: Int32,
-                                   angle1: Int32, angle2: Int32,
-                                   r: Float, g: Float, b: Float) -> Int32 {
+                                   angle1: Int32, angle2: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else { return BackendResult.error.rawValue }
-
-    let startAngle = CGFloat(angle1) * CGFloat.pi / (180.0 * 64.0)
-    let endAngle = CGFloat(angle1 + angle2) * CGFloat.pi / (180.0 * 64.0)
-
-    let centerX = CGFloat(x) + CGFloat(width) / 2.0
-    let centerY = CGFloat(y) + CGFloat(height) / 2.0
-    let radiusX = CGFloat(width) / 2.0
-    let radiusY = CGFloat(height) / 2.0
-
-    ctx.setFillColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-
-    ctx.saveGState()
-    ctx.translateBy(x: centerX, y: centerY)
-    ctx.scaleBy(x: radiusX, y: radiusY)
-
-    // Draw pie slice
-    ctx.move(to: CGPoint.zero)
-    ctx.addArc(center: CGPoint.zero, radius: 1.0, startAngle: -startAngle, endAngle: -endAngle, clockwise: true)
-    ctx.closePath()
-    ctx.fillPath()
-
-    ctx.restoreGState()
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
-    }
-    return BackendResult.success.rawValue
+    let path = x11ArcPath(x: x, y: y, width: width, height: height,
+                          angle1: angle1, angle2: angle2, filled: true, arcMode: backend.gc.arcMode)
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: true, rule: .winding)
 }
 
 @_cdecl("macos_backend_fill_polygon")
 public func macos_backend_fill_polygon(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
-                                       points: UnsafePointer<Int32>, pointCount: Int32,
-                                       r: Float, g: Float, b: Float) -> Int32 {
+                                       points: UnsafePointer<Int32>, pointCount: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    NSLog("fill_polygon: isWindow=\(isWindow), drawableId=\(drawableId), pointCount=\(pointCount), color=(\(r),\(g),\(b))")
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
+    let n = Int(pointCount)
+    if n < 3 {
+        return BackendResult.success.rawValue
     }
-
-    guard let ctx = context else {
-        NSLog("fill_polygon: ERROR - context not found")
-        return BackendResult.error.rawValue
+    let path = CGMutablePath()
+    path.move(to: CGPoint(x: CGFloat(points[0]), y: CGFloat(points[1])))
+    for i in 1..<n {
+        path.addLine(to: CGPoint(x: CGFloat(points[i * 2]), y: CGFloat(points[i * 2 + 1])))
     }
-
-    ctx.setFillColor(CGColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1))
-
-    if pointCount > 0 {
-        // First point - move to
-        let x0 = CGFloat(points[0])
-        let y0 = CGFloat(points[1])
-
-        // Log the polygon points
-        var pointsStr = "(\(Int(x0)),\(Int(y0)))"
-        for i in 1..<Int(pointCount) {
-            let x = CGFloat(points[i * 2])
-            let y = CGFloat(points[i * 2 + 1])
-            pointsStr += " (\(Int(x)),\(Int(y)))"
-        }
-        NSLog("fill_polygon: drawing path: \(pointsStr)")
-
-        ctx.beginPath()
-        ctx.move(to: CGPoint(x: x0, y: y0))
-
-        // Remaining points - add lines
-        for i in 1..<Int(pointCount) {
-            let x = CGFloat(points[i * 2])
-            let y = CGFloat(points[i * 2 + 1])
-            ctx.addLine(to: CGPoint(x: x, y: y))
-        }
-
-        ctx.closePath()
-        ctx.fillPath()
-
-        // Check if something was drawn - scan for any non-white pixels
-        if let img = ctx.makeImage(), let dp = img.dataProvider, let data = dp.data {
-            let ptr = CFDataGetBytePtr(data)
-            let length = CFDataGetLength(data)
-            var nonWhiteCount = 0
-            var firstNonWhite: (Int, Int, UInt8, UInt8, UInt8)? = nil
-            // Scan all pixels for non-white
-            var i = 0
-            while i < length - 3 {
-                let pr = ptr![i]
-                let pg = ptr![i + 1]
-                let pb = ptr![i + 2]
-                if pr != 255 || pg != 255 || pb != 255 {
-                    nonWhiteCount += 1
-                    if firstNonWhite == nil {
-                        let pixelIdx = i / 4
-                        let px = pixelIdx % ctx.width
-                        let py = pixelIdx / ctx.width
-                        firstNonWhite = (px, py, pr, pg, pb)
-                    }
-                }
-                i += 4
-            }
-            if let (px, py, pr, pg, pb) = firstNonWhite {
-                NSLog("fill_polygon: drawableId=\(drawableId) has \(nonWhiteCount) non-white pixels, first at (\(px),\(py)) RGB(\(pr),\(pg),\(pb))")
-            } else {
-                NSLog("fill_polygon: drawableId=\(drawableId) has 0 non-white pixels after fill!")
-            }
-
-            // Save debug PNG for the first few fill operations on this drawable
-            let debugPath = "/tmp/x11anywhere_pixmap_\(drawableId)_fill.png"
-            let url = URL(fileURLWithPath: debugPath)
-            if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, img, nil)
-                CGImageDestinationFinalize(destination)
-                NSLog("fill_polygon: saved debug image to \(debugPath)")
-            }
-        }
-    }
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
-    }
-    return BackendResult.success.rawValue
+    path.closeSubpath()
+    let rule: CGPathFillRule = backend.gc.fillRule == 1 ? .winding : .evenOdd
+    return backend.drawPath(isWindow: isWindow, drawableId: drawableId, path: path, fill: true, rule: rule)
 }
 
+/// Put an image. `data` is 32bpp little-endian BGRX, row 0 at the top,
+/// `width * 4` bytes per row (the Rust side converts every X11 format).
 @_cdecl("macos_backend_put_image")
 public func macos_backend_put_image(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
-                                    width: Int32, height: Int32, dst_x: Int32, dst_y: Int32,
-                                    depth: Int32, format: Int32, data: UnsafePointer<UInt8>, dataLength: Int32) -> Int32 {
+                                    width: Int32, height: Int32, dstX: Int32, dstY: Int32,
+                                    data: UnsafePointer<UInt8>, dataLength: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
-
-    NSLog("put_image: isWindow=\(isWindow), drawableId=\(drawableId), size=\(width)x\(height), depth=\(depth), format=\(format), dataLen=\(dataLength)")
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-        NSLog("put_image: getWindowContext(\(drawableId)) = \(context != nil ? "found" : "nil")")
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-        NSLog("put_image: getPixmapContext(\(drawableId)) = \(context != nil ? "found" : "nil")")
+    let w = Int(width)
+    let h = Int(height)
+    if w <= 0 || h <= 0 {
+        return BackendResult.success.rawValue
     }
-
-    guard let ctx = context else {
-        NSLog("put_image: FAILED - context not found for drawable \(drawableId)")
+    guard Int(dataLength) >= w * h * 4 else {
+        NSLog("put_image: data too short (\(dataLength) < \(w * h * 4))")
         return BackendResult.error.rawValue
     }
-
-    // X11 image formats:
-    // 0 = Bitmap, 1 = XYPixmap, 2 = ZPixmap (packed pixels)
-    if format == 2 {
-        // ZPixmap - packed pixel format
-        // Determine bytes per pixel from depth
-        let bytesPerPixel: Int
-        if depth <= 8 {
-            bytesPerPixel = 1
-        } else if depth <= 16 {
-            bytesPerPixel = 2
-        } else if depth <= 24 {
-            bytesPerPixel = 3
-        } else {
-            bytesPerPixel = 4
-        }
-
-        NSLog("put_image: ZPixmap depth=\(depth), bytesPerPixel=\(bytesPerPixel)")
-
-        let bytesPerRow = Int(width) * bytesPerPixel
-
-        // Create a data provider from the raw image data
-        guard let dataProvider = CGDataProvider(dataInfo: nil,
-                                                 data: data,
-                                                 size: Int(dataLength),
-                                                 releaseData: { _, _, _ in }) else {
-            NSLog("put_image: FAILED - CGDataProvider creation failed")
-            if isWindow != 0 {
-                backend.releaseWindowContext(id: Int(drawableId))
-            }
-            return BackendResult.error.rawValue
-        }
-
-        // Create CGImage from the data
-        // Assuming BGRA format for 32bpp, RGB for 24bpp, etc.
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let bitmapInfo: CGBitmapInfo
-
-        if bytesPerPixel == 4 {
-            bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        } else if bytesPerPixel == 3 {
-            bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)
-        } else if bytesPerPixel == 2 {
-            // 16-bit: RGB565 - use grayscale as approximation
-            // CoreGraphics doesn't natively support RGB565, so we'll skip drawing for now
-            // but return success to not break the app
-            NSLog("put_image: 16-bit depth not fully supported, skipping draw")
-            if isWindow != 0 {
-                backend.releaseWindowContext(id: Int(drawableId))
-            }
-            return BackendResult.success.rawValue
-        } else {
-            // 8-bit indexed color - skip for now but don't fail
-            NSLog("put_image: 8-bit indexed color not fully supported, skipping draw")
-            if isWindow != 0 {
-                backend.releaseWindowContext(id: Int(drawableId))
-            }
-            return BackendResult.success.rawValue
-        }
-
-        guard let cgImage = CGImage(width: Int(width),
-                                    height: Int(height),
-                                    bitsPerComponent: 8,
-                                    bitsPerPixel: bytesPerPixel * 8,
-                                    bytesPerRow: bytesPerRow,
-                                    space: colorSpace,
-                                    bitmapInfo: bitmapInfo,
-                                    provider: dataProvider,
-                                    decode: nil,
-                                    shouldInterpolate: false,
-                                    intent: .defaultIntent) else {
-            NSLog("put_image: FAILED - CGImage creation failed")
-            if isWindow != 0 {
-                backend.releaseWindowContext(id: Int(drawableId))
-            }
-            return BackendResult.error.rawValue
-        }
-
-        // Draw the image
-        // The context has a Y-flip CTM, but the incoming X11 image data has Y=0 at top.
-        // When drawn normally, the CTM would flip the image upside down.
-        // We counteract this by applying a local flip during drawing.
-        ctx.saveGState()
-        ctx.translateBy(x: CGFloat(dst_x), y: CGFloat(dst_y) + CGFloat(height))
-        ctx.scaleBy(x: 1.0, y: -1.0)
-        let drawRect = CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
-        ctx.draw(cgImage, in: drawRect)
-        ctx.restoreGState()
-        NSLog("put_image: drew image at \(dst_x),\(dst_y)")
-    } else if format == 0 {
-        // Bitmap format (1-bit) - often used for shape masks
-        // Skip but don't fail - we don't support shaped windows yet
-        NSLog("put_image: Bitmap format (1-bit), skipping")
-    } else {
-        // XYPixmap format - rarely used, skip
-        NSLog("put_image: XYPixmap format, skipping")
+    guard let ctx = backend.drawableContext(isWindow, drawableId) else {
+        return BackendResult.error.rawValue
     }
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
+    guard let image = x11ImageFromBGRX(Data(bytes: data, count: w * h * 4), width: w, height: h) else {
+        backend.finishDraw(isWindow, drawableId)
+        return BackendResult.error.rawValue
     }
+    let bounds = CGRect(x: CGFloat(dstX), y: CGFloat(dstY), width: CGFloat(w), height: CGFloat(h))
+    backend.renderOp(ctx, bounds: bounds, usesFillStyle: false) { c in
+        x11DrawImage(c, image, x: Int(dstX), y: Int(dstY))
+    }
+    backend.finishDraw(isWindow, drawableId)
     return BackendResult.success.rawValue
 }
 
+/// Read pixels into `buffer` as 32bpp little-endian BGRA (alpha 0xff), row 0 at the top
 @_cdecl("macos_backend_get_image")
 public func macos_backend_get_image(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                     x: Int32, y: Int32, width: Int32, height: Int32,
                                     buffer: UnsafeMutablePointer<UInt8>, bufferSize: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    let w = Int(width)
+    let h = Int(height)
+    guard w >= 0, h >= 0, Int(bufferSize) >= w * h * 4 else { return BackendResult.error.rawValue }
+    guard let ctx = backend.drawableContext(isWindow, drawableId) else { return BackendResult.error.rawValue }
 
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else { return BackendResult.error.rawValue }
-
-    // Create a CGImage from the context
-    guard let cgImage = ctx.makeImage() else {
-        if isWindow != 0 {
-            backend.releaseWindowContext(id: Int(drawableId))
-        }
-        return BackendResult.error.rawValue
-    }
-
-    // Crop to the requested region
-    let cropRect = CGRect(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
-    guard let croppedImage = cgImage.cropping(to: cropRect) else {
-        if isWindow != 0 {
-            backend.releaseWindowContext(id: Int(drawableId))
-        }
-        return BackendResult.error.rawValue
-    }
-
-    // Create a bitmap context to read the pixels
-    let bytesPerPixel = 4 // RGBA
-    let bytesPerRow = Int(width) * bytesPerPixel
-    let colorSpace = CGColorSpaceCreateDeviceRGB()
-    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-
-    guard let bitmapContext = CGContext(data: buffer,
-                                        width: Int(width),
-                                        height: Int(height),
-                                        bitsPerComponent: 8,
-                                        bytesPerRow: bytesPerRow,
-                                        space: colorSpace,
-                                        bitmapInfo: bitmapInfo.rawValue) else {
-        if isWindow != 0 {
-            backend.releaseWindowContext(id: Int(drawableId))
-        }
-        return BackendResult.error.rawValue
-    }
-
-    // Draw the cropped image into the bitmap context (this copies the pixels to our buffer)
-    // The cropped image is from a Y-flipped context (Y=0 at top = X11 orientation)
-    // The bitmap context has default CGContext orientation (Y=0 at bottom)
-    // We need to flip during draw to preserve X11 orientation in the output buffer
-    bitmapContext.translateBy(x: 0, y: CGFloat(height))
-    bitmapContext.scaleBy(x: 1.0, y: -1.0)
-    bitmapContext.draw(croppedImage, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
+    let pixels = x11ReadRegion(ctx, x: Int(x), y: Int(y), width: w, height: h)
+    for i in 0..<(w * h) {
+        let p = pixels[i]
+        buffer[i * 4] = UInt8(p & 0xff)
+        buffer[i * 4 + 1] = UInt8((p >> 8) & 0xff)
+        buffer[i * 4 + 2] = UInt8((p >> 16) & 0xff)
+        buffer[i * 4 + 3] = 0xff
     }
     return BackendResult.success.rawValue
 }
@@ -1444,171 +1610,48 @@ public func macos_backend_copy_area(_ handle: BackendHandle,
                                     dstX: Int32, dstY: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
 
-    NSLog("copy_area: src(isWindow=\(srcIsWindow), id=\(srcDrawableId)) -> dst(isWindow=\(dstIsWindow), id=\(dstDrawableId)), srcRect=(\(srcX),\(srcY),\(width),\(height)), dstPos=(\(dstX),\(dstY))")
-
-    // Get source context and its dimensions
-    let srcContext: CGContext?
-    var srcHeight: Int = 0
-    if srcIsWindow != 0 {
-        srcContext = backend.getWindowContext(id: Int(srcDrawableId))
-        srcHeight = backend.windowBuffers[Int(srcDrawableId)]?.height ?? 0
-    } else {
-        srcContext = backend.getPixmapContext(id: Int(srcDrawableId))
-        srcHeight = backend.pixmapSizes[Int(srcDrawableId)]?.1 ?? 0
-    }
-
-    guard let srcCtx = srcContext else {
+    guard let srcCtx = backend.drawableContext(srcIsWindow, srcDrawableId) else {
         NSLog("copy_area: ERROR - source context not found")
         return BackendResult.error.rawValue
     }
-
-    // Create a CGImage from the source context
-    // The CGImage is in raw bitmap coordinates (Y=0 at top-left of the bitmap)
-    // Since we drew with Y-flip CTM, the bitmap stores content with Y=0 at what X11 considers the top
-    guard let fullImage = srcCtx.makeImage() else {
-        NSLog("copy_area: ERROR - makeImage failed")
-        if srcIsWindow != 0 {
-            backend.releaseWindowContext(id: Int(srcDrawableId))
-        }
-        return BackendResult.error.rawValue
-    }
-
-    NSLog("copy_area: fullImage size = \(fullImage.width)x\(fullImage.height), srcHeight=\(srcHeight)")
-
-    // Debug: Check for non-white pixels in the source image - full scan
-    if let dataProvider = fullImage.dataProvider, let data = dataProvider.data {
-        let ptr = CFDataGetBytePtr(data)
-        let length = CFDataGetLength(data)
-        var nonWhiteCount = 0
-        var firstNonWhite: (Int, Int, UInt8, UInt8, UInt8)? = nil
-        // Full scan of all pixels
-        var i = 0
-        while i < length - 3 {
-            let r = ptr![i]
-            let g = ptr![i+1]
-            let b = ptr![i+2]
-            if r != 255 || g != 255 || b != 255 {
-                nonWhiteCount += 1
-                if firstNonWhite == nil {
-                    let pixelIdx = i / 4
-                    let px = pixelIdx % fullImage.width
-                    let py = pixelIdx / fullImage.width
-                    firstNonWhite = (px, py, r, g, b)
-                }
-            }
-            i += 4
-        }
-        if let (px, py, r, g, b) = firstNonWhite {
-            NSLog("copy_area: srcDrawableId=\(srcDrawableId) has \(nonWhiteCount) non-white pixels, first at (\(px),\(py)) RGB(\(r),\(g),\(b))")
-        } else {
-            NSLog("copy_area: srcDrawableId=\(srcDrawableId) has 0 non-white pixels!")
-            // Save debug PNG to see what the pixmap looks like
-            let debugPath = "/tmp/x11anywhere_pixmap_\(srcDrawableId)_copy.png"
-            let url = URL(fileURLWithPath: debugPath)
-            if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, fullImage, nil)
-                CGImageDestinationFinalize(destination)
-                NSLog("copy_area: saved debug image to \(debugPath)")
-            }
-        }
-    }
-
-    // Crop to the source rectangle
-    // CGImage.cropping uses pixel coordinates where Y=0 is at the TOP of the image
-    // (matching how the content was stored after Y-flip drawing)
-    let cropRect = CGRect(x: CGFloat(srcX), y: CGFloat(srcY),
-                          width: CGFloat(width), height: CGFloat(height))
-    guard let croppedImage = fullImage.cropping(to: cropRect) else {
-        NSLog("copy_area: ERROR - cropping failed for rect \(cropRect)")
-        if srcIsWindow != 0 {
-            backend.releaseWindowContext(id: Int(srcDrawableId))
-        }
-        return BackendResult.error.rawValue
-    }
-
-    NSLog("copy_area: cropped to \(croppedImage.width)x\(croppedImage.height)")
-
-    // Release source context
-    if srcIsWindow != 0 {
-        backend.releaseWindowContext(id: Int(srcDrawableId))
-    }
-
-    // Get destination context
-    let dstContext: CGContext?
-    if dstIsWindow != 0 {
-        dstContext = backend.getWindowContext(id: Int(dstDrawableId))
-    } else {
-        dstContext = backend.getPixmapContext(id: Int(dstDrawableId))
-    }
-
-    guard let dstCtx = dstContext else {
+    guard let dstCtx = backend.drawableContext(dstIsWindow, dstDrawableId) else {
         NSLog("copy_area: ERROR - destination context not found")
         return BackendResult.error.rawValue
     }
 
-    // Draw the cropped image to the destination
-    // Both source and destination contexts have Y-flip CTMs applied.
-    // The CGImage from makeImage() contains raw bitmap data where Y=0 is at the top.
-    //
-    // Problem: CGContext.draw() applies the context's CTM to the image drawing,
-    // which causes the image to be vertically flipped when drawn to a Y-flipped context.
-    //
-    // Solution: Temporarily reset the CTM to identity for image drawing, then restore.
-    // We draw directly to device coordinates, which bypasses the Y-flip issue.
-
-    dstCtx.saveGState()
-
-    // Reset to identity transform by applying the inverse of the current CTM
-    // This allows us to draw directly in bitmap coordinates
-    let ctm = dstCtx.ctm
-    dstCtx.concatenate(ctm.inverted())
-
-    // Log the CTM for debugging
-    NSLog("copy_area: CTM before reset: a=\(ctm.a), b=\(ctm.b), c=\(ctm.c), d=\(ctm.d), tx=\(ctm.tx), ty=\(ctm.ty)")
-
-    // Now we're in device coordinates where Y=0 is at the TOP of the bitmap
-    // The CGImage also has Y=0 at top, so we can draw directly
-    let drawRect = CGRect(x: CGFloat(dstX), y: CGFloat(dstY), width: CGFloat(width), height: CGFloat(height))
-    dstCtx.draw(croppedImage, in: drawRect)
-
-    dstCtx.restoreGState()
-
-    NSLog("copy_area: drew image at (\(dstX),\(dstY))")
-
-    // Debug: Check destination buffer after draw - show first non-white pixel position
-    if let dstImg = dstCtx.makeImage(), let dp = dstImg.dataProvider, let data = dp.data {
-        let ptr = CFDataGetBytePtr(data)
-        let length = CFDataGetLength(data)
-        var nonWhiteCount = 0
-        var firstNonWhite: (Int, Int, UInt8, UInt8, UInt8)? = nil
-        var i = 0
-        while i < length - 3 {
-            let r = ptr![i]
-            let g = ptr![i+1]
-            let b = ptr![i+2]
-            if r != 255 || g != 255 || b != 255 {
-                nonWhiteCount += 1
-                if firstNonWhite == nil {
-                    let pixelIdx = i / 4
-                    let px = pixelIdx % dstImg.width
-                    let py = pixelIdx / dstImg.width
-                    firstNonWhite = (px, py, r, g, b)
-                }
-            }
-            i += 4
-        }
-        if let (px, py, r, g, b) = firstNonWhite {
-            NSLog("copy_area: destination dstId=\(dstDrawableId) after draw has \(nonWhiteCount) non-white pixels, first at (\(px),\(py)) RGB(\(r),\(g),\(b))")
-        } else {
-            NSLog("copy_area: destination dstId=\(dstDrawableId) after draw has 0 non-white pixels!")
-        }
+    // Only the part of the source rectangle inside the source drawable is copied
+    var sx = Int(srcX)
+    var sy = Int(srcY)
+    var dx = Int(dstX)
+    var dy = Int(dstY)
+    var w = Int(width)
+    var h = Int(height)
+    if sx < 0 {
+        w += sx
+        dx -= sx
+        sx = 0
+    }
+    if sy < 0 {
+        h += sy
+        dy -= sy
+        sy = 0
+    }
+    w = min(w, srcCtx.width - sx)
+    h = min(h, srcCtx.height - sy)
+    if w <= 0 || h <= 0 {
+        return BackendResult.success.rawValue
     }
 
-    // Release destination context
-    if dstIsWindow != 0 {
-        backend.releaseWindowContext(id: Int(dstDrawableId))
+    // Snapshot the source first so overlapping copies within one drawable work
+    let pixels = x11ReadRegion(srcCtx, x: sx, y: sy, width: w, height: h)
+    guard let image = x11ImageFromPixels(pixels, width: w, height: h) else {
+        return BackendResult.error.rawValue
     }
-
+    let bounds = CGRect(x: CGFloat(dx), y: CGFloat(dy), width: CGFloat(w), height: CGFloat(h))
+    backend.renderOp(dstCtx, bounds: bounds, usesFillStyle: false) { c in
+        x11DrawImage(c, image, x: dx, y: dy)
+    }
+    backend.finishDraw(dstIsWindow, dstDrawableId)
     return BackendResult.success.rawValue
 }
 
@@ -1621,19 +1664,12 @@ public func macos_backend_flush(_ handle: BackendHandle) -> Int32 {
     let semaphore = DispatchSemaphore(value: 0)
 
     DispatchQueue.main.async {
-        NSLog("flush: updating \(backend.windowContentViews.count) windows")
-
         // Update all content views
         for (id, contentView) in backend.windowContentViews {
             if let buffer = backend.windowBuffers[id], let window = backend.windows[id] {
-                guard buffer.context?.makeImage() != nil else {
-                    NSLog("flush: window \(id) - no CGImage available!")
+                guard buffer.context != nil else {
                     continue
                 }
-
-                NSLog("flush: window \(id) - contentView frame: \(contentView.frame)")
-
-                // Update the image view content
                 contentView.updateContents()
                 window.display()
             }
@@ -1651,54 +1687,42 @@ public func macos_backend_flush(_ handle: BackendHandle) -> Int32 {
 @_cdecl("macos_backend_draw_text")
 public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, drawableId: Int32,
                                     x: Int32, y: Int32,
-                                    text: UnsafePointer<CChar>,
-                                    r: Float, g: Float, b: Float) -> Int32 {
+                                    text: UnsafePointer<CChar>) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
     let textStr = String(cString: text)
 
-    NSLog("draw_text: isWindow=\(isWindow), drawable=\(drawableId), pos=(\(x),\(y)), text='\(textStr)', color=(\(r),\(g),\(b))")
-
-    let context: CGContext?
-    if isWindow != 0 {
-        context = backend.getWindowContext(id: Int(drawableId))
-    } else {
-        context = backend.getPixmapContext(id: Int(drawableId))
-    }
-
-    guard let ctx = context else {
+    guard let ctx = backend.drawableContext(isWindow, drawableId) else {
         NSLog("draw_text: ERROR - no context!")
         return BackendResult.error.rawValue
     }
 
-    // Save graphics state
-    ctx.saveGState()
-
-    // Create attributed string with a fixed-width font
+    // Fixed-width font; colour comes from the GC foreground
     let font = CTFontCreateWithName("Menlo" as CFString, 12, nil)
     let attributes: [NSAttributedString.Key: Any] = [
         .font: font,
-        .foregroundColor: NSColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: 1)
+        NSAttributedString.Key(kCTForegroundColorAttributeName as String): x11Color(backend.gc.foreground)
     ]
     let attributedString = NSAttributedString(string: textStr, attributes: attributes)
-
-    // Create line from attributed string
     let line = CTLineCreateWithAttributedString(attributedString)
 
-    // The context has a CTM that flips Y for X11 compatibility.
-    // Core Text draws text with its own coordinate expectations, so we need to
-    // locally flip the text drawing to make it right-side up.
-    // Move to the text position, then flip just around that point
-    ctx.translateBy(x: CGFloat(x), y: CGFloat(y))
-    ctx.scaleBy(x: 1.0, y: -1.0)
-    ctx.textPosition = CGPoint(x: 0, y: 0)
-    CTLineDraw(line, ctx)
+    var ascent: CGFloat = 0
+    var descent: CGFloat = 0
+    var leading: CGFloat = 0
+    let textWidth = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, &leading))
+    let bounds = CGRect(x: CGFloat(x), y: CGFloat(y) - ascent, width: textWidth, height: ascent + descent)
 
-    // Restore graphics state
-    ctx.restoreGState()
-
-    if isWindow != 0 {
-        backend.releaseWindowContext(id: Int(drawableId))
+    backend.renderOp(ctx, bounds: bounds, usesFillStyle: true) { c in
+        // Core Text draws Y-up; flip locally around the baseline origin so
+        // glyphs are upright in the X11 (Y-down) user space
+        c.saveGState()
+        c.translateBy(x: CGFloat(x), y: CGFloat(y))
+        c.scaleBy(x: 1.0, y: -1.0)
+        c.textPosition = CGPoint(x: 0, y: 0)
+        CTLineDraw(line, c)
+        c.restoreGState()
     }
+
+    backend.finishDraw(isWindow, drawableId)
     return BackendResult.success.rawValue
 }
 

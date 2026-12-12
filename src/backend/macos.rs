@@ -53,6 +53,20 @@ extern "C" {
     fn macos_backend_create_pixmap(handle: BackendHandle, width: i32, height: i32) -> i32;
     fn macos_backend_free_pixmap(handle: BackendHandle, pixmap_id: i32) -> i32;
 
+    /// Set the GC used by subsequent drawing calls. `values` holds
+    /// `GC_VALUE_COUNT` packed values (layout documented in `set_gc` and in
+    /// MacOSBackend.swift), `clip_rects` holds `clip_rect_count` (x, y, w, h)
+    /// quadruples in drawable coordinates, `dashes` holds the dash pattern.
+    fn macos_backend_set_gc(
+        handle: BackendHandle,
+        values: *const i32,
+        value_count: i32,
+        clip_rects: *const i32,
+        clip_rect_count: i32,
+        dashes: *const u8,
+        dash_count: i32,
+    ) -> i32;
+
     fn macos_backend_clear_area(
         handle: BackendHandle,
         window_id: i32,
@@ -69,10 +83,6 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        line_width: f32,
     ) -> i32;
     fn macos_backend_fill_rectangle(
         handle: BackendHandle,
@@ -82,23 +92,23 @@ extern "C" {
         y: i32,
         width: i32,
         height: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        gc_function: i32,
     ) -> i32;
-    fn macos_backend_draw_line(
+    /// `points` holds `point_count` (x, y) pairs; `segments != 0` draws
+    /// independent segments from consecutive pairs, otherwise a polyline.
+    fn macos_backend_draw_lines(
         handle: BackendHandle,
         is_window: i32,
         drawable_id: i32,
-        x1: i32,
-        y1: i32,
-        x2: i32,
-        y2: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        line_width: f32,
+        points: *const i32,
+        point_count: i32,
+        segments: i32,
+    ) -> i32;
+    fn macos_backend_draw_points(
+        handle: BackendHandle,
+        is_window: i32,
+        drawable_id: i32,
+        points: *const i32,
+        point_count: i32,
     ) -> i32;
 
     fn macos_backend_draw_arc(
@@ -111,10 +121,6 @@ extern "C" {
         height: i32,
         angle1: i32,
         angle2: i32,
-        r: f32,
-        g: f32,
-        b: f32,
-        line_width: f32,
     ) -> i32;
 
     fn macos_backend_fill_arc(
@@ -127,9 +133,6 @@ extern "C" {
         height: i32,
         angle1: i32,
         angle2: i32,
-        r: f32,
-        g: f32,
-        b: f32,
     ) -> i32;
 
     fn macos_backend_fill_polygon(
@@ -138,11 +141,9 @@ extern "C" {
         drawable_id: i32,
         points: *const i32,
         point_count: i32,
-        r: f32,
-        g: f32,
-        b: f32,
     ) -> i32;
 
+    /// `data` is 32bpp little-endian BGRX, top row first, `width * 4` bytes per row
     fn macos_backend_put_image(
         handle: BackendHandle,
         is_window: i32,
@@ -151,8 +152,6 @@ extern "C" {
         height: i32,
         dst_x: i32,
         dst_y: i32,
-        depth: i32,
-        format: i32,
         data: *const u8,
         data_length: i32,
     ) -> i32;
@@ -192,9 +191,6 @@ extern "C" {
         x: i32,
         y: i32,
         text: *const c_char,
-        r: f32,
-        g: f32,
-        b: f32,
     ) -> i32;
 
     fn macos_backend_poll_event(
@@ -232,6 +228,213 @@ extern "C" {
         window_id: i32,
         cursor_id: i32,
     ) -> i32;
+
+}
+
+/// Number of packed values passed to `macos_backend_set_gc`
+const GC_VALUE_COUNT: usize = 20;
+
+/// Pixmap data stored per-pixmap
+struct PixmapData {
+    /// Swift pixmap ID
+    swift_id: i32,
+    /// X11 depth the pixmap was created with (1 = bitmap)
+    depth: u8,
+}
+
+/// A drawable resolved to its Swift buffer
+#[derive(Debug, Clone, Copy)]
+struct Target {
+    /// 1 for a window buffer, 0 for a pixmap
+    is_window: i32,
+    /// Swift window or pixmap ID
+    id: i32,
+    /// Offset of the drawable inside the Swift buffer (child windows share
+    /// their top-level window's buffer)
+    x_off: i32,
+    y_off: i32,
+}
+
+impl Target {
+    /// Flatten points to (x, y) pairs in buffer coordinates
+    fn flatten(&self, points: impl Iterator<Item = (i16, i16)>) -> Vec<i32> {
+        points
+            .flat_map(|(x, y)| [x as i32 + self.x_off, y as i32 + self.y_off])
+            .collect()
+    }
+}
+
+/// Pixel value stored in a depth-1 pixmap for an X11 bit value: bitmaps are
+/// kept as black (0) / white (1) so any non-zero pixel reads as a 1 bit.
+fn bit_pixel(value: u32) -> u32 {
+    if value & 1 != 0 {
+        0x00ff_ffff
+    } else {
+        0
+    }
+}
+
+/// Pack a GC into the value array understood by `macos_backend_set_gc`
+/// (layout documented in MacOSBackend.swift, `kX11GCValueCount`).
+///
+/// `depth1` normalises colours and plane mask for drawing on a bitmap;
+/// (`x_off`, `y_off`) translate drawable-relative origins to buffer
+/// coordinates; `pixmap_id` maps a backend pixmap handle to a Swift ID (0 = none).
+fn pack_gc(
+    gc: &BackendGC,
+    depth1: bool,
+    x_off: i32,
+    y_off: i32,
+    pixmap_id: impl Fn(Option<usize>) -> i32,
+) -> [i32; GC_VALUE_COUNT] {
+    let (foreground, background, plane_mask) = if depth1 {
+        (
+            bit_pixel(gc.foreground),
+            bit_pixel(gc.background),
+            if gc.plane_mask & 1 != 0 { u32::MAX } else { 0 },
+        )
+    } else {
+        (
+            gc.foreground & 0x00ff_ffff,
+            gc.background & 0x00ff_ffff,
+            gc.plane_mask,
+        )
+    };
+    [
+        gc.function as i32,
+        plane_mask as i32,
+        foreground as i32,
+        background as i32,
+        gc.line_width as i32,
+        gc.line_style as i32,
+        gc.cap_style as i32,
+        gc.join_style as i32,
+        gc.fill_style as i32,
+        gc.fill_rule as i32,
+        gc.arc_mode as i32,
+        pixmap_id(gc.tile),
+        pixmap_id(gc.stipple),
+        gc.ts_x_origin as i32 + x_off,
+        gc.ts_y_origin as i32 + y_off,
+        gc.clip_x_origin as i32 + x_off,
+        gc.clip_y_origin as i32 + y_off,
+        pixmap_id(gc.clip_mask),
+        gc.clip_rectangles.is_some() as i32,
+        gc.dash_offset as i32,
+    ]
+}
+
+/// Convert X11 PutImage data to 32bpp little-endian BGRX (top row first,
+/// `width * 4` bytes per row), the only layout the Swift side accepts.
+///
+/// Handles XYBitmap (format 0: 1 bits -> `foreground`, 0 bits ->
+/// `background`), XYPixmap (format 1) and ZPixmap (format 2) at depth 1,
+/// 2-8, 9-16 and 17-32, using the server's announced layout: LSB-first bit
+/// and byte order, 32-bit scanline pad, 32 bits per pixel for depth 24.
+/// Pixel values are used as-is (TrueColor 0xRRGGBB). For a depth-1 target
+/// only the low bit of each pixel is kept (stored as black/white).
+#[allow(clippy::too_many_arguments)]
+fn image_to_bgrx(
+    width: u16,
+    height: u16,
+    depth: u8,
+    format: u8,
+    data: &[u8],
+    foreground: u32,
+    background: u32,
+    depth1_target: bool,
+) -> Option<Vec<u8>> {
+    let (w, h) = (width as usize, height as usize);
+    let bitmap_stride = w.div_ceil(32) * 4;
+    let plane_size = bitmap_stride * h;
+    let bit = |plane: usize, x: usize, y: usize| -> bool {
+        let idx = plane * plane_size + y * bitmap_stride + x / 8;
+        data.get(idx).is_some_and(|b| (b >> (x % 8)) & 1 != 0)
+    };
+    let byte = |idx: usize| -> u32 { data.get(idx).copied().unwrap_or(0) as u32 };
+
+    let mut pixels = vec![0u32; w * h];
+    match format {
+        0 => {
+            for y in 0..h {
+                for x in 0..w {
+                    pixels[y * w + x] = if bit(0, x, y) { foreground } else { background };
+                }
+            }
+        }
+        1 => {
+            let planes = (depth.max(1) as usize).min(32);
+            for y in 0..h {
+                for x in 0..w {
+                    let mut pixel = 0u32;
+                    for p in 0..planes {
+                        if bit(p, x, y) {
+                            pixel |= 1 << (planes - 1 - p);
+                        }
+                    }
+                    pixels[y * w + x] = pixel;
+                }
+            }
+        }
+        2 => match depth {
+            1 => {
+                for y in 0..h {
+                    for x in 0..w {
+                        pixels[y * w + x] = bit(0, x, y) as u32;
+                    }
+                }
+            }
+            2..=8 => {
+                let stride = w.next_multiple_of(4);
+                for y in 0..h {
+                    for x in 0..w {
+                        pixels[y * w + x] = byte(y * stride + x);
+                    }
+                }
+            }
+            9..=16 => {
+                let stride = (w * 2).next_multiple_of(4);
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = y * stride + x * 2;
+                        pixels[y * w + x] = byte(o) | (byte(o + 1) << 8);
+                    }
+                }
+            }
+            17..=32 => {
+                // Depth 24 is announced as 32 bits per pixel; accept tightly
+                // or 32-bit padded 24bpp data from clients that send it.
+                let (bpp, stride) = if data.len() >= w * 4 * h {
+                    (4, w * 4)
+                } else if data.len() >= (w * 3).next_multiple_of(4) * h {
+                    (3, (w * 3).next_multiple_of(4))
+                } else if data.len() >= w * 3 * h {
+                    (3, w * 3)
+                } else {
+                    return None;
+                };
+                for y in 0..h {
+                    for x in 0..w {
+                        let o = y * stride + x * bpp;
+                        pixels[y * w + x] = byte(o) | (byte(o + 1) << 8) | (byte(o + 2) << 16);
+                    }
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    }
+
+    let mut out = Vec::with_capacity(w * h * 4);
+    for p in pixels {
+        let p = if depth1_target {
+            bit_pixel(p)
+        } else {
+            p & 0x00ff_ffff
+        };
+        out.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8, 0xff]);
+    }
+    Some(out)
 }
 
 /// Window data stored per-window
@@ -266,8 +469,8 @@ pub struct MacOSBackend {
     /// Window handle mapping (backend window ID -> WindowData)
     windows: HashMap<usize, WindowData>,
 
-    /// Pixmap handle mapping (pixmap ID -> Swift pixmap ID)
-    pixmaps: HashMap<usize, i32>,
+    /// Pixmap handle mapping (pixmap ID -> Swift pixmap ID and depth)
+    pixmaps: HashMap<usize, PixmapData>,
 
     /// Cursor handle mapping (cursor ID -> Swift cursor ID)
     cursors: HashMap<usize, i32>,
@@ -324,40 +527,114 @@ impl MacOSBackend {
         self
     }
 
-    /// Convert X11 color (0xRRGGBB) to RGB components
-    fn color_to_rgb(color: u32) -> (f32, f32, f32) {
-        let r = ((color >> 16) & 0xff) as f32 / 255.0;
-        let g = ((color >> 8) & 0xff) as f32 / 255.0;
-        let b = (color & 0xff) as f32 / 255.0;
-        (r, g, b)
-    }
-
-    /// Get drawable ID from BackendDrawable
-    /// Returns (is_window, swift_id, x_offset, y_offset)
-    /// For child windows, returns parent's swift_id and child's position as offset
-    fn get_drawable_id(&self, drawable: BackendDrawable) -> BackendResult<(i32, i32, i16, i16)> {
+    /// Resolve a drawable to its Swift buffer. Child windows share their
+    /// top-level window's buffer and are drawn at their offset inside it.
+    fn target(&self, drawable: BackendDrawable) -> BackendResult<Target> {
         match drawable {
             BackendDrawable::Window(w) => {
-                if let Some(data) = self.windows.get(&w.0) {
-                    // For child windows, return their position as offset
-                    let (x_offset, y_offset) = if data.parent_backend_id.is_some() {
-                        (data.x, data.y)
-                    } else {
-                        (0, 0)
-                    };
-                    Ok((1, data.swift_id, x_offset, y_offset))
+                let data = self.windows.get(&w.0).ok_or("Window not found")?;
+                let (x_off, y_off) = if data.parent_backend_id.is_some() {
+                    (data.x as i32, data.y as i32)
                 } else {
-                    Err("Window not found".into())
-                }
+                    (0, 0)
+                };
+                Ok(Target {
+                    is_window: 1,
+                    id: data.swift_id,
+                    x_off,
+                    y_off,
+                })
             }
             BackendDrawable::Pixmap(p) => {
-                if let Some(&swift_id) = self.pixmaps.get(&p) {
-                    Ok((0, swift_id, 0, 0))
-                } else {
-                    Err("Pixmap not found".into())
-                }
+                let data = self.pixmaps.get(&p).ok_or("Pixmap not found")?;
+                Ok(Target {
+                    is_window: 0,
+                    id: data.swift_id,
+                    x_off: 0,
+                    y_off: 0,
+                })
             }
         }
+    }
+
+    /// Whether a drawable is a depth-1 pixmap (bitmap)
+    fn is_depth1(&self, drawable: BackendDrawable) -> bool {
+        match drawable {
+            BackendDrawable::Pixmap(p) => self.pixmaps.get(&p).is_some_and(|d| d.depth == 1),
+            BackendDrawable::Window(_) => false,
+        }
+    }
+
+    /// Swift pixmap ID for a backend pixmap handle (0 = none/unknown)
+    fn swift_pixmap(&self, pixmap: Option<usize>) -> i32 {
+        pixmap
+            .and_then(|p| self.pixmaps.get(&p))
+            .map_or(0, |d| d.swift_id)
+    }
+
+    /// Resolve a drawable and send the GC for the next drawing call
+    fn set_gc(&self, drawable: BackendDrawable, gc: &BackendGC) -> BackendResult<Target> {
+        let t = self.target(drawable)?;
+        let values = pack_gc(gc, self.is_depth1(drawable), t.x_off, t.y_off, |p| {
+            self.swift_pixmap(p)
+        });
+        let rects: Vec<i32> = gc
+            .clip_rectangles_absolute()
+            .unwrap_or_default()
+            .iter()
+            .flat_map(|r| {
+                [
+                    r.x as i32 + t.x_off,
+                    r.y as i32 + t.y_off,
+                    r.width as i32,
+                    r.height as i32,
+                ]
+            })
+            .collect();
+        let dashes = gc.dash_pattern();
+        let result = unsafe {
+            macos_backend_set_gc(
+                self.handle,
+                values.as_ptr(),
+                values.len() as i32,
+                rects.as_ptr(),
+                (rects.len() / 4) as i32,
+                dashes.as_ptr(),
+                dashes.len() as i32,
+            )
+        };
+        if result != 0 {
+            return Err("Failed to set GC".into());
+        }
+        Ok(t)
+    }
+
+    /// Stroke a polyline (`segments == false`) or independent segments
+    /// (consecutive point pairs) in one call, so joins and dashes are
+    /// continuous along the path
+    fn stroke_lines(
+        &self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[(i16, i16)],
+        segments: bool,
+    ) -> BackendResult<()> {
+        if points.len() < 2 {
+            return Ok(());
+        }
+        let t = self.set_gc(drawable, gc)?;
+        let coords = t.flatten(points.iter().copied());
+        unsafe {
+            macos_backend_draw_lines(
+                self.handle,
+                t.is_window,
+                t.id,
+                coords.as_ptr(),
+                points.len() as i32,
+                segments as i32,
+            );
+        }
+        Ok(())
     }
 }
 
@@ -650,19 +927,18 @@ impl Backend for MacOSBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
+        let t = self.target(BackendDrawable::Window(window))?;
         unsafe {
-            if let Some(data) = self.windows.get(&window.0) {
-                macos_backend_clear_area(
-                    self.handle,
-                    data.swift_id,
-                    x as i32,
-                    y as i32,
-                    width as i32,
-                    height as i32,
-                );
-            }
-            Ok(())
+            macos_backend_clear_area(
+                self.handle,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
+                width as i32,
+                height as i32,
+            );
         }
+        Ok(())
     }
 
     fn draw_rectangle(
@@ -674,32 +950,19 @@ impl Backend for MacOSBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
+        let t = self.set_gc(drawable, gc)?;
         unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-            let line_width = if gc.line_width == 0 {
-                1.0
-            } else {
-                gc.line_width as f32
-            };
-
             macos_backend_draw_rectangle(
                 self.handle,
-                is_window,
-                drawable_id,
-                (x + x_offset) as i32,
-                (y + y_offset) as i32,
+                t.is_window,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
                 width as i32,
                 height as i32,
-                r,
-                g,
-                b,
-                line_width,
             );
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn fill_rectangle(
@@ -711,27 +974,19 @@ impl Backend for MacOSBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
+        let t = self.set_gc(drawable, gc)?;
         unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-
             macos_backend_fill_rectangle(
                 self.handle,
-                is_window,
-                drawable_id,
-                (x + x_offset) as i32,
-                (y + y_offset) as i32,
+                t.is_window,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
                 width as i32,
                 height as i32,
-                r,
-                g,
-                b,
-                gc.function as i32,
             );
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn draw_line(
@@ -743,32 +998,30 @@ impl Backend for MacOSBackend {
         x2: i16,
         y2: i16,
     ) -> BackendResult<()> {
-        unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
+        self.stroke_lines(drawable, gc, &[(x1, y1), (x2, y2)], false)
+    }
 
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-            let line_width = if gc.line_width == 0 {
-                1.0
-            } else {
-                gc.line_width as f32
-            };
+    fn draw_lines(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[Point],
+    ) -> BackendResult<()> {
+        let coords: Vec<(i16, i16)> = points.iter().map(|p| (p.x, p.y)).collect();
+        self.stroke_lines(drawable, gc, &coords, false)
+    }
 
-            macos_backend_draw_line(
-                self.handle,
-                is_window,
-                drawable_id,
-                (x1 + x_offset) as i32,
-                (y1 + y_offset) as i32,
-                (x2 + x_offset) as i32,
-                (y2 + y_offset) as i32,
-                r,
-                g,
-                b,
-                line_width,
-            );
-
-            Ok(())
-        }
+    fn draw_segments(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        segments: &[(i16, i16, i16, i16)],
+    ) -> BackendResult<()> {
+        let coords: Vec<(i16, i16)> = segments
+            .iter()
+            .flat_map(|&(x1, y1, x2, y2)| [(x1, y1), (x2, y2)])
+            .collect();
+        self.stroke_lines(drawable, gc, &coords, true)
     }
 
     fn draw_points(
@@ -777,9 +1030,19 @@ impl Backend for MacOSBackend {
         gc: &BackendGC,
         points: &[Point],
     ) -> BackendResult<()> {
-        // Draw points as 1x1 rectangles
-        for point in points {
-            self.fill_rectangle(drawable, gc, point.x, point.y, 1, 1)?;
+        if points.is_empty() {
+            return Ok(());
+        }
+        let t = self.set_gc(drawable, gc)?;
+        let coords = t.flatten(points.iter().map(|p| (p.x, p.y)));
+        unsafe {
+            macos_backend_draw_points(
+                self.handle,
+                t.is_window,
+                t.id,
+                coords.as_ptr(),
+                points.len() as i32,
+            );
         }
         Ok(())
     }
@@ -792,25 +1055,19 @@ impl Backend for MacOSBackend {
         y: i16,
         text: &str,
     ) -> BackendResult<()> {
+        let t = self.set_gc(drawable, gc)?;
+        let text_cstr = CString::new(text).unwrap_or_default();
         unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-            let text_cstr = CString::new(text).unwrap_or_else(|_| CString::new("").unwrap());
-
             macos_backend_draw_text(
                 self.handle,
-                is_window,
-                drawable_id,
-                (x + x_offset) as i32,
-                (y + y_offset) as i32,
+                t.is_window,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
                 text_cstr.as_ptr(),
-                r,
-                g,
-                b,
             );
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn draw_arcs(
@@ -819,35 +1076,23 @@ impl Backend for MacOSBackend {
         gc: &BackendGC,
         arcs: &[crate::protocol::Arc],
     ) -> BackendResult<()> {
-        unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-            let line_width = if gc.line_width == 0 {
-                1.0
-            } else {
-                gc.line_width as f32
-            };
-
-            for arc in arcs {
+        let t = self.set_gc(drawable, gc)?;
+        for arc in arcs {
+            unsafe {
                 macos_backend_draw_arc(
                     self.handle,
-                    is_window,
-                    drawable_id,
-                    (arc.x + x_offset) as i32,
-                    (arc.y + y_offset) as i32,
+                    t.is_window,
+                    t.id,
+                    arc.x as i32 + t.x_off,
+                    arc.y as i32 + t.y_off,
                     arc.width as i32,
                     arc.height as i32,
                     arc.angle1 as i32,
                     arc.angle2 as i32,
-                    r,
-                    g,
-                    b,
-                    line_width,
                 );
             }
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn fill_arcs(
@@ -856,29 +1101,23 @@ impl Backend for MacOSBackend {
         gc: &BackendGC,
         arcs: &[crate::protocol::Arc],
     ) -> BackendResult<()> {
-        unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-
-            for arc in arcs {
+        let t = self.set_gc(drawable, gc)?;
+        for arc in arcs {
+            unsafe {
                 macos_backend_fill_arc(
                     self.handle,
-                    is_window,
-                    drawable_id,
-                    (arc.x + x_offset) as i32,
-                    (arc.y + y_offset) as i32,
+                    t.is_window,
+                    t.id,
+                    arc.x as i32 + t.x_off,
+                    arc.y as i32 + t.y_off,
                     arc.width as i32,
                     arc.height as i32,
                     arc.angle1 as i32,
                     arc.angle2 as i32,
-                    r,
-                    g,
-                    b,
                 );
             }
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn fill_polygon(
@@ -887,36 +1126,28 @@ impl Backend for MacOSBackend {
         gc: &BackendGC,
         points: &[crate::protocol::Point],
     ) -> BackendResult<()> {
+        if points.len() < 3 {
+            return Ok(());
+        }
+        let t = self.set_gc(drawable, gc)?;
+        let coords = t.flatten(points.iter().map(|p| (p.x, p.y)));
         unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-            let (r, g, b) = Self::color_to_rgb(gc.foreground);
-
-            // Convert points to flat array of i32, applying child window offset
-            let coords: Vec<i32> = points
-                .iter()
-                .flat_map(|p| vec![(p.x + x_offset) as i32, (p.y + y_offset) as i32])
-                .collect();
-
             macos_backend_fill_polygon(
                 self.handle,
-                is_window,
-                drawable_id,
+                t.is_window,
+                t.id,
                 coords.as_ptr(),
                 points.len() as i32,
-                r,
-                g,
-                b,
             );
-
-            Ok(())
         }
+        Ok(())
     }
 
     fn copy_area(
         &mut self,
         src: BackendDrawable,
         dst: BackendDrawable,
-        _gc: &BackendGC,
+        gc: &BackendGC,
         src_x: i16,
         src_y: i16,
         width: u16,
@@ -924,63 +1155,56 @@ impl Backend for MacOSBackend {
         dst_x: i16,
         dst_y: i16,
     ) -> BackendResult<()> {
-        unsafe {
-            let (src_is_window, src_drawable_id, src_x_offset, src_y_offset) =
-                self.get_drawable_id(src)?;
-            let (dst_is_window, dst_drawable_id, dst_x_offset, dst_y_offset) =
-                self.get_drawable_id(dst)?;
-
-            let result = macos_backend_copy_area(
+        let s = self.target(src)?;
+        let d = self.set_gc(dst, gc)?;
+        let result = unsafe {
+            macos_backend_copy_area(
                 self.handle,
-                src_is_window,
-                src_drawable_id,
-                dst_is_window,
-                dst_drawable_id,
-                (src_x + src_x_offset) as i32,
-                (src_y + src_y_offset) as i32,
+                s.is_window,
+                s.id,
+                d.is_window,
+                d.id,
+                src_x as i32 + s.x_off,
+                src_y as i32 + s.y_off,
                 width as i32,
                 height as i32,
-                (dst_x + dst_x_offset) as i32,
-                (dst_y + dst_y_offset) as i32,
-            );
-
-            if result != 0 {
-                Err("Failed to copy area".into())
-            } else {
-                Ok(())
-            }
+                dst_x as i32 + d.x_off,
+                dst_y as i32 + d.y_off,
+            )
+        };
+        if result != 0 {
+            Err("Failed to copy area".into())
+        } else {
+            Ok(())
         }
     }
 
-    fn create_pixmap(&mut self, width: u16, height: u16, _depth: u8) -> BackendResult<usize> {
-        unsafe {
-            let swift_id = macos_backend_create_pixmap(self.handle, width as i32, height as i32);
-
-            if swift_id <= 0 {
-                return Err("Failed to create pixmap".into());
-            }
-
-            let id = self.next_resource_id;
-            self.next_resource_id += 1;
-            self.pixmaps.insert(id, swift_id);
-
-            Ok(id)
+    fn create_pixmap(&mut self, width: u16, height: u16, depth: u8) -> BackendResult<usize> {
+        let swift_id =
+            unsafe { macos_backend_create_pixmap(self.handle, width as i32, height as i32) };
+        if swift_id <= 0 {
+            return Err("Failed to create pixmap".into());
         }
+
+        let id = self.next_resource_id;
+        self.next_resource_id += 1;
+        self.pixmaps.insert(id, PixmapData { swift_id, depth });
+        Ok(id)
     }
 
     fn free_pixmap(&mut self, pixmap: usize) -> BackendResult<()> {
-        unsafe {
-            if let Some(swift_id) = self.pixmaps.remove(&pixmap) {
-                macos_backend_free_pixmap(self.handle, swift_id);
+        if let Some(data) = self.pixmaps.remove(&pixmap) {
+            unsafe {
+                macos_backend_free_pixmap(self.handle, data.swift_id);
             }
-            Ok(())
         }
+        Ok(())
     }
 
     fn put_image(
         &mut self,
         drawable: BackendDrawable,
-        _gc: &BackendGC,
+        gc: &BackendGC,
         width: u16,
         height: u16,
         dst_x: i16,
@@ -989,28 +1213,48 @@ impl Backend for MacOSBackend {
         format: u8,
         data: &[u8],
     ) -> BackendResult<()> {
-        unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let depth1_target = self.is_depth1(drawable);
+        let pixels = image_to_bgrx(
+            width,
+            height,
+            depth,
+            format,
+            data,
+            gc.foreground,
+            gc.background,
+            depth1_target,
+        )
+        .ok_or_else(|| {
+            format!(
+                "Unsupported or truncated image (format {}, depth {}, {} bytes)",
+                format,
+                depth,
+                data.len()
+            )
+        })?;
+        let t = self.set_gc(drawable, gc)?;
 
-            let result = macos_backend_put_image(
+        let result = unsafe {
+            macos_backend_put_image(
                 self.handle,
-                is_window,
-                drawable_id,
+                t.is_window,
+                t.id,
                 width as i32,
                 height as i32,
-                (dst_x + x_offset) as i32,
-                (dst_y + y_offset) as i32,
-                depth as i32,
-                format as i32,
-                data.as_ptr(),
-                data.len() as i32,
-            );
+                dst_x as i32 + t.x_off,
+                dst_y as i32 + t.y_off,
+                pixels.as_ptr(),
+                pixels.len() as i32,
+            )
+        };
 
-            if result != 0 {
-                Err("Failed to put image".into())
-            } else {
-                Ok(())
-            }
+        if result != 0 {
+            Err("Failed to put image".into())
+        } else {
+            Ok(())
         }
     }
 
@@ -1024,32 +1268,32 @@ impl Backend for MacOSBackend {
         _plane_mask: u32,
         _format: u8,
     ) -> BackendResult<(u8, u32, Vec<u8>)> {
-        unsafe {
-            let (is_window, drawable_id, x_offset, y_offset) = self.get_drawable_id(drawable)?;
-            let depth = 24u8;
-            let visual = 0x21u32; // TrueColor visual
+        let t = self.target(drawable)?;
+        let depth = 24u8;
+        let visual = 0x21u32; // TrueColor visual
 
-            // Allocate buffer for 32bpp RGBA data
-            let buffer_size = (width as usize) * (height as usize) * 4;
-            let mut buffer = vec![0u8; buffer_size];
+        // 32bpp little-endian BGRX (ZPixmap, depth 24)
+        let buffer_size = (width as usize) * (height as usize) * 4;
+        let mut buffer = vec![0u8; buffer_size];
 
-            let result = macos_backend_get_image(
+        let result = unsafe {
+            macos_backend_get_image(
                 self.handle,
-                is_window,
-                drawable_id,
-                (x + x_offset) as i32,
-                (y + y_offset) as i32,
+                t.is_window,
+                t.id,
+                x as i32 + t.x_off,
+                y as i32 + t.y_off,
                 width as i32,
                 height as i32,
                 buffer.as_mut_ptr(),
                 buffer_size as i32,
-            );
+            )
+        };
 
-            if result != 0 {
-                Err("Failed to get image".into())
-            } else {
-                Ok((depth, visual, buffer))
-            }
+        if result != 0 {
+            Err("Failed to get image".into())
+        } else {
+            Ok((depth, visual, buffer))
         }
     }
 
@@ -1357,5 +1601,93 @@ impl Drop for MacOSBackend {
                 macos_backend_destroy(self.handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(out: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes([out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3]])
+    }
+
+    #[test]
+    fn xy_bitmap_uses_foreground_and_background() {
+        // 3x2 bitmap, LSB first, 4-byte scanline pad: row0 = 101, row1 = 010
+        let data = [0b101, 0, 0, 0, 0b010, 0, 0, 0];
+        let out = image_to_bgrx(3, 2, 1, 0, &data, 0x123456, 0xabcdef, false).unwrap();
+        let px: Vec<u32> = (0..6).map(|i| pixel(&out, i) & 0xffffff).collect();
+        assert_eq!(
+            px,
+            vec![0x123456, 0xabcdef, 0x123456, 0xabcdef, 0x123456, 0xabcdef]
+        );
+        assert!((0..6).all(|i| out[i * 4 + 3] == 0xff));
+    }
+
+    #[test]
+    fn depth1_target_stores_black_and_white() {
+        let data = [0b01, 0, 0, 0];
+        let out = image_to_bgrx(2, 1, 1, 0, &data, 1, 0, true).unwrap();
+        assert_eq!(pixel(&out, 0) & 0xffffff, 0xffffff);
+        assert_eq!(pixel(&out, 1) & 0xffffff, 0);
+    }
+
+    #[test]
+    fn zpixmap_depth24_is_32bpp() {
+        // Two BGRX pixels: red, green (pad byte ignored)
+        let data = [0x00, 0x00, 0xff, 0x00, 0x00, 0xff, 0x00, 0x7f];
+        let out = image_to_bgrx(2, 1, 24, 2, &data, 0, 0, false).unwrap();
+        assert_eq!(pixel(&out, 0), 0xffff0000);
+        assert_eq!(pixel(&out, 1), 0xff00ff00);
+        // Truncated data is rejected
+        assert!(image_to_bgrx(2, 2, 24, 2, &data, 0, 0, false).is_none());
+    }
+
+    #[test]
+    fn xy_pixmap_planes_msb_first() {
+        // depth 2, 1x1: plane 0 (MSB) = 1, plane 1 = 0 -> pixel 0b10
+        let data = [1, 0, 0, 0, 0, 0, 0, 0];
+        let out = image_to_bgrx(1, 1, 2, 1, &data, 0, 0, false).unwrap();
+        assert_eq!(pixel(&out, 0) & 0xffffff, 2);
+    }
+
+    #[test]
+    fn gc_packing() {
+        let gc = BackendGC {
+            function: GCFunction::Xor,
+            foreground: 0xff12_3456,
+            line_style: LineStyle::DoubleDash,
+            tile: Some(7),
+            ts_x_origin: -2,
+            clip_x_origin: 3,
+            clip_rectangles: Some(vec![]),
+            dash_offset: 5,
+            ..Default::default()
+        };
+        let v = pack_gc(&gc, false, 10, 20, |p| if p == Some(7) { 42 } else { 0 });
+        assert_eq!(v.len(), GC_VALUE_COUNT);
+        assert_eq!(v[0], 6);
+        assert_eq!(v[1], -1); // all planes
+        assert_eq!(v[2], 0x123456);
+        assert_eq!(v[5], 2);
+        assert_eq!((v[11], v[12]), (42, 0));
+        assert_eq!((v[13], v[14]), (8, 20));
+        assert_eq!((v[15], v[16]), (13, 20));
+        assert_eq!((v[17], v[18], v[19]), (0, 1, 5));
+
+        let bitmap = pack_gc(
+            &BackendGC {
+                foreground: 1,
+                background: 0,
+                plane_mask: 1,
+                ..Default::default()
+            },
+            true,
+            0,
+            0,
+            |_| 0,
+        );
+        assert_eq!((bitmap[1], bitmap[2], bitmap[3]), (-1, 0xffffff, 0));
     }
 }
