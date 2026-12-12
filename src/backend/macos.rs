@@ -11,6 +11,9 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
+#[path = "macos_clipboard.rs"]
+mod clipboard;
+
 // FFI declarations for Swift backend
 type BackendHandle = *mut std::ffi::c_void;
 
@@ -508,6 +511,9 @@ pub struct MacOSBackend {
     /// Event queue for polled events
     event_queue: Vec<BackendEvent>,
 
+    /// NSPasteboard bridge state (see macos_clipboard.rs)
+    clipboard: clipboard::MacClipboard,
+
     /// Debug mode flag
     debug: bool,
 
@@ -531,6 +537,7 @@ impl MacOSBackend {
             fonts: FontTable::default(),
             next_resource_id: 1,
             event_queue: Vec::new(),
+            clipboard: clipboard::MacClipboard::default(),
             debug: false,
             cursor_hidden: false,
         }
@@ -1464,6 +1471,10 @@ impl Backend for MacOSBackend {
                 }
             }
 
+            let mut clipboard_events = Vec::new();
+            self.clip_poll(&mut clipboard_events);
+            self.event_queue.extend(clipboard_events);
+
             Ok(std::mem::take(&mut self.event_queue))
         }
     }
@@ -1830,6 +1841,31 @@ impl Backend for MacOSBackend {
             registry: "iso10646".to_string(),
             encoding: "1".to_string(),
         }))
+    }
+
+    fn clipboard_supported(&self, selection: ClipboardSelection) -> bool {
+        selection == ClipboardSelection::Clipboard
+    }
+
+    fn clipboard_set_text(
+        &mut self,
+        selection: ClipboardSelection,
+        text: &str,
+    ) -> BackendResult<()> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(());
+        }
+        self.clip_set_text(text)
+    }
+
+    fn clipboard_get_text(
+        &mut self,
+        selection: ClipboardSelection,
+    ) -> BackendResult<Option<String>> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(None);
+        }
+        self.clip_get_text()
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {

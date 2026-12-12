@@ -2274,6 +2274,48 @@ public func macos_backend_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
     free(ptr)
 }
 
+// MARK: - Clipboard (NSPasteboard)
+
+/// Run `body` on the main (AppKit) thread and return its result
+private func clipboardOnMain<T>(_ body: () -> T) -> T {
+    if Thread.isMainThread {
+        return body()
+    }
+    return DispatchQueue.main.sync(execute: body)
+}
+
+/// Current changeCount of the general pasteboard
+@_cdecl("macos_backend_clipboard_change_count")
+public func macos_backend_clipboard_change_count() -> Int64 {
+    return clipboardOnMain { () -> Int64 in Int64(NSPasteboard.general.changeCount) }
+}
+
+/// Replace the general pasteboard contents with UTF-8 `text`.
+/// Returns the new changeCount, or -1 on failure.
+@_cdecl("macos_backend_clipboard_set_text")
+public func macos_backend_clipboard_set_text(_ text: UnsafePointer<CChar>) -> Int64 {
+    let string = String(cString: text)
+    return clipboardOnMain { () -> Int64 in
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        if !pasteboard.setString(string, forType: .string) {
+            return -1
+        }
+        return Int64(pasteboard.changeCount)
+    }
+}
+
+/// Text on the general pasteboard as a malloc'd UTF-8 string (free it with
+/// macos_backend_free_string), or NULL when it holds no text
+@_cdecl("macos_backend_clipboard_get_text")
+public func macos_backend_clipboard_get_text() -> UnsafeMutablePointer<CChar>? {
+    let text = clipboardOnMain { () -> String? in NSPasteboard.general.string(forType: .string) }
+    guard let string = text else {
+        return nil
+    }
+    return strdup(string)
+}
+
 // MARK: - Run Loop
 
 /// Run the NSApplication event loop. This function never returns.
