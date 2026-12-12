@@ -97,6 +97,210 @@ fn pat_rop_for(function: GCFunction) -> ROP_CODE {
     rop3_code((apply_gc_function(function, 0xf0, 0xaa) & 0xff) as u8)
 }
 
+/// Planes of a 24-bit TrueColor pixel
+const PIXEL_PLANES: u32 = 0x00ff_ffff;
+
+/// Combine a source pixel into a destination pixel with an X11 GC function,
+/// changing only the planes selected by `plane_mask`
+fn combine_pixel(function: GCFunction, plane_mask: u32, src: u32, dst: u32) -> u32 {
+    let value = apply_gc_function(function, src, dst);
+    ((value & plane_mask) | (dst & !plane_mask)) & PIXEL_PLANES
+}
+
+/// Apply `src` to `dst` pixel by pixel with the GC function and plane mask,
+/// only where `coverage` is set (everywhere when None)
+fn composite_pixels(
+    function: GCFunction,
+    plane_mask: u32,
+    src: &[u32],
+    dst: &mut [u32],
+    coverage: Option<&[bool]>,
+) {
+    for (i, (d, &s)) in dst.iter_mut().zip(src).enumerate() {
+        if coverage.is_none_or(|c| c.get(i).copied().unwrap_or(false)) {
+            *d = combine_pixel(function, plane_mask, s, *d);
+        }
+    }
+}
+
+/// Merge the pixels a GDI operation produced (`after`) into the pixels from
+/// before it ran: only planes in `plane_mask` change, and only where
+/// `covered(i)` holds (e.g. stipple 1 bits).
+fn merge_planes(
+    before: &mut [u32],
+    after: &[u32],
+    plane_mask: u32,
+    covered: impl Fn(usize) -> bool,
+) {
+    for (i, (b, &a)) in before.iter_mut().zip(after).enumerate() {
+        if covered(i) {
+            *b = ((a & plane_mask) | (*b & !plane_mask)) & PIXEL_PLANES;
+        }
+    }
+}
+
+/// Stipple bit for drawable pixel (x, y): the `w` x `h` stipple is tiled
+/// from the tile/stipple origin (`ox`, `oy`)
+fn stipple_bit(bits: &[bool], w: i32, h: i32, ox: i32, oy: i32, x: i32, y: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return true;
+    }
+    let sx = (x - ox).rem_euclid(w);
+    let sy = (y - oy).rem_euclid(h);
+    bits.get((sy * w + sx) as usize).copied().unwrap_or(false)
+}
+
+/// How a pen/brush drawing operation is carried out for a GC
+#[derive(Debug, Clone, PartialEq)]
+enum PenPlan {
+    /// Nothing can change (NoOp function or no writable planes)
+    Skip,
+    /// Draw directly with GDI raster ops using this (possibly rewritten) GC
+    Direct(BackendGC),
+    /// Draw with this GC, then merge the result into the original pixels
+    /// through the plane mask and, if `stippled`, only on stipple 1 bits
+    Snapshot { gc: BackendGC, stippled: bool },
+}
+
+/// Whether a Stippled fill with `function` is exact in a single pattern-
+/// brush pass (0 bits contribute a zero source) or GXcopy's mask passes
+fn stipple_single_pass_exact(function: GCFunction) -> bool {
+    matches!(
+        function,
+        GCFunction::Copy
+            | GCFunction::Xor
+            | GCFunction::Or
+            | GCFunction::AndInverted
+            | GCFunction::NoOp
+    )
+}
+
+/// Fold a partial plane mask into the GC function and colours where that is
+/// exact, so GDI raster ops can be used directly. Tiles cannot be rewritten
+/// (only functions ignoring the source qualify then).
+fn fold_plane_mask(gc: &BackendGC) -> Option<BackendGC> {
+    let pm = gc.plane_mask & PIXEL_PLANES;
+    let mut g = gc.clone();
+    g.plane_mask = !0;
+    let ignores_source = matches!(
+        gc.function,
+        GCFunction::Invert | GCFunction::Clear | GCFunction::Set
+    );
+    if gc.fill_style == FillStyle::Tiled && !ignores_source {
+        return None;
+    }
+    let set_source = |g: &mut BackendGC, function: GCFunction, colour: u32| {
+        g.function = function;
+        g.foreground = colour;
+        g.background = colour;
+        if g.fill_style != FillStyle::Stippled {
+            g.fill_style = FillStyle::Solid;
+        }
+    };
+    match gc.function {
+        // d ^ (s & pm), d | (s & pm)
+        GCFunction::Xor | GCFunction::Or => {
+            g.foreground &= pm;
+            g.background &= pm;
+        }
+        // d & (s | !pm)
+        GCFunction::And => {
+            g.foreground = (g.foreground | !pm) & PIXEL_PLANES;
+            g.background = (g.background | !pm) & PIXEL_PLANES;
+        }
+        GCFunction::Invert => set_source(&mut g, GCFunction::Xor, pm),
+        GCFunction::Clear => set_source(&mut g, GCFunction::And, !pm & PIXEL_PLANES),
+        GCFunction::Set => set_source(&mut g, GCFunction::Or, pm),
+        _ => return None,
+    }
+    Some(g)
+}
+
+/// Decide how to draw a pen (`fill == false`) or brush (`fill == true`)
+/// operation so that the GC function, plane mask and Stippled fills are
+/// exact.
+fn plan_pen_op(gc: &BackendGC, fill: bool) -> PenPlan {
+    let pm = gc.plane_mask & PIXEL_PLANES;
+    if pm == 0 || gc.function == GCFunction::NoOp {
+        return PenPlan::Skip;
+    }
+    let stippled = fill && gc.fill_style == FillStyle::Stippled;
+    let exact = |g: &BackendGC| !stippled || stipple_single_pass_exact(g.function);
+    let direct = if pm == PIXEL_PLANES {
+        Some(gc.clone())
+    } else {
+        fold_plane_mask(gc)
+    };
+    match direct {
+        Some(g) if exact(&g) => PenPlan::Direct(g),
+        _ => {
+            let mut g = gc.clone();
+            g.plane_mask = !0;
+            if stippled {
+                // Paint solid; the stipple is applied by the merge
+                g.fill_style = FillStyle::Solid;
+            }
+            PenPlan::Snapshot { gc: g, stippled }
+        }
+    }
+}
+
+/// Intersect rectangle (x, y, w, h) with (0, 0, bw, bh)
+fn clip_rect(x: i32, y: i32, w: i32, h: i32, bw: i32, bh: i32) -> Option<(i32, i32, i32, i32)> {
+    let x0 = x.max(0);
+    let y0 = y.max(0);
+    let x1 = (x + w).min(bw);
+    let y1 = (y + h).min(bh);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Clip a CopyArea to the source and destination bounds. Returns
+/// (src_x, src_y, dst_x, dst_y, width, height); areas outside the source are
+/// not copied (X11 leaves the destination untouched there).
+#[allow(clippy::too_many_arguments)]
+fn clip_copy_area(
+    src_x: i32,
+    src_y: i32,
+    width: i32,
+    height: i32,
+    dst_x: i32,
+    dst_y: i32,
+    src_size: (i32, i32),
+    dst_size: (i32, i32),
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    let (sx, sy, w, h) = clip_rect(src_x, src_y, width, height, src_size.0, src_size.1)?;
+    let (dx, dy) = (dst_x + sx - src_x, dst_y + sy - src_y);
+    let (dx2, dy2, w2, h2) = clip_rect(dx, dy, w, h, dst_size.0, dst_size.1)?;
+    Some((sx + dx2 - dx, sy + dy2 - dy, dx2, dy2, w2, h2))
+}
+
+/// Bounding box (x, y, width, height) of (x0, y0, x1, y1) boxes (x1/y1
+/// exclusive); None if there are no non-empty boxes
+fn bounding_box(boxes: impl Iterator<Item = (i32, i32, i32, i32)>) -> Option<(i32, i32, i32, i32)> {
+    let mut acc: Option<(i32, i32, i32, i32)> = None;
+    for (x0, y0, x1, y1) in boxes {
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        acc = Some(match acc {
+            None => (x0, y0, x1, y1),
+            Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+        });
+    }
+    acc.map(|(x0, y0, x1, y1)| (x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Copy the `w` x `h` sub-rectangle at (`x`, `y`) out of a row-major image
+/// with `stride` pixels per row
+fn sub_rect<T: Copy>(data: &[T], stride: i32, x: i32, y: i32, w: i32, h: i32) -> Vec<T> {
+    let mut out = Vec::with_capacity((w * h).max(0) as usize);
+    for row in y..y + h {
+        let start = (row * stride + x) as usize;
+        out.extend_from_slice(&data[start..start + w as usize]);
+    }
+    out
+}
+
 /// Build a PS_USERSTYLE dash array from the GC dash list and dash offset.
 ///
 /// GDI style arrays always start with an "on" segment, so the X11 dash offset
@@ -247,6 +451,10 @@ pub struct WindowsBackend {
     /// kept so they can be rebuilt by RecolorCursor
     bitmap_cursors: HashMap<usize, BitmapCursor>,
 
+    /// Bitmap cursors freed by the client while windows still use them;
+    /// destroyed once no window refers to them any more
+    orphan_cursors: Vec<HCURSOR>,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -271,6 +479,7 @@ impl WindowsBackend {
             pixmaps: HashMap::new(),
             cursors: HashMap::new(),
             bitmap_cursors: HashMap::new(),
+            orphan_cursors: Vec::new(),
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
@@ -532,8 +741,12 @@ impl WindowsBackend {
         Some((w, h, pixels.into_iter().map(|p| p != 0).collect()))
     }
 
-    /// Create a 32bpp top-down DIB section filled with `pixels` (0xAARRGGBB)
-    unsafe fn create_dib(w: i32, h: i32, pixels: &[u32]) -> HBITMAP {
+    /// Create a zero-filled 32bpp top-down DIB section; returns the bitmap
+    /// and a pointer to its `w * h` pixels
+    unsafe fn create_dib_section(w: i32, h: i32) -> Option<(HBITMAP, *mut u32)> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         let mut bmi: BITMAPINFO = mem::zeroed();
         bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = w;
@@ -543,10 +756,228 @@ impl WindowsBackend {
         bmi.bmiHeader.biCompression = BI_RGB;
         let mut bits: *mut core::ffi::c_void = ptr::null_mut();
         let hbm = CreateDIBSection(0, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
-        if hbm != 0 && !bits.is_null() {
-            ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+        if hbm == 0 || bits.is_null() {
+            if hbm != 0 {
+                DeleteObject(hbm);
+            }
+            return None;
         }
-        hbm
+        ptr::write_bytes(bits as *mut u32, 0, (w * h) as usize);
+        Some((hbm, bits as *mut u32))
+    }
+
+    /// Create a 32bpp top-down DIB section filled with `pixels` (0xAARRGGBB)
+    unsafe fn create_dib(w: i32, h: i32, pixels: &[u32]) -> HBITMAP {
+        match Self::create_dib_section(w, h) {
+            Some((hbm, bits)) => {
+                let n = pixels.len().min((w * h) as usize);
+                ptr::copy_nonoverlapping(pixels.as_ptr(), bits, n);
+                hbm
+            }
+            None => 0,
+        }
+    }
+
+    /// Size of the bitmap selected into a memory DC (window backing store or
+    /// pixmap)
+    unsafe fn dc_bitmap_size(hdc: HDC) -> Option<(i32, i32)> {
+        let hbm = GetCurrentObject(hdc, OBJ_BITMAP as u32);
+        if hbm == 0 {
+            return None;
+        }
+        let mut bm: BITMAP = mem::zeroed();
+        if GetObjectW(
+            hbm,
+            mem::size_of::<BITMAP>() as i32,
+            &mut bm as *mut BITMAP as *mut _,
+        ) == 0
+        {
+            return None;
+        }
+        Some((bm.bmWidth, bm.bmHeight))
+    }
+
+    /// Read the `w` x `h` pixels at (`x`, `y`) of a DC as 0x00RRGGBB values
+    unsafe fn read_dc_rect(hdc: HDC, x: i32, y: i32, w: i32, h: i32) -> Option<Vec<u32>> {
+        let (dib, bits) = Self::create_dib_section(w, h)?;
+        let tmp = CreateCompatibleDC(hdc);
+        let old = SelectObject(tmp, dib);
+        BitBlt(tmp, 0, 0, w, h, hdc, x, y, SRCCOPY);
+        GdiFlush();
+        let pixels = std::slice::from_raw_parts(bits, (w * h) as usize)
+            .iter()
+            .map(|p| p & PIXEL_PLANES)
+            .collect();
+        SelectObject(tmp, old);
+        DeleteDC(tmp);
+        DeleteObject(dib);
+        Some(pixels)
+    }
+
+    /// Write 0x00RRGGBB pixels to the `w` x `h` area at (`x`, `y`) of a DC
+    /// (BitBlt, so the DC's clip region applies)
+    unsafe fn write_dc_rect(hdc: HDC, x: i32, y: i32, w: i32, h: i32, pixels: &[u32]) {
+        let dib = Self::create_dib(w, h, pixels);
+        if dib == 0 {
+            return;
+        }
+        let tmp = CreateCompatibleDC(hdc);
+        let old = SelectObject(tmp, dib);
+        BitBlt(hdc, x, y, w, h, tmp, 0, 0, SRCCOPY);
+        SelectObject(tmp, old);
+        DeleteDC(tmp);
+        DeleteObject(dib);
+    }
+
+    /// Run a GDI operation on the (`x`, `y`, `w`, `h`) area of `hdc` and keep
+    /// its effect only in the planes of `plane_mask` and where
+    /// `covered(x, y)` holds; everything else keeps its previous value.
+    unsafe fn with_pixel_merge(
+        hdc: HDC,
+        (x, y, w, h): (i32, i32, i32, i32),
+        plane_mask: u32,
+        covered: impl Fn(i32, i32) -> bool,
+        op: impl FnOnce(),
+    ) -> BackendResult<()> {
+        let mut before = Self::read_dc_rect(hdc, x, y, w, h).ok_or("Failed to read pixels")?;
+        op();
+        let after = Self::read_dc_rect(hdc, x, y, w, h).ok_or("Failed to read pixels")?;
+        merge_planes(&mut before, &after, plane_mask, |i| {
+            covered(x + i as i32 % w, y + i as i32 / w)
+        });
+        Self::write_dc_rect(hdc, x, y, w, h, &before);
+        Ok(())
+    }
+
+    /// Run a pen (`fill == false`) or brush (`fill == true`) drawing
+    /// operation with exact GC function, plane mask and Stippled semantics.
+    /// `draw` is called with the DC prepared by [`Self::begin_op`] and the GC
+    /// to draw with (which may differ from `gc`, see [`plan_pen_op`]).
+    /// `bbox` bounds the pixels the operation can touch (None = anywhere).
+    unsafe fn run_gc_op(
+        &self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        fill: bool,
+        bbox: Option<(i32, i32, i32, i32)>,
+        mut draw: impl FnMut(&Self, HDC, &BackendGC),
+    ) -> BackendResult<()> {
+        let hdc = self.get_dc(drawable)?;
+        match plan_pen_op(gc, fill) {
+            PenPlan::Skip => {}
+            PenPlan::Direct(g) => {
+                let saved = self.begin_op(hdc, &g);
+                draw(self, hdc, &g);
+                Self::end_op(hdc, saved);
+            }
+            PenPlan::Snapshot { gc: g, stippled } => {
+                let Some((bw, bh)) = Self::dc_bitmap_size(hdc) else {
+                    return Ok(());
+                };
+                let (x, y, w, h) = bbox.unwrap_or((0, 0, bw, bh));
+                let Some(rect) = clip_rect(x, y, w, h, bw, bh) else {
+                    return Ok(());
+                };
+                let stipple = if stippled {
+                    gc.stipple.and_then(|s| self.read_bitmap_bits(s))
+                } else {
+                    None
+                };
+                let (ox, oy) = (gc.ts_x_origin as i32, gc.ts_y_origin as i32);
+                Self::with_pixel_merge(
+                    hdc,
+                    rect,
+                    gc.plane_mask & PIXEL_PLANES,
+                    |px, py| match &stipple {
+                        Some((sw, sh, bits)) => stipple_bit(bits, *sw, *sh, ox, oy, px, py),
+                        None => true,
+                    },
+                    || {
+                        let saved = self.begin_op(hdc, &g);
+                        draw(self, hdc, &g);
+                        Self::end_op(hdc, saved);
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Apply `src` pixels (`w` x `h` at `x`, `y`) to a DC with the GC
+    /// function, plane mask and clip, only where `coverage` is set
+    unsafe fn composite(
+        &self,
+        hdc: HDC,
+        gc: &BackendGC,
+        (x, y, w, h): (i32, i32, i32, i32),
+        src: &[u32],
+        coverage: Option<&[bool]>,
+    ) {
+        let Some((bw, bh)) = Self::dc_bitmap_size(hdc) else {
+            return;
+        };
+        let Some((cx, cy, cw, ch)) = clip_rect(x, y, w, h, bw, bh) else {
+            return;
+        };
+        let src = sub_rect(src, w, cx - x, cy - y, cw, ch);
+        let coverage = coverage.map(|c| sub_rect(c, w, cx - x, cy - y, cw, ch));
+        let Some(mut dst) = Self::read_dc_rect(hdc, cx, cy, cw, ch) else {
+            return;
+        };
+        composite_pixels(
+            gc.function,
+            gc.plane_mask,
+            &src,
+            &mut dst,
+            coverage.as_deref(),
+        );
+        let saved = self.begin_op(hdc, gc);
+        Self::write_dc_rect(hdc, cx, cy, cw, ch, &dst);
+        Self::end_op(hdc, saved);
+    }
+
+    /// Text with a raster op or plane mask: render the glyph coverage into a
+    /// scratch bitmap with the DC's font and alignment, then composite the
+    /// foreground through it
+    unsafe fn draw_text_composite(&self, hdc: HDC, gc: &BackendGC, x: i32, y: i32, text: &[u16]) {
+        let n = text.len() as i32;
+        let mut size: SIZE = mem::zeroed();
+        if GetTextExtentPoint32W(hdc, text.as_ptr(), n, &mut size) == 0
+            || size.cx <= 0
+            || size.cy <= 0
+        {
+            return;
+        }
+        // Room for any text alignment plus overhangs around the reference
+        // point (rx, ry)
+        let margin = size.cy / 2 + 2;
+        let (rx, ry) = (size.cx + margin, size.cy + margin);
+        let (w, h) = (2 * rx, 2 * ry);
+        let Some((dib, bits)) = Self::create_dib_section(w, h) else {
+            return;
+        };
+        let tmp = CreateCompatibleDC(hdc);
+        let old_bm = SelectObject(tmp, dib);
+        let old_font = SelectObject(tmp, GetCurrentObject(hdc, OBJ_FONT as u32));
+        SetTextAlign(tmp, GetTextAlign(hdc) & !TA_UPDATECP);
+        SetTextColor(tmp, rgb(255, 255, 255));
+        SetBkMode(tmp, TRANSPARENT as i32);
+        TextOutW(tmp, rx, ry, text.as_ptr(), n);
+        GdiFlush();
+        let coverage: Vec<bool> = std::slice::from_raw_parts(bits, (w * h) as usize)
+            .iter()
+            .map(|&p| {
+                let (r, g, b) = color_to_rgb(p);
+                r.max(g).max(b) >= 0x80
+            })
+            .collect();
+        SelectObject(tmp, old_font);
+        SelectObject(tmp, old_bm);
+        DeleteDC(tmp);
+        DeleteObject(dib);
+
+        let src = vec![gc.foreground & PIXEL_PLANES; coverage.len()];
+        self.composite(hdc, gc, (x - rx, y - ry, w, h), &src, Some(&coverage));
     }
 
     /// Create a pattern brush from 0x00RRGGBB pixels
@@ -563,8 +994,10 @@ impl WindowsBackend {
     /// Brushes (with the GC function to apply each with) implementing the
     /// GC fill style. Solid -> fg; Tiled -> tile pattern; OpaqueStippled ->
     /// fg/bg pattern; Stippled -> mask-then-paint passes so 0 bits leave the
-    /// destination untouched (exact for GXcopy; other functions are applied
-    /// to the 1 bits with 0 bits contributing a zero source).
+    /// destination untouched for GXcopy; other functions are applied to the
+    /// 1 bits with 0 bits contributing a zero source, which is exact for the
+    /// functions accepted by [`stipple_single_pass_exact`] ([`plan_pen_op`]
+    /// routes the others through a stipple-masked merge).
     unsafe fn fill_brushes(&self, gc: &BackendGC) -> Vec<(HBRUSH, GCFunction)> {
         let solid = |color: u32| {
             let (r, g, b) = color_to_rgb(color);
@@ -779,6 +1212,20 @@ impl WindowsBackend {
         hcursor
     }
 
+    /// Destroy freed bitmap cursors that no window uses any more
+    fn reap_orphan_cursors(&mut self) {
+        let windows = &self.windows;
+        self.orphan_cursors.retain(|&h| {
+            let in_use = windows.values().any(|w| w.cursor == h);
+            if !in_use {
+                unsafe {
+                    DestroyCursor(h);
+                }
+            }
+            in_use
+        });
+    }
+
     /// Point every window using `old` at `new` (after a cursor is rebuilt)
     unsafe fn replace_window_cursor(&mut self, old: HCURSOR, new: HCURSOR) {
         for data in self.windows.values_mut() {
@@ -972,6 +1419,7 @@ impl Backend for WindowsBackend {
                 ReleaseDC(data.hwnd, data.hdc);
                 DestroyWindow(data.hwnd);
             }
+            self.reap_orphan_cursors();
             Ok(())
         }
     }
@@ -1113,20 +1561,18 @@ impl Backend for WindowsBackend {
         height: u16,
     ) -> BackendResult<()> {
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let saved = self.begin_op(hdc, gc);
-            // X11 rectangle outlines cover width+1 x height+1 pixels
-            Self::stroke_with_pens(hdc, gc, || {
-                Rectangle(
-                    hdc,
-                    x as i32,
-                    y as i32,
-                    x as i32 + width as i32 + 1,
-                    y as i32 + height as i32 + 1,
-                );
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+            self.run_gc_op(drawable, gc, false, None, |_, hdc, gc| {
+                // X11 rectangle outlines cover width+1 x height+1 pixels
+                Self::stroke_with_pens(hdc, gc, || {
+                    Rectangle(
+                        hdc,
+                        x as i32,
+                        y as i32,
+                        x as i32 + width as i32 + 1,
+                        y as i32 + height as i32 + 1,
+                    );
+                });
+            })
         }
     }
 
@@ -1157,31 +1603,40 @@ impl Backend for WindowsBackend {
         gc: &BackendGC,
         rectangles: &[crate::protocol::Rectangle],
     ) -> BackendResult<()> {
+        let bbox = bounding_box(rectangles.iter().map(|r| {
+            (
+                r.x as i32,
+                r.y as i32,
+                r.x as i32 + r.width as i32,
+                r.y as i32 + r.height as i32,
+            )
+        }));
+        if bbox.is_none() {
+            return Ok(());
+        }
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let saved = self.begin_op(hdc, gc);
-            // PatBlt honours the raster op (FillRect always copies)
-            for (brush, function) in self.fill_brushes(gc) {
-                if brush == 0 {
-                    continue;
+            self.run_gc_op(drawable, gc, true, bbox, |this, hdc, gc| {
+                // PatBlt honours the raster op (FillRect always copies)
+                for (brush, function) in this.fill_brushes(gc) {
+                    if brush == 0 {
+                        continue;
+                    }
+                    let old_brush = SelectObject(hdc, brush);
+                    let rop = pat_rop_for(function);
+                    for r in rectangles {
+                        PatBlt(
+                            hdc,
+                            r.x as i32,
+                            r.y as i32,
+                            r.width as i32,
+                            r.height as i32,
+                            rop,
+                        );
+                    }
+                    SelectObject(hdc, old_brush);
+                    DeleteObject(brush);
                 }
-                let old_brush = SelectObject(hdc, brush);
-                let rop = pat_rop_for(function);
-                for r in rectangles {
-                    PatBlt(
-                        hdc,
-                        r.x as i32,
-                        r.y as i32,
-                        r.width as i32,
-                        r.height as i32,
-                        rop,
-                    );
-                }
-                SelectObject(hdc, old_brush);
-                DeleteObject(brush);
-            }
-            Self::end_op(hdc, saved);
-            Ok(())
+            })
         }
     }
 
@@ -1206,22 +1661,20 @@ impl Backend for WindowsBackend {
         if points.len() < 2 {
             return Ok(());
         }
+        let win_points: Vec<POINT> = points
+            .iter()
+            .map(|p| POINT {
+                x: p.x as i32,
+                y: p.y as i32,
+            })
+            .collect();
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let win_points: Vec<POINT> = points
-                .iter()
-                .map(|p| POINT {
-                    x: p.x as i32,
-                    y: p.y as i32,
-                })
-                .collect();
-            let saved = self.begin_op(hdc, gc);
-            // Polyline keeps joins and continues the dash pattern across vertices
-            Self::stroke_with_pens(hdc, gc, || {
-                Polyline(hdc, win_points.as_ptr(), win_points.len() as i32);
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+            self.run_gc_op(drawable, gc, false, None, |_, hdc, gc| {
+                // Polyline keeps joins and continues the dash pattern across vertices
+                Self::stroke_with_pens(hdc, gc, || {
+                    Polyline(hdc, win_points.as_ptr(), win_points.len() as i32);
+                });
+            })
         }
     }
 
@@ -1232,16 +1685,14 @@ impl Backend for WindowsBackend {
         segments: &[(i16, i16, i16, i16)],
     ) -> BackendResult<()> {
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let saved = self.begin_op(hdc, gc);
-            Self::stroke_with_pens(hdc, gc, || {
-                for &(x1, y1, x2, y2) in segments {
-                    MoveToEx(hdc, x1 as i32, y1 as i32, ptr::null_mut());
-                    LineTo(hdc, x2 as i32, y2 as i32);
-                }
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+            self.run_gc_op(drawable, gc, false, None, |_, hdc, gc| {
+                Self::stroke_with_pens(hdc, gc, || {
+                    for &(x1, y1, x2, y2) in segments {
+                        MoveToEx(hdc, x1 as i32, y1 as i32, ptr::null_mut());
+                        LineTo(hdc, x2 as i32, y2 as i32);
+                    }
+                });
+            })
         }
     }
 
@@ -1251,31 +1702,35 @@ impl Backend for WindowsBackend {
         gc: &BackendGC,
         points: &[Point],
     ) -> BackendResult<()> {
+        let bbox = bounding_box(
+            points
+                .iter()
+                .map(|p| (p.x as i32, p.y as i32, p.x as i32 + 1, p.y as i32 + 1)),
+        );
+        if bbox.is_none() {
+            return Ok(());
+        }
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let (r, g, b) = color_to_rgb(gc.foreground);
-            let color = rgb(r, g, b);
-            let saved = self.begin_op(hdc, gc);
-
-            if gc.function == GCFunction::Copy {
-                // SetPixel honours the clip region
-                for point in points {
-                    SetPixel(hdc, point.x as i32, point.y as i32, color);
+            self.run_gc_op(drawable, gc, false, bbox, |_, hdc, gc| {
+                let (r, g, b) = color_to_rgb(gc.foreground);
+                let color = rgb(r, g, b);
+                if gc.function == GCFunction::Copy {
+                    // SetPixel honours the clip region
+                    for point in points {
+                        SetPixel(hdc, point.x as i32, point.y as i32, color);
+                    }
+                } else {
+                    // Raster ops need PatBlt with a solid brush
+                    let brush = CreateSolidBrush(color);
+                    let old_brush = SelectObject(hdc, brush);
+                    let rop = pat_rop_for(gc.function);
+                    for point in points {
+                        PatBlt(hdc, point.x as i32, point.y as i32, 1, 1, rop);
+                    }
+                    SelectObject(hdc, old_brush);
+                    DeleteObject(brush);
                 }
-            } else {
-                // Raster ops need PatBlt with a solid brush
-                let brush = CreateSolidBrush(color);
-                let old_brush = SelectObject(hdc, brush);
-                let rop = pat_rop_for(gc.function);
-                for point in points {
-                    PatBlt(hdc, point.x as i32, point.y as i32, 1, 1, rop);
-                }
-                SelectObject(hdc, old_brush);
-                DeleteObject(brush);
-            }
-
-            Self::end_op(hdc, saved);
-            Ok(())
+            })
         }
     }
 
@@ -1289,21 +1744,30 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-            let text_wide = to_wide_string(text);
-            let saved = self.begin_op(hdc, gc);
+            let text_wide: Vec<u16> = text.encode_utf16().collect();
+            if text_wide.is_empty()
+                || gc.function == GCFunction::NoOp
+                || gc.plane_mask & PIXEL_PLANES == 0
+            {
+                return Ok(());
+            }
+            if gc.function != GCFunction::Copy || gc.plane_mask & PIXEL_PLANES != PIXEL_PLANES {
+                // TextOut ignores raster ops: composite the glyphs instead
+                self.draw_text_composite(hdc, gc, x as i32, y as i32, &text_wide);
+                return Ok(());
+            }
 
+            let saved = self.begin_op(hdc, gc);
             let (r, g, b) = color_to_rgb(gc.foreground);
             SetTextColor(hdc, rgb(r, g, b));
             SetBkMode(hdc, TRANSPARENT as i32);
-
             TextOutW(
                 hdc,
                 x as i32,
                 y as i32,
                 text_wide.as_ptr(),
-                (text_wide.len() - 1) as i32,
+                text_wide.len() as i32,
             );
-
             Self::end_op(hdc, saved);
             Ok(())
         }
@@ -1316,16 +1780,14 @@ impl Backend for WindowsBackend {
         arcs: &[crate::protocol::Arc],
     ) -> BackendResult<()> {
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let saved = self.begin_op(hdc, gc);
-            Self::stroke_with_pens(hdc, gc, || {
-                for arc in arcs {
-                    let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
-                    windows_sys::Win32::Graphics::Gdi::Arc(hdc, l, t, r, b, sx, sy, ex, ey);
-                }
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+            self.run_gc_op(drawable, gc, false, None, |_, hdc, gc| {
+                Self::stroke_with_pens(hdc, gc, || {
+                    for arc in arcs {
+                        let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
+                        windows_sys::Win32::Graphics::Gdi::Arc(hdc, l, t, r, b, sx, sy, ex, ey);
+                    }
+                });
+            })
         }
     }
 
@@ -1335,22 +1797,31 @@ impl Backend for WindowsBackend {
         gc: &BackendGC,
         arcs: &[crate::protocol::Arc],
     ) -> BackendResult<()> {
+        let bbox = bounding_box(arcs.iter().map(|a| {
+            (
+                a.x as i32,
+                a.y as i32,
+                a.x as i32 + a.width as i32 + 1,
+                a.y as i32 + a.height as i32 + 1,
+            )
+        }));
+        if bbox.is_none() {
+            return Ok(());
+        }
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-            let saved = self.begin_op(hdc, gc);
-            self.fill_with_brushes(hdc, gc, || {
-                for arc in arcs {
-                    let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
-                    // NULL_PEN excludes the right/bottom edge: extend by one
-                    if gc.arc_mode == ArcMode::Chord {
-                        Chord(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
-                    } else {
-                        Pie(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
+            self.run_gc_op(drawable, gc, true, bbox, |this, hdc, gc| {
+                this.fill_with_brushes(hdc, gc, || {
+                    for arc in arcs {
+                        let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
+                        // NULL_PEN excludes the right/bottom edge: extend by one
+                        if gc.arc_mode == ArcMode::Chord {
+                            Chord(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
+                        } else {
+                            Pie(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
+                        }
                     }
-                }
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+                });
+            })
         }
     }
 
@@ -1360,24 +1831,24 @@ impl Backend for WindowsBackend {
         gc: &BackendGC,
         points: &[crate::protocol::Point],
     ) -> BackendResult<()> {
+        // Convert points to Windows POINT structure
+        let win_points: Vec<POINT> = points
+            .iter()
+            .map(|p| POINT {
+                x: p.x as i32,
+                y: p.y as i32,
+            })
+            .collect();
+        let bbox = bounding_box(win_points.iter().map(|p| (p.x, p.y, p.x + 1, p.y + 1)));
+        if bbox.is_none() {
+            return Ok(());
+        }
         unsafe {
-            let hdc = self.get_dc(drawable)?;
-
-            // Convert points to Windows POINT structure
-            let win_points: Vec<POINT> = points
-                .iter()
-                .map(|p| POINT {
-                    x: p.x as i32,
-                    y: p.y as i32,
-                })
-                .collect();
-
-            let saved = self.begin_op(hdc, gc);
-            self.fill_with_brushes(hdc, gc, || {
-                Polygon(hdc, win_points.as_ptr(), win_points.len() as i32);
-            });
-            Self::end_op(hdc, saved);
-            Ok(())
+            self.run_gc_op(drawable, gc, true, bbox, |this, hdc, gc| {
+                this.fill_with_brushes(hdc, gc, || {
+                    Polygon(hdc, win_points.as_ptr(), win_points.len() as i32);
+                });
+            })
         }
     }
 
@@ -1396,21 +1867,43 @@ impl Backend for WindowsBackend {
         unsafe {
             let src_hdc = self.get_dc(src)?;
             let dst_hdc = self.get_dc(dst)?;
-            let saved = self.begin_op(dst_hdc, gc);
-
-            BitBlt(
-                dst_hdc,
-                dst_x as i32,
-                dst_y as i32,
-                width as i32,
-                height as i32,
-                src_hdc,
+            let plane_mask = gc.plane_mask & PIXEL_PLANES;
+            if plane_mask == 0 || gc.function == GCFunction::NoOp {
+                return Ok(());
+            }
+            let (Some(src_size), Some(dst_size)) =
+                (Self::dc_bitmap_size(src_hdc), Self::dc_bitmap_size(dst_hdc))
+            else {
+                return Err("CopyArea: drawable has no bitmap".into());
+            };
+            // Only copy what exists in the source, so raster ops such as
+            // GXxor never combine undefined pixels into the destination
+            let Some((sx, sy, dx, dy, w, h)) = clip_copy_area(
                 src_x as i32,
                 src_y as i32,
-                blt_rop_for(gc.function),
-            );
-
-            Self::end_op(dst_hdc, saved);
+                width as i32,
+                height as i32,
+                dst_x as i32,
+                dst_y as i32,
+                src_size,
+                dst_size,
+            ) else {
+                return Ok(());
+            };
+            let rop = blt_rop_for(gc.function);
+            let blit = || {
+                let saved = self.begin_op(dst_hdc, gc);
+                BitBlt(dst_hdc, dx, dy, w, h, src_hdc, sx, sy, rop);
+                Self::end_op(dst_hdc, saved);
+            };
+            if plane_mask == PIXEL_PLANES {
+                blit();
+            } else {
+                // Partial plane mask: blit, then keep only the masked planes.
+                // The snapshot is taken first so overlapping copies within
+                // one drawable read the original source.
+                Self::with_pixel_merge(dst_hdc, (dx, dy, w, h), plane_mask, |_, _| true, blit)?;
+            }
             Ok(())
         }
     }
@@ -1508,12 +2001,41 @@ impl Backend for WindowsBackend {
             bmi.bmiHeader.biBitCount = bits_per_pixel;
             bmi.bmiHeader.biCompression = BI_RGB;
 
-            // Clip region applies to SetDIBitsToDevice; raster ops do not
-            let saved = self.begin_op(hdc, gc);
+            let plane_mask = gc.plane_mask & PIXEL_PLANES;
+            if plane_mask == 0 || gc.function == GCFunction::NoOp || width == 0 || height == 0 {
+                return Ok(());
+            }
+            if gc.function == GCFunction::Copy && plane_mask == PIXEL_PLANES {
+                // Clip region applies to SetDIBitsToDevice
+                let saved = self.begin_op(hdc, gc);
+                SetDIBitsToDevice(
+                    hdc,
+                    dst_x as i32,
+                    dst_y as i32,
+                    width as u32,
+                    height as u32,
+                    0,
+                    0,
+                    0,
+                    height as u32,
+                    pixels as *const _,
+                    &bmi as *const _,
+                    DIB_RGB_COLORS,
+                );
+                Self::end_op(hdc, saved);
+                return Ok(());
+            }
+
+            // SetDIBitsToDevice ignores raster ops: convert the image to
+            // 0x00RRGGBB pixels (GDI does the bpp conversion) and composite
+            let (w, h) = (width as i32, height as i32);
+            let (dib, bits) = Self::create_dib_section(w, h).ok_or("PutImage: out of memory")?;
+            let tmp = CreateCompatibleDC(hdc);
+            let old = SelectObject(tmp, dib);
             SetDIBitsToDevice(
-                hdc,
-                dst_x as i32,
-                dst_y as i32,
+                tmp,
+                0,
+                0,
                 width as u32,
                 height as u32,
                 0,
@@ -1524,7 +2046,15 @@ impl Backend for WindowsBackend {
                 &bmi as *const _,
                 DIB_RGB_COLORS,
             );
-            Self::end_op(hdc, saved);
+            GdiFlush();
+            let src: Vec<u32> = std::slice::from_raw_parts(bits, (w * h) as usize)
+                .iter()
+                .map(|p| p & PIXEL_PLANES)
+                .collect();
+            SelectObject(tmp, old);
+            DeleteDC(tmp);
+            DeleteObject(dib);
+            self.composite(hdc, gc, (dst_x as i32, dst_y as i32, w, h), &src, None);
             Ok(())
         }
     }
@@ -1979,12 +2509,9 @@ impl Backend for WindowsBackend {
         if self.bitmap_cursors.remove(&cursor.0).is_some() {
             if let Some(h) = hcursor {
                 // X11 lets a cursor be freed while windows still use it; keep
-                // the HCURSOR alive in that case.
-                if !self.windows.values().any(|w| w.cursor == h) {
-                    unsafe {
-                        DestroyCursor(h);
-                    }
-                }
+                // the HCURSOR alive until the last such window drops it.
+                self.orphan_cursors.push(h);
+                self.reap_orphan_cursors();
             }
         }
         Ok(())
@@ -2013,6 +2540,7 @@ impl Backend for WindowsBackend {
                     SetCursor(hcursor);
                 }
             }
+            self.reap_orphan_cursors();
             Ok(())
         }
     }
@@ -2485,5 +3013,254 @@ mod gc_tests {
         let px = expand_bitmap_image(3, 2, 2, 1, &planes, 0, 0).unwrap();
         assert_eq!(px, vec![3, 1, 0, 0, 0, 0]);
         assert!(expand_bitmap_image(3, 2, 24, 2, &data, 0, 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod raster_tests {
+    use super::*;
+
+    #[test]
+    fn combine_respects_function_and_plane_mask() {
+        assert_eq!(
+            combine_pixel(GCFunction::Copy, !0, 0x123456, 0xabcdef),
+            0x123456
+        );
+        assert_eq!(
+            combine_pixel(GCFunction::Xor, !0, 0xffffff, 0x00ff00),
+            0xff00ff
+        );
+        // Only the green planes may change
+        assert_eq!(
+            combine_pixel(GCFunction::Copy, 0x00ff00, 0x123456, 0xabcdef),
+            0xab34ef
+        );
+        assert_eq!(
+            combine_pixel(GCFunction::Invert, 0x0000ff, 0, 0x102030),
+            0x1020cf
+        );
+        // Results stay within 24 bits
+        assert_eq!(combine_pixel(GCFunction::Set, !0, 0, 0), 0xffffff);
+    }
+
+    #[test]
+    fn composite_only_touches_covered_pixels() {
+        let src = [0xff0000, 0xff0000, 0xff0000];
+        let mut dst = [0x0000ff, 0x0000ff, 0x0000ff];
+        composite_pixels(
+            GCFunction::Or,
+            !0,
+            &src,
+            &mut dst,
+            Some(&[true, false, true]),
+        );
+        assert_eq!(dst, [0xff00ff, 0x0000ff, 0xff00ff]);
+        composite_pixels(GCFunction::Clear, !0, &src, &mut dst, None);
+        assert_eq!(dst, [0, 0, 0]);
+    }
+
+    #[test]
+    fn merge_keeps_unmasked_planes_and_uncovered_pixels() {
+        let mut before = vec![0x111111, 0x222222, 0x333333];
+        let after = [0xffffff, 0xffffff, 0xffffff];
+        merge_planes(&mut before, &after, 0xff0000, |i| i != 1);
+        assert_eq!(before, vec![0xff1111, 0x222222, 0xff3333]);
+    }
+
+    #[test]
+    fn stipple_tiles_from_origin() {
+        // 2x2 checkerboard
+        let bits = [true, false, false, true];
+        assert!(stipple_bit(&bits, 2, 2, 0, 0, 0, 0));
+        assert!(!stipple_bit(&bits, 2, 2, 0, 0, 1, 0));
+        assert!(stipple_bit(&bits, 2, 2, 0, 0, 3, 3));
+        // Origin shifts the pattern, also for negative coordinates
+        assert!(!stipple_bit(&bits, 2, 2, 1, 0, 0, 0));
+        assert!(stipple_bit(&bits, 2, 2, 0, 0, -2, -4));
+        assert!(!stipple_bit(&bits, 2, 2, 0, 0, -1, 0));
+    }
+
+    /// Simulate the GDI pass of a plan (pattern 0 bits contribute zero,
+    /// GXcopy stipple = exact) followed by its merge, per pixel
+    fn simulate(gc: &BackendGC, stipple_bit: bool, dst: u32) -> u32 {
+        match plan_pen_op(gc, true) {
+            PenPlan::Skip => dst,
+            PenPlan::Direct(g) => {
+                let src = match g.fill_style {
+                    FillStyle::Stippled if !stipple_bit => {
+                        if g.function == GCFunction::Copy {
+                            return dst;
+                        }
+                        0
+                    }
+                    FillStyle::OpaqueStippled if !stipple_bit => g.background,
+                    _ => g.foreground,
+                };
+                apply_gc_function(g.function, src, dst) & PIXEL_PLANES
+            }
+            PenPlan::Snapshot { gc: g, stippled } => {
+                assert_ne!(g.fill_style, FillStyle::Stippled);
+                let src = match g.fill_style {
+                    FillStyle::OpaqueStippled if !stipple_bit => g.background,
+                    _ => g.foreground,
+                };
+                let after = apply_gc_function(g.function, src, dst);
+                let mut out = [dst];
+                merge_planes(&mut out, &[after], gc.plane_mask & PIXEL_PLANES, |_| {
+                    !stippled || stipple_bit
+                });
+                out[0]
+            }
+        }
+    }
+
+    /// Reference X11 semantics for a fill
+    fn reference(gc: &BackendGC, stipple_bit: bool, dst: u32) -> u32 {
+        let src = match gc.fill_style {
+            FillStyle::Stippled if !stipple_bit => return dst,
+            FillStyle::OpaqueStippled if !stipple_bit => gc.background,
+            _ => gc.foreground,
+        };
+        combine_pixel(gc.function, gc.plane_mask, src, dst)
+    }
+
+    #[test]
+    fn plans_are_exact_for_every_function_mask_and_style() {
+        let functions: Vec<GCFunction> = (0..16).filter_map(gc_function_from_u32).collect();
+        let styles = [
+            FillStyle::Solid,
+            FillStyle::Stippled,
+            FillStyle::OpaqueStippled,
+        ];
+        for &function in &functions {
+            for plane_mask in [!0u32, 0x00ff00ff, 0x0000_0001, 0] {
+                for fill_style in styles {
+                    let gc = BackendGC {
+                        function,
+                        plane_mask,
+                        fill_style,
+                        foreground: 0x5a3c96,
+                        background: 0x0f0f0f,
+                        ..Default::default()
+                    };
+                    for bit in [false, true] {
+                        for dst in [0u32, 0xffffff, 0x123456, 0xa5a5a5] {
+                            assert_eq!(
+                                simulate(&gc, bit, dst),
+                                reference(&gc, bit, dst),
+                                "{:?} pm={:x} {:?} bit={} dst={:x}",
+                                function,
+                                plane_mask,
+                                fill_style,
+                                bit,
+                                dst
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_fast_paths() {
+        let gc = BackendGC::default();
+        assert_eq!(plan_pen_op(&gc, true), PenPlan::Direct(gc.clone()));
+        // Rubber-band style XOR with a partial plane mask stays on GDI
+        let gc = BackendGC {
+            function: GCFunction::Xor,
+            plane_mask: 0x00ff00,
+            foreground: 0xffffff,
+            ..Default::default()
+        };
+        match plan_pen_op(&gc, false) {
+            PenPlan::Direct(g) => {
+                assert_eq!(g.function, GCFunction::Xor);
+                assert_eq!(g.foreground, 0x00ff00);
+            }
+            p => panic!("unexpected plan {:?}", p),
+        }
+        let gc = BackendGC {
+            function: GCFunction::Invert,
+            plane_mask: 0x0000ff,
+            ..Default::default()
+        };
+        match plan_pen_op(&gc, false) {
+            PenPlan::Direct(g) => {
+                assert_eq!(g.function, GCFunction::Xor);
+                assert_eq!(g.foreground, 0x0000ff);
+            }
+            p => panic!("unexpected plan {:?}", p),
+        }
+        // Partial-mask Copy and stippled GXand need the pixel merge
+        let gc = BackendGC {
+            plane_mask: 0xff,
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_pen_op(&gc, false),
+            PenPlan::Snapshot {
+                stippled: false,
+                ..
+            }
+        ));
+        let gc = BackendGC {
+            function: GCFunction::And,
+            fill_style: FillStyle::Stippled,
+            ..Default::default()
+        };
+        assert!(matches!(
+            plan_pen_op(&gc, true),
+            PenPlan::Snapshot { stippled: true, .. }
+        ));
+        // Lines ignore the fill style
+        assert!(matches!(plan_pen_op(&gc, false), PenPlan::Direct(_)));
+        // Tiles can't be rewritten for a partial mask
+        let gc = BackendGC {
+            function: GCFunction::Xor,
+            fill_style: FillStyle::Tiled,
+            plane_mask: 0xff,
+            ..Default::default()
+        };
+        assert!(matches!(plan_pen_op(&gc, true), PenPlan::Snapshot { .. }));
+    }
+
+    #[test]
+    fn rect_helpers() {
+        assert_eq!(clip_rect(-5, -5, 10, 10, 100, 100), Some((0, 0, 5, 5)));
+        assert_eq!(clip_rect(95, 0, 10, 10, 100, 100), Some((95, 0, 5, 10)));
+        assert_eq!(clip_rect(100, 0, 10, 10, 100, 100), None);
+        assert_eq!(
+            bounding_box([(5, 5, 6, 6), (0, 2, 3, 3), (9, 9, 9, 20)].into_iter()),
+            Some((0, 2, 6, 4))
+        );
+        assert_eq!(bounding_box(std::iter::empty()), None);
+        let img = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(sub_rect(&img, 3, 1, 1, 2, 2), vec![5, 6, 8, 9]);
+    }
+
+    #[test]
+    fn copy_area_is_clipped_to_source_and_destination() {
+        // Fully inside
+        assert_eq!(
+            clip_copy_area(1, 2, 3, 4, 5, 6, (10, 10), (10, 10)),
+            Some((1, 2, 5, 6, 3, 4))
+        );
+        // Source partly off the left/top edge: destination shifts with it
+        assert_eq!(
+            clip_copy_area(-2, -1, 5, 5, 0, 0, (10, 10), (10, 10)),
+            Some((0, 0, 2, 1, 3, 4))
+        );
+        // Destination partly off the right edge
+        assert_eq!(
+            clip_copy_area(0, 0, 5, 5, 8, 0, (10, 10), (10, 10)),
+            Some((0, 0, 8, 0, 2, 5))
+        );
+        // Destination off the top-left: source shifts with it
+        assert_eq!(
+            clip_copy_area(0, 0, 5, 5, -3, -1, (10, 10), (10, 10)),
+            Some((3, 1, 0, 0, 2, 4))
+        );
+        assert_eq!(clip_copy_area(20, 0, 5, 5, 0, 0, (10, 10), (10, 10)), None);
     }
 }
