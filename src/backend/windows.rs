@@ -41,6 +41,166 @@ fn color_to_rgb(color: u32) -> (u8, u8, u8) {
     (r, g, b)
 }
 
+/// GDI binary raster operation (SetROP2) for an X11 GC function.
+///
+/// R2_* codes are 1 + the 4-bit truth table of the operation evaluated with
+/// pen = 0b1100 and destination = 0b1010.
+fn rop2_for(function: GCFunction) -> R2_MODE {
+    (apply_gc_function(function, 0b1100, 0b1010) & 0xf) as R2_MODE + 1
+}
+
+/// Full ternary raster-op code for a ROP3 index (truth table byte)
+fn rop3_code(index: u8) -> ROP_CODE {
+    // The low word is the GDI "operation code"; include the documented values
+    // for the operations we generate.
+    let low: u32 = match index {
+        0x00 => 0x0042,
+        0x05 => 0x00a9,
+        0x0a => 0x0329,
+        0x0f => 0x0001,
+        0x11 => 0x00a6,
+        0x22 => 0x0326,
+        0x33 => 0x0008,
+        0x44 => 0x0328,
+        0x50 => 0x0325,
+        0x55 => 0x0009,
+        0x5a => 0x0049,
+        0x5f => 0x00e9,
+        0x66 => 0x0046,
+        0x77 => 0x00e6,
+        0x88 => 0x00c6,
+        0x99 => 0x0066,
+        0xa0 => 0x00c9,
+        0xa5 => 0x0065,
+        0xaa => 0x0029,
+        0xaf => 0x0229,
+        0xbb => 0x0226,
+        0xcc => 0x0020,
+        0xdd => 0x0228,
+        0xee => 0x0086,
+        0xf0 => 0x0021,
+        0xf5 => 0x0225,
+        0xfa => 0x0089,
+        0xff => 0x0062,
+        _ => 0,
+    };
+    ((index as u32) << 16) | low
+}
+
+/// BitBlt raster op (source S=0xCC, destination D=0xAA) for an X11 GC function
+fn blt_rop_for(function: GCFunction) -> ROP_CODE {
+    rop3_code((apply_gc_function(function, 0xcc, 0xaa) & 0xff) as u8)
+}
+
+/// PatBlt raster op (pattern P=0xF0, destination D=0xAA) for an X11 GC function
+fn pat_rop_for(function: GCFunction) -> ROP_CODE {
+    rop3_code((apply_gc_function(function, 0xf0, 0xaa) & 0xff) as u8)
+}
+
+/// Build a PS_USERSTYLE dash array from the GC dash list and dash offset.
+///
+/// GDI style arrays always start with an "on" segment, so the X11 dash offset
+/// is applied by rotating the pattern and inserting zero-length segments to
+/// keep the on/off parity.
+fn dash_style(gc: &BackendGC) -> Vec<u32> {
+    let pat: Vec<u32> = gc.dash_pattern().iter().map(|&d| d as u32).collect();
+    let total: u32 = pat.iter().sum();
+    let mut off = gc.dash_offset as u32 % total;
+    if off == 0 {
+        return pat;
+    }
+    let mut i = 0;
+    while off >= pat[i] {
+        off -= pat[i];
+        i += 1;
+    }
+    let n = pat.len();
+    let mut out = Vec::with_capacity(n + 2);
+    if i % 2 == 1 {
+        // Starting inside an "off" segment: begin with an empty dash
+        out.push(0);
+    }
+    out.push(pat[i] - off);
+    for k in 1..n {
+        out.push(pat[(i + k) % n]);
+    }
+    if off > 0 {
+        out.push(off);
+    }
+    if out.len() % 2 == 1 {
+        out.push(0);
+    }
+    out
+}
+
+/// Expand an X11 image to 32bpp BGRX pixels (one u32 per pixel, 0x00RRGGBB).
+///
+/// Handles XYBitmap (format 0: 1 bits -> foreground, 0 bits -> background),
+/// XYPixmap (format 1, any depth) and depth-1 ZPixmap. Bitmap data uses the
+/// server's announced layout: LSB-first bit order, 32-bit scanline pad.
+fn expand_bitmap_image(
+    width: u16,
+    height: u16,
+    depth: u8,
+    format: u8,
+    data: &[u8],
+    foreground: u32,
+    background: u32,
+) -> Option<Vec<u32>> {
+    let (w, h) = (width as usize, height as usize);
+    let stride = w.div_ceil(32) * 4;
+    let plane_size = stride * h;
+    let bit = |plane: usize, x: usize, y: usize| -> bool {
+        let idx = plane * plane_size + y * stride + x / 8;
+        data.get(idx).is_some_and(|b| (b >> (x % 8)) & 1 != 0)
+    };
+    let mut out = vec![0u32; w * h];
+    match format {
+        0 => {
+            for y in 0..h {
+                for x in 0..w {
+                    out[y * w + x] = if bit(0, x, y) { foreground } else { background };
+                }
+            }
+        }
+        1 => {
+            let planes = depth.max(1) as usize;
+            for y in 0..h {
+                for x in 0..w {
+                    let mut pixel = 0u32;
+                    for p in 0..planes {
+                        if bit(p, x, y) {
+                            pixel |= 1 << (planes - 1 - p);
+                        }
+                    }
+                    out[y * w + x] = pixel;
+                }
+            }
+        }
+        2 if depth == 1 => {
+            for y in 0..h {
+                for x in 0..w {
+                    out[y * w + x] = bit(0, x, y) as u32;
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Saved bit pattern of a bitmap cursor, kept so RecolorCursor can rebuild it
+struct BitmapCursor {
+    width: i32,
+    height: i32,
+    /// Source bits (true = foreground)
+    source: Vec<bool>,
+    /// Mask bits (true = visible)
+    mask: Vec<bool>,
+    x_hot: u32,
+    y_hot: u32,
+}
+
 /// Window data stored per-window
 struct WindowData {
     hwnd: HWND,
@@ -83,6 +243,10 @@ pub struct WindowsBackend {
     /// Cursor handle mapping (Backend cursor ID -> HCURSOR)
     cursors: HashMap<usize, HCURSOR>,
 
+    /// Bitmap cursors created by CreateCursor (Backend cursor ID -> bits),
+    /// kept so they can be rebuilt by RecolorCursor
+    bitmap_cursors: HashMap<usize, BitmapCursor>,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -106,6 +270,7 @@ impl WindowsBackend {
             windows: HashMap::new(),
             pixmaps: HashMap::new(),
             cursors: HashMap::new(),
+            bitmap_cursors: HashMap::new(),
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
@@ -202,7 +367,7 @@ impl WindowsBackend {
         };
 
         if RegisterClassW(&wc) == 0 {
-            return Err(format!("Failed to register window class"));
+            return Err("Failed to register window class".to_string());
         }
 
         Ok(())
@@ -238,21 +403,392 @@ impl WindowsBackend {
         }
     }
 
-    /// Create GDI pen from GC
-    unsafe fn create_pen(&self, gc: &BackendGC) -> HPEN {
-        let (r, g, b) = color_to_rgb(gc.foreground);
-        let style = match gc.line_style {
-            LineStyle::Solid => PS_SOLID,
-            LineStyle::OnOffDash => PS_DASH,
-            LineStyle::DoubleDash => PS_DASH,
+    /// Create a pen for line drawing in `color` honouring line width,
+    /// cap/join style and (if `dashed`) the GC dash pattern
+    unsafe fn create_line_pen(gc: &BackendGC, color: u32, dashed: bool) -> HPEN {
+        let (r, g, b) = color_to_rgb(color);
+        let cref = rgb(r, g, b);
+        let cap = match gc.cap_style {
+            CapStyle::Round => PS_ENDCAP_ROUND,
+            CapStyle::Projecting => PS_ENDCAP_SQUARE,
+            CapStyle::NotLast | CapStyle::Butt => PS_ENDCAP_FLAT,
         };
-        CreatePen(style as i32, gc.line_width as i32, rgb(r, g, b))
+        let join = match gc.join_style {
+            JoinStyle::Miter => PS_JOIN_MITER,
+            JoinStyle::Round => PS_JOIN_ROUND,
+            JoinStyle::Bevel => PS_JOIN_BEVEL,
+        };
+        let width = gc.line_width.max(1) as u32;
+        let lb = LOGBRUSH {
+            lbStyle: BS_SOLID,
+            lbColor: cref,
+            lbHatch: 0,
+        };
+        if dashed {
+            let style = dash_style(gc);
+            ExtCreatePen(
+                (PS_GEOMETRIC | PS_USERSTYLE | cap | join) as u32,
+                width,
+                &lb,
+                style.len() as u32,
+                style.as_ptr(),
+            )
+        } else if gc.line_width <= 1 {
+            CreatePen(PS_SOLID, gc.line_width as i32, cref)
+        } else {
+            ExtCreatePen(
+                (PS_GEOMETRIC | PS_SOLID | cap | join) as u32,
+                width,
+                &lb,
+                0,
+                ptr::null(),
+            )
+        }
     }
 
-    /// Create GDI brush from GC
-    unsafe fn create_brush(&self, gc: &BackendGC) -> HBRUSH {
-        let (r, g, b) = color_to_rgb(gc.foreground);
-        CreateSolidBrush(rgb(r, g, b))
+    /// Pens to stroke with, in order. DoubleDash strokes a solid background
+    /// line first, then the foreground dashes on top.
+    unsafe fn line_pens(gc: &BackendGC) -> Vec<HPEN> {
+        match gc.line_style {
+            LineStyle::Solid => vec![Self::create_line_pen(gc, gc.foreground, false)],
+            LineStyle::OnOffDash => vec![Self::create_line_pen(gc, gc.foreground, true)],
+            LineStyle::DoubleDash => vec![
+                Self::create_line_pen(gc, gc.background, false),
+                Self::create_line_pen(gc, gc.foreground, true),
+            ],
+        }
+    }
+
+    /// Stroke with each line pen in turn, then delete the pens
+    unsafe fn stroke_with_pens(hdc: HDC, gc: &BackendGC, mut draw: impl FnMut()) {
+        let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        for pen in Self::line_pens(gc) {
+            let old_pen = SelectObject(hdc, pen);
+            draw();
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen);
+        }
+        SelectObject(hdc, old_brush);
+    }
+
+    /// Get size of a pixmap's bitmap
+    unsafe fn pixmap_size(&self, id: usize) -> Option<(i32, i32)> {
+        let &(_, hbm) = self.pixmaps.get(&id)?;
+        let mut bm: BITMAP = mem::zeroed();
+        if GetObjectW(
+            hbm,
+            mem::size_of::<BITMAP>() as i32,
+            &mut bm as *mut BITMAP as *mut _,
+        ) == 0
+        {
+            return None;
+        }
+        Some((bm.bmWidth, bm.bmHeight))
+    }
+
+    /// Read a pixmap's pixels as 0x00RRGGBB values (top-down, row-major)
+    unsafe fn read_pixmap(&self, id: usize) -> Option<(i32, i32, Vec<u32>)> {
+        let (w, h) = self.pixmap_size(id)?;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let &(src_dc, _) = self.pixmaps.get(&id)?;
+        let tmp_dc = CreateCompatibleDC(src_dc);
+        let tmp_bm = CreateCompatibleBitmap(src_dc, w, h);
+        let old = SelectObject(tmp_dc, tmp_bm);
+        BitBlt(tmp_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY);
+        SelectObject(tmp_dc, old);
+        let mut bmi: BITMAPINFO = mem::zeroed();
+        bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut pixels = vec![0u32; (w * h) as usize];
+        let lines = GetDIBits(
+            tmp_dc,
+            tmp_bm,
+            0,
+            h as u32,
+            pixels.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        DeleteObject(tmp_bm);
+        DeleteDC(tmp_dc);
+        if lines == 0 {
+            return None;
+        }
+        for p in pixels.iter_mut() {
+            *p &= 0x00ff_ffff;
+        }
+        Some((w, h, pixels))
+    }
+
+    /// Read a depth-1 pixmap as bits (any non-zero pixel is a 1 bit)
+    unsafe fn read_bitmap_bits(&self, id: usize) -> Option<(i32, i32, Vec<bool>)> {
+        let (w, h, pixels) = self.read_pixmap(id)?;
+        Some((w, h, pixels.into_iter().map(|p| p != 0).collect()))
+    }
+
+    /// Create a 32bpp top-down DIB section filled with `pixels` (0xAARRGGBB)
+    unsafe fn create_dib(w: i32, h: i32, pixels: &[u32]) -> HBITMAP {
+        let mut bmi: BITMAPINFO = mem::zeroed();
+        bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        let mut bits: *mut core::ffi::c_void = ptr::null_mut();
+        let hbm = CreateDIBSection(0, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+        if hbm != 0 && !bits.is_null() {
+            ptr::copy_nonoverlapping(pixels.as_ptr(), bits as *mut u32, pixels.len());
+        }
+        hbm
+    }
+
+    /// Create a pattern brush from 0x00RRGGBB pixels
+    unsafe fn pattern_brush(w: i32, h: i32, pixels: &[u32]) -> HBRUSH {
+        let dib = Self::create_dib(w, h, pixels);
+        if dib == 0 {
+            return 0;
+        }
+        let brush = CreatePatternBrush(dib);
+        DeleteObject(dib);
+        brush
+    }
+
+    /// Brushes (with the GC function to apply each with) implementing the
+    /// GC fill style. Solid -> fg; Tiled -> tile pattern; OpaqueStippled ->
+    /// fg/bg pattern; Stippled -> mask-then-paint passes so 0 bits leave the
+    /// destination untouched (exact for GXcopy; other functions are applied
+    /// to the 1 bits with 0 bits contributing a zero source).
+    unsafe fn fill_brushes(&self, gc: &BackendGC) -> Vec<(HBRUSH, GCFunction)> {
+        let solid = |color: u32| {
+            let (r, g, b) = color_to_rgb(color);
+            CreateSolidBrush(rgb(r, g, b))
+        };
+        match gc.fill_style {
+            FillStyle::Solid => vec![(solid(gc.foreground), gc.function)],
+            FillStyle::Tiled => match gc.tile.and_then(|t| self.read_pixmap(t)) {
+                Some((w, h, px)) => vec![(Self::pattern_brush(w, h, &px), gc.function)],
+                None => vec![(solid(gc.foreground), gc.function)],
+            },
+            FillStyle::OpaqueStippled | FillStyle::Stippled => {
+                let Some((w, h, bits)) = gc.stipple.and_then(|s| self.read_bitmap_bits(s)) else {
+                    return vec![(solid(gc.foreground), gc.function)];
+                };
+                let fg = gc.foreground & 0x00ff_ffff;
+                let bg = gc.background & 0x00ff_ffff;
+                if gc.fill_style == FillStyle::OpaqueStippled {
+                    let px: Vec<u32> = bits.iter().map(|&b| if b { fg } else { bg }).collect();
+                    return vec![(Self::pattern_brush(w, h, &px), gc.function)];
+                }
+                let paint: Vec<u32> = bits.iter().map(|&b| if b { fg } else { 0 }).collect();
+                if gc.function == GCFunction::Copy {
+                    let mask: Vec<u32> = bits
+                        .iter()
+                        .map(|&b| if b { 0 } else { 0x00ff_ffff })
+                        .collect();
+                    vec![
+                        (Self::pattern_brush(w, h, &mask), GCFunction::And),
+                        (Self::pattern_brush(w, h, &paint), GCFunction::Or),
+                    ]
+                } else {
+                    vec![(Self::pattern_brush(w, h, &paint), gc.function)]
+                }
+            }
+        }
+    }
+
+    /// Fill a shape with the GC fill style: `draw` is called once per brush
+    /// pass with the brush selected, no pen, and the pass's raster op set.
+    unsafe fn fill_with_brushes(&self, hdc: HDC, gc: &BackendGC, mut draw: impl FnMut()) {
+        let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+        for (brush, function) in self.fill_brushes(gc) {
+            if brush == 0 {
+                continue;
+            }
+            let old_brush = SelectObject(hdc, brush);
+            SetROP2(hdc, rop2_for(function));
+            draw();
+            SelectObject(hdc, old_brush);
+            DeleteObject(brush);
+        }
+        SelectObject(hdc, old_pen);
+    }
+
+    /// Build a GDI region from the GC clip (rectangles or clip-mask bitmap),
+    /// in drawable coordinates. Returns None when there is no clipping.
+    unsafe fn clip_region(&self, gc: &BackendGC) -> Option<HRGN> {
+        if let Some(rects) = gc.clip_rectangles_absolute() {
+            let rgn = CreateRectRgn(0, 0, 0, 0);
+            for r in rects {
+                let x = r.x as i32;
+                let y = r.y as i32;
+                let part = CreateRectRgn(x, y, x + r.width as i32, y + r.height as i32);
+                CombineRgn(rgn, rgn, part, RGN_OR);
+                DeleteObject(part);
+            }
+            return Some(rgn);
+        }
+        let mask = gc.clip_mask?;
+        let Some((w, h, bits)) = self.read_bitmap_bits(mask) else {
+            log::warn!("Clip mask pixmap {} not found; drawing unclipped", mask);
+            return None;
+        };
+        let ox = gc.clip_x_origin as i32;
+        let oy = gc.clip_y_origin as i32;
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        for y in 0..h {
+            let row = &bits[(y * w) as usize..((y + 1) * w) as usize];
+            let mut x = 0;
+            while x < w {
+                if !row[x as usize] {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < w && row[x as usize] {
+                    x += 1;
+                }
+                let part = CreateRectRgn(ox + start, oy + y, ox + x, oy + y + 1);
+                CombineRgn(rgn, rgn, part, RGN_OR);
+                DeleteObject(part);
+            }
+        }
+        Some(rgn)
+    }
+
+    /// Prepare a DC for a drawing operation with `gc`: save the DC state and
+    /// install the clip region, raster op, fill rule and tile/stipple origin.
+    /// Returns the SaveDC token to pass to [`Self::end_op`].
+    unsafe fn begin_op(&self, hdc: HDC, gc: &BackendGC) -> i32 {
+        let saved = SaveDC(hdc);
+        if let Some(rgn) = self.clip_region(gc) {
+            SelectClipRgn(hdc, rgn);
+            DeleteObject(rgn);
+        }
+        SetROP2(hdc, rop2_for(gc.function));
+        SetPolyFillMode(
+            hdc,
+            if gc.fill_rule == FillRule::Winding {
+                WINDING
+            } else {
+                ALTERNATE
+            },
+        );
+        SetBrushOrgEx(
+            hdc,
+            gc.ts_x_origin as i32,
+            gc.ts_y_origin as i32,
+            ptr::null_mut(),
+        );
+        saved
+    }
+
+    /// Restore DC state saved by [`Self::begin_op`]
+    unsafe fn end_op(hdc: HDC, saved: i32) {
+        RestoreDC(hdc, saved);
+    }
+
+    /// Compute the GDI bounding box and radial start/end points for an X11 arc
+    fn arc_geometry(arc: &crate::protocol::Arc) -> [i32; 8] {
+        let left = arc.x as i32;
+        let top = arc.y as i32;
+        let right = left + arc.width as i32;
+        let bottom = top + arc.height as i32;
+        // X11 angles are 1/64 degree, 0 = 3 o'clock, positive = counterclockwise
+        let a1 = arc.angle1 as f64;
+        let mut a2 = arc.angle1 as f64 + arc.angle2 as f64;
+        let mut start = a1;
+        if arc.angle2 < 0 {
+            // GDI draws counterclockwise: swap endpoints for clockwise arcs
+            start = a2;
+            a2 = a1;
+        }
+        let to_rad = |a: f64| a * std::f64::consts::PI / (180.0 * 64.0);
+        let cx = (left + right) as f64 / 2.0;
+        let cy = (top + bottom) as f64 / 2.0;
+        let rx = (right - left) as f64 / 2.0;
+        let ry = (bottom - top) as f64 / 2.0;
+        let (s, e) = (to_rad(start), to_rad(a2));
+        [
+            left,
+            top,
+            right,
+            bottom,
+            (cx + rx * s.cos()).round() as i32,
+            (cy - ry * s.sin()).round() as i32,
+            (cx + rx * e.cos()).round() as i32,
+            (cy - ry * e.sin()).round() as i32,
+        ]
+    }
+
+    /// Build an HCURSOR from bitmap cursor bits and colours
+    unsafe fn build_bitmap_cursor(
+        cursor: &BitmapCursor,
+        fg: CursorColor,
+        bg: CursorColor,
+    ) -> HCURSOR {
+        let BitmapCursor {
+            width,
+            height,
+            ref source,
+            ref mask,
+            x_hot,
+            y_hot,
+        } = *cursor;
+        let fg = 0xff00_0000 | fg.to_rgb24();
+        let bg = 0xff00_0000 | bg.to_rgb24();
+        let color: Vec<u32> = source
+            .iter()
+            .zip(mask)
+            .map(|(&s, &m)| match (m, s) {
+                (false, _) => 0,
+                (true, true) => fg,
+                (true, false) => bg,
+            })
+            .collect();
+        let hbm_color = Self::create_dib(width, height, &color);
+
+        // Monochrome AND mask: 1 = transparent; rows are WORD aligned, MSB first
+        let row_bytes = (width as usize).div_ceil(16) * 2;
+        let mut and_bits = vec![0u8; row_bytes * height as usize];
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                if !mask[y * width as usize + x] {
+                    and_bits[y * row_bytes + x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+        }
+        let hbm_mask = CreateBitmap(width, height, 1, 1, and_bits.as_ptr() as *const _);
+
+        let info = ICONINFO {
+            fIcon: 0,
+            xHotspot: x_hot,
+            yHotspot: y_hot,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hcursor = CreateIconIndirect(&info);
+        DeleteObject(hbm_mask);
+        DeleteObject(hbm_color);
+        hcursor
+    }
+
+    /// Point every window using `old` at `new` (after a cursor is rebuilt)
+    unsafe fn replace_window_cursor(&mut self, old: HCURSOR, new: HCURSOR) {
+        for data in self.windows.values_mut() {
+            if data.cursor == old {
+                data.cursor = new;
+                if data.mouse_inside {
+                    SetCursor(new);
+                }
+            }
+        }
     }
 }
 
@@ -429,7 +965,7 @@ impl Backend for WindowsBackend {
             if let Some(data) = self.windows.remove(&window.0) {
                 // Clean up backing store
                 SelectObject(data.mem_dc, data.old_bitmap);
-                DeleteObject(data.mem_bitmap as isize);
+                DeleteObject(data.mem_bitmap);
                 DeleteDC(data.mem_dc);
                 // Clear GWLP_USERDATA before destroying
                 SetWindowLongPtrW(data.hwnd, GWLP_USERDATA, 0);
@@ -578,25 +1114,18 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-
-            let pen = self.create_pen(gc);
-            let old_pen = SelectObject(hdc, pen as isize);
-
-            // Set brush to null for outline only
-            let old_brush = SelectObject(hdc, GetStockObject(NULL_BRUSH) as isize);
-
-            Rectangle(
-                hdc,
-                x as i32,
-                y as i32,
-                x as i32 + width as i32,
-                y as i32 + height as i32,
-            );
-
-            SelectObject(hdc, old_brush);
-            SelectObject(hdc, old_pen);
-            DeleteObject(pen as isize);
-
+            let saved = self.begin_op(hdc, gc);
+            // X11 rectangle outlines cover width+1 x height+1 pixels
+            Self::stroke_with_pens(hdc, gc, || {
+                Rectangle(
+                    hdc,
+                    x as i32,
+                    y as i32,
+                    x as i32 + width as i32 + 1,
+                    y as i32 + height as i32 + 1,
+                );
+            });
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -610,33 +1139,48 @@ impl Backend for WindowsBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
+        self.fill_rectangles(
+            drawable,
+            gc,
+            &[crate::protocol::Rectangle {
+                x,
+                y,
+                width,
+                height,
+            }],
+        )
+    }
+
+    fn fill_rectangles(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        rectangles: &[crate::protocol::Rectangle],
+    ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-
-            let (r, g, b) = color_to_rgb(gc.foreground);
-            let color = rgb(r, g, b);
-            log::debug!(
-                "Windows fill_rectangle: foreground=0x{:08x}, RGB=({},{},{}), COLORREF=0x{:08x}",
-                gc.foreground,
-                r,
-                g,
-                b,
-                color
-            );
-
-            // Use DC_BRUSH with SetDCBrushColor for more reliable color rendering
-            let dc_brush = GetStockObject(DC_BRUSH) as HBRUSH;
-            SetDCBrushColor(hdc, color);
-
-            let rect = RECT {
-                left: x as i32,
-                top: y as i32,
-                right: x as i32 + width as i32,
-                bottom: y as i32 + height as i32,
-            };
-
-            FillRect(hdc, &rect, dc_brush);
-
+            let saved = self.begin_op(hdc, gc);
+            // PatBlt honours the raster op (FillRect always copies)
+            for (brush, function) in self.fill_brushes(gc) {
+                if brush == 0 {
+                    continue;
+                }
+                let old_brush = SelectObject(hdc, brush);
+                let rop = pat_rop_for(function);
+                for r in rectangles {
+                    PatBlt(
+                        hdc,
+                        r.x as i32,
+                        r.y as i32,
+                        r.width as i32,
+                        r.height as i32,
+                        rop,
+                    );
+                }
+                SelectObject(hdc, old_brush);
+                DeleteObject(brush);
+            }
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -650,18 +1194,53 @@ impl Backend for WindowsBackend {
         x2: i16,
         y2: i16,
     ) -> BackendResult<()> {
+        self.draw_segments(drawable, gc, &[(x1, y1, x2, y2)])
+    }
+
+    fn draw_lines(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        points: &[Point],
+    ) -> BackendResult<()> {
+        if points.len() < 2 {
+            return Ok(());
+        }
         unsafe {
             let hdc = self.get_dc(drawable)?;
+            let win_points: Vec<POINT> = points
+                .iter()
+                .map(|p| POINT {
+                    x: p.x as i32,
+                    y: p.y as i32,
+                })
+                .collect();
+            let saved = self.begin_op(hdc, gc);
+            // Polyline keeps joins and continues the dash pattern across vertices
+            Self::stroke_with_pens(hdc, gc, || {
+                Polyline(hdc, win_points.as_ptr(), win_points.len() as i32);
+            });
+            Self::end_op(hdc, saved);
+            Ok(())
+        }
+    }
 
-            let pen = self.create_pen(gc);
-            let old_pen = SelectObject(hdc, pen as isize);
-
-            MoveToEx(hdc, x1 as i32, y1 as i32, ptr::null_mut());
-            LineTo(hdc, x2 as i32, y2 as i32);
-
-            SelectObject(hdc, old_pen);
-            DeleteObject(pen as isize);
-
+    fn draw_segments(
+        &mut self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        segments: &[(i16, i16, i16, i16)],
+    ) -> BackendResult<()> {
+        unsafe {
+            let hdc = self.get_dc(drawable)?;
+            let saved = self.begin_op(hdc, gc);
+            Self::stroke_with_pens(hdc, gc, || {
+                for &(x1, y1, x2, y2) in segments {
+                    MoveToEx(hdc, x1 as i32, y1 as i32, ptr::null_mut());
+                    LineTo(hdc, x2 as i32, y2 as i32);
+                }
+            });
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -676,11 +1255,26 @@ impl Backend for WindowsBackend {
             let hdc = self.get_dc(drawable)?;
             let (r, g, b) = color_to_rgb(gc.foreground);
             let color = rgb(r, g, b);
+            let saved = self.begin_op(hdc, gc);
 
-            for point in points {
-                SetPixel(hdc, point.x as i32, point.y as i32, color);
+            if gc.function == GCFunction::Copy {
+                // SetPixel honours the clip region
+                for point in points {
+                    SetPixel(hdc, point.x as i32, point.y as i32, color);
+                }
+            } else {
+                // Raster ops need PatBlt with a solid brush
+                let brush = CreateSolidBrush(color);
+                let old_brush = SelectObject(hdc, brush);
+                let rop = pat_rop_for(gc.function);
+                for point in points {
+                    PatBlt(hdc, point.x as i32, point.y as i32, 1, 1, rop);
+                }
+                SelectObject(hdc, old_brush);
+                DeleteObject(brush);
             }
 
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -696,6 +1290,7 @@ impl Backend for WindowsBackend {
         unsafe {
             let hdc = self.get_dc(drawable)?;
             let text_wide = to_wide_string(text);
+            let saved = self.begin_op(hdc, gc);
 
             let (r, g, b) = color_to_rgb(gc.foreground);
             SetTextColor(hdc, rgb(r, g, b));
@@ -709,6 +1304,7 @@ impl Backend for WindowsBackend {
                 (text_wide.len() - 1) as i32,
             );
 
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -721,41 +1317,14 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-            let pen = self.create_pen(gc);
-            let old_pen = SelectObject(hdc, pen);
-
-            for arc in arcs {
-                // X11 arcs are defined by a bounding rectangle and start/end angles
-                // Angles are in 1/64th of a degree, with 0 at 3 o'clock, counterclockwise
-                let left = arc.x as i32;
-                let top = arc.y as i32;
-                let right = (arc.x + arc.width as i16) as i32;
-                let bottom = (arc.y + arc.height as i16) as i32;
-
-                // Convert X11 angles (1/64 degrees) to radians
-                let start_angle = (arc.angle1 as f64) * std::f64::consts::PI / (180.0 * 64.0);
-                let end_angle =
-                    ((arc.angle1 + arc.angle2) as f64) * std::f64::consts::PI / (180.0 * 64.0);
-
-                // Calculate start and end points on the ellipse
-                let center_x = (left + right) as f64 / 2.0;
-                let center_y = (top + bottom) as f64 / 2.0;
-                let radius_x = (right - left) as f64 / 2.0;
-                let radius_y = (bottom - top) as f64 / 2.0;
-
-                let start_x = (center_x + radius_x * start_angle.cos()) as i32;
-                let start_y = (center_y - radius_y * start_angle.sin()) as i32;
-                let end_x = (center_x + radius_x * end_angle.cos()) as i32;
-                let end_y = (center_y - radius_y * end_angle.sin()) as i32;
-
-                // Use Arc() to draw the arc
-                windows_sys::Win32::Graphics::Gdi::Arc(
-                    hdc, left, top, right, bottom, start_x, start_y, end_x, end_y,
-                );
-            }
-
-            SelectObject(hdc, old_pen);
-            DeleteObject(pen);
+            let saved = self.begin_op(hdc, gc);
+            Self::stroke_with_pens(hdc, gc, || {
+                for arc in arcs {
+                    let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
+                    windows_sys::Win32::Graphics::Gdi::Arc(hdc, l, t, r, b, sx, sy, ex, ey);
+                }
+            });
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -768,37 +1337,19 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-            let brush = self.create_brush(gc);
-            let old_brush = SelectObject(hdc, brush);
-
-            for arc in arcs {
-                let left = arc.x as i32;
-                let top = arc.y as i32;
-                let right = (arc.x + arc.width as i16) as i32;
-                let bottom = (arc.y + arc.height as i16) as i32;
-
-                let start_angle = (arc.angle1 as f64) * std::f64::consts::PI / (180.0 * 64.0);
-                let end_angle =
-                    ((arc.angle1 + arc.angle2) as f64) * std::f64::consts::PI / (180.0 * 64.0);
-
-                let center_x = (left + right) as f64 / 2.0;
-                let center_y = (top + bottom) as f64 / 2.0;
-                let radius_x = (right - left) as f64 / 2.0;
-                let radius_y = (bottom - top) as f64 / 2.0;
-
-                let start_x = (center_x + radius_x * start_angle.cos()) as i32;
-                let start_y = (center_y - radius_y * start_angle.sin()) as i32;
-                let end_x = (center_x + radius_x * end_angle.cos()) as i32;
-                let end_y = (center_y - radius_y * end_angle.sin()) as i32;
-
-                // Use Pie() to draw filled pie slices
-                Pie(
-                    hdc, left, top, right, bottom, start_x, start_y, end_x, end_y,
-                );
-            }
-
-            SelectObject(hdc, old_brush);
-            DeleteObject(brush);
+            let saved = self.begin_op(hdc, gc);
+            self.fill_with_brushes(hdc, gc, || {
+                for arc in arcs {
+                    let [l, t, r, b, sx, sy, ex, ey] = Self::arc_geometry(arc);
+                    // NULL_PEN excludes the right/bottom edge: extend by one
+                    if gc.arc_mode == ArcMode::Chord {
+                        Chord(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
+                    } else {
+                        Pie(hdc, l, t, r + 1, b + 1, sx, sy, ex, ey);
+                    }
+                }
+            });
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -811,8 +1362,6 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let hdc = self.get_dc(drawable)?;
-            let brush = self.create_brush(gc);
-            let old_brush = SelectObject(hdc, brush);
 
             // Convert points to Windows POINT structure
             let win_points: Vec<POINT> = points
@@ -823,11 +1372,11 @@ impl Backend for WindowsBackend {
                 })
                 .collect();
 
-            // Draw filled polygon
-            Polygon(hdc, win_points.as_ptr(), win_points.len() as i32);
-
-            SelectObject(hdc, old_brush);
-            DeleteObject(brush);
+            let saved = self.begin_op(hdc, gc);
+            self.fill_with_brushes(hdc, gc, || {
+                Polygon(hdc, win_points.as_ptr(), win_points.len() as i32);
+            });
+            Self::end_op(hdc, saved);
             Ok(())
         }
     }
@@ -836,7 +1385,7 @@ impl Backend for WindowsBackend {
         &mut self,
         src: BackendDrawable,
         dst: BackendDrawable,
-        _gc: &BackendGC,
+        gc: &BackendGC,
         src_x: i16,
         src_y: i16,
         width: u16,
@@ -847,6 +1396,7 @@ impl Backend for WindowsBackend {
         unsafe {
             let src_hdc = self.get_dc(src)?;
             let dst_hdc = self.get_dc(dst)?;
+            let saved = self.begin_op(dst_hdc, gc);
 
             BitBlt(
                 dst_hdc,
@@ -857,9 +1407,10 @@ impl Backend for WindowsBackend {
                 src_hdc,
                 src_x as i32,
                 src_y as i32,
-                SRCCOPY,
+                blt_rop_for(gc.function),
             );
 
+            Self::end_op(dst_hdc, saved);
             Ok(())
         }
     }
@@ -893,7 +1444,7 @@ impl Backend for WindowsBackend {
     fn free_pixmap(&mut self, pixmap: usize) -> BackendResult<()> {
         unsafe {
             if let Some((hdc, hbitmap)) = self.pixmaps.remove(&pixmap) {
-                DeleteObject(hbitmap as isize);
+                DeleteObject(hbitmap);
                 DeleteDC(hdc);
             }
             Ok(())
@@ -903,7 +1454,7 @@ impl Backend for WindowsBackend {
     fn put_image(
         &mut self,
         drawable: BackendDrawable,
-        _gc: &BackendGC,
+        gc: &BackendGC,
         width: u16,
         height: u16,
         dst_x: i16,
@@ -916,82 +1467,65 @@ impl Backend for WindowsBackend {
             let hdc = self.get_dc(drawable)?;
 
             // X11 image formats:
-            // 0 = Bitmap (1 bit per pixel)
+            // 0 = XYBitmap (1 bit per pixel, fg/bg colours)
             // 1 = XYPixmap (planar format)
             // 2 = ZPixmap (packed pixels - most common)
-
-            match format {
-                2 => {
-                    // ZPixmap format - packed pixels (RGBA/RGB)
-                    // Create a BITMAPINFO structure for the image
-                    let bits_per_pixel = if depth == 1 {
-                        1
-                    } else if depth <= 8 {
-                        8
-                    } else if depth <= 16 {
-                        16
-                    } else if depth <= 24 {
-                        24
-                    } else {
-                        32
-                    };
-
-                    let mut bmi = BITMAPINFO {
-                        bmiHeader: BITMAPINFOHEADER {
-                            biSize: mem::size_of::<BITMAPINFOHEADER>() as u32,
-                            biWidth: width as i32,
-                            biHeight: -(height as i32), // Negative for top-down bitmap
-                            biPlanes: 1,
-                            biBitCount: bits_per_pixel,
-                            biCompression: BI_RGB,
-                            biSizeImage: 0,
-                            biXPelsPerMeter: 0,
-                            biYPelsPerMeter: 0,
-                            biClrUsed: 0,
-                            biClrImportant: 0,
-                        },
-                        bmiColors: [RGBQUAD {
-                            rgbBlue: 0,
-                            rgbGreen: 0,
-                            rgbRed: 0,
-                            rgbReserved: 0,
-                        }],
-                    };
-
-                    // Draw the image using SetDIBitsToDevice
-                    SetDIBitsToDevice(
-                        hdc,
-                        dst_x as i32,
-                        dst_y as i32,
-                        width as u32,
-                        height as u32,
-                        0,
-                        0,
-                        0,
-                        height as u32,
-                        data.as_ptr() as *const _,
-                        &bmi as *const _,
-                        DIB_RGB_COLORS,
-                    );
-
-                    Ok(())
+            let expanded;
+            let (pixels, bits_per_pixel): (*const u8, u16) = if format == 2 && depth > 1 {
+                let bpp = if depth <= 8 {
+                    8
+                } else if depth <= 16 {
+                    16
+                } else if depth <= 24 {
+                    24
+                } else {
+                    32
+                };
+                (data.as_ptr(), bpp)
+            } else {
+                match expand_bitmap_image(
+                    width,
+                    height,
+                    depth,
+                    format,
+                    data,
+                    gc.foreground & 0x00ff_ffff,
+                    gc.background & 0x00ff_ffff,
+                ) {
+                    Some(px) => {
+                        expanded = px;
+                        (expanded.as_ptr() as *const u8, 32)
+                    }
+                    None => return Err(format!("Unknown image format: {}", format).into()),
                 }
-                0 | 1 => {
-                    // Bitmap or XYPixmap formats - used for cursor/stipple patterns
-                    // For now, just log and continue - cursor patterns won't display correctly
-                    log::debug!(
-                        "PutImage format {} ({}): ignoring {} bytes for {}x{} image to drawable {:?}",
-                        format,
-                        if format == 0 { "Bitmap" } else { "XYPixmap" },
-                        data.len(),
-                        width,
-                        height,
-                        drawable
-                    );
-                    Ok(())
-                }
-                _ => Err(format!("Unknown image format: {}", format).into()),
-            }
+            };
+
+            let mut bmi: BITMAPINFO = mem::zeroed();
+            bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width as i32;
+            bmi.bmiHeader.biHeight = -(height as i32); // Negative for top-down bitmap
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = bits_per_pixel;
+            bmi.bmiHeader.biCompression = BI_RGB;
+
+            // Clip region applies to SetDIBitsToDevice; raster ops do not
+            let saved = self.begin_op(hdc, gc);
+            SetDIBitsToDevice(
+                hdc,
+                dst_x as i32,
+                dst_y as i32,
+                width as u32,
+                height as u32,
+                0,
+                0,
+                0,
+                height as u32,
+                pixels as *const _,
+                &bmi as *const _,
+                DIB_RGB_COLORS,
+            );
+            Self::end_op(hdc, saved);
+            Ok(())
         }
     }
 
@@ -1155,7 +1689,7 @@ impl Backend for WindowsBackend {
                                         );
                                         // Clean up old backing store
                                         SelectObject(data.mem_dc, data.old_bitmap);
-                                        DeleteObject(data.mem_bitmap as isize);
+                                        DeleteObject(data.mem_bitmap);
                                         DeleteDC(data.mem_dc);
                                         // Update to new backing store
                                         data.mem_dc = new_dc;
@@ -1369,9 +1903,90 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn create_pixmap_cursor(
+        &mut self,
+        source: usize,
+        mask: Option<usize>,
+        foreground: CursorColor,
+        background: CursorColor,
+        x_hot: u16,
+        y_hot: u16,
+    ) -> BackendResult<BackendCursor> {
+        unsafe {
+            let (width, height, source_bits) = self
+                .read_bitmap_bits(source)
+                .ok_or("CreateCursor: source pixmap not found")?;
+            let mask_bits = match mask {
+                Some(m) => {
+                    let (mw, mh, bits) = self
+                        .read_bitmap_bits(m)
+                        .ok_or("CreateCursor: mask pixmap not found")?;
+                    if (mw, mh) != (width, height) {
+                        return Err("CreateCursor: source and mask sizes differ".into());
+                    }
+                    bits
+                }
+                None => vec![true; source_bits.len()],
+            };
+            let cursor = BitmapCursor {
+                width,
+                height,
+                source: source_bits,
+                mask: mask_bits,
+                x_hot: x_hot as u32,
+                y_hot: y_hot as u32,
+            };
+            let hcursor = Self::build_bitmap_cursor(&cursor, foreground, background);
+            if hcursor == 0 {
+                return Err("CreateIconIndirect failed".into());
+            }
+
+            let id = self.next_resource_id;
+            self.next_resource_id += 1;
+            self.cursors.insert(id, hcursor);
+            self.bitmap_cursors.insert(id, cursor);
+            Ok(BackendCursor(id))
+        }
+    }
+
+    fn recolor_cursor(
+        &mut self,
+        cursor: BackendCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> BackendResult<()> {
+        // System (glyph) cursors have fixed colours; only bitmap cursors can
+        // be recoloured
+        let Some(bc) = self.bitmap_cursors.get(&cursor.0) else {
+            return Ok(());
+        };
+        unsafe {
+            let new = Self::build_bitmap_cursor(bc, foreground, background);
+            if new == 0 {
+                return Err("CreateIconIndirect failed".into());
+            }
+            if let Some(old) = self.cursors.insert(cursor.0, new) {
+                self.replace_window_cursor(old, new);
+                DestroyCursor(old);
+            }
+        }
+        Ok(())
+    }
+
     fn free_cursor(&mut self, cursor: BackendCursor) -> BackendResult<()> {
         // System cursors don't need to be freed, just remove from our map
-        self.cursors.remove(&cursor.0);
+        let hcursor = self.cursors.remove(&cursor.0);
+        if self.bitmap_cursors.remove(&cursor.0).is_some() {
+            if let Some(h) = hcursor {
+                // X11 lets a cursor be freed while windows still use it; keep
+                // the HCURSOR alive in that case.
+                if !self.windows.values().any(|w| w.cursor == h) {
+                    unsafe {
+                        DestroyCursor(h);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1498,7 +2113,7 @@ impl Backend for WindowsBackend {
                                             SRCCOPY,
                                         );
                                         SelectObject(data.mem_dc, data.old_bitmap);
-                                        DeleteObject(data.mem_bitmap as isize);
+                                        DeleteObject(data.mem_bitmap);
                                         DeleteDC(data.mem_dc);
                                         data.mem_dc = new_dc;
                                         data.mem_bitmap = new_bitmap;
@@ -1661,7 +2276,7 @@ impl Backend for WindowsBackend {
 
             // Set up LOGFONTW for enumeration - use DEFAULT_CHARSET to get all fonts
             let mut lf: LOGFONTW = mem::zeroed();
-            lf.lfCharSet = DEFAULT_CHARSET as u8;
+            lf.lfCharSet = DEFAULT_CHARSET;
 
             // Callback data structure
             struct CallbackData {
@@ -1734,7 +2349,7 @@ impl Backend for WindowsBackend {
                 };
 
                 // Character width (0 for proportional, actual width for fixed-pitch)
-                let char_width = if lf.lfPitchAndFamily & FIXED_PITCH as u8 != 0 {
+                let char_width = if lf.lfPitchAndFamily & FIXED_PITCH != 0 {
                     tm.tmAveCharWidth as u16
                 } else {
                     0
@@ -1798,5 +2413,77 @@ impl Backend for WindowsBackend {
 
         log::debug!("Windows backend: enumerated {} fonts", fonts.len());
         Ok(fonts)
+    }
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+
+    #[test]
+    fn raster_op_codes() {
+        assert_eq!(rop2_for(GCFunction::Copy), R2_COPYPEN);
+        assert_eq!(rop2_for(GCFunction::Xor), R2_XORPEN);
+        assert_eq!(rop2_for(GCFunction::Invert), R2_NOT);
+        assert_eq!(rop2_for(GCFunction::Clear), R2_BLACK);
+        assert_eq!(rop2_for(GCFunction::Set), R2_WHITE);
+        assert_eq!(blt_rop_for(GCFunction::Copy), SRCCOPY);
+        assert_eq!(blt_rop_for(GCFunction::Xor), SRCINVERT);
+        assert_eq!(blt_rop_for(GCFunction::And), SRCAND);
+        assert_eq!(blt_rop_for(GCFunction::Or), SRCPAINT);
+        assert_eq!(blt_rop_for(GCFunction::CopyInverted), NOTSRCCOPY);
+        assert_eq!(pat_rop_for(GCFunction::Copy), PATCOPY);
+        assert_eq!(pat_rop_for(GCFunction::Xor), PATINVERT);
+        assert_eq!(pat_rop_for(GCFunction::Invert), DSTINVERT);
+    }
+
+    /// Expand a GDI style array into a per-pixel on/off sequence
+    fn expand(style: &[u32]) -> Vec<bool> {
+        let mut v = Vec::new();
+        for (i, &len) in style.iter().enumerate() {
+            v.extend(std::iter::repeat_n(i % 2 == 0, len as usize));
+        }
+        v
+    }
+
+    #[test]
+    fn dash_offset_rotates_pattern() {
+        for dashes in [vec![4u8, 4], vec![1, 2, 3, 4], vec![5, 1], vec![3]] {
+            let base_gc = BackendGC {
+                dashes: dashes.clone(),
+                ..Default::default()
+            };
+            let base = expand(&dash_style(&base_gc));
+            let total = base.len();
+            for offset in 0..2 * total {
+                let gc = BackendGC {
+                    dashes: dashes.clone(),
+                    dash_offset: offset as u16,
+                    ..Default::default()
+                };
+                let style = dash_style(&gc);
+                assert_eq!(style.len() % 2, 0);
+                let got = expand(&style);
+                assert_eq!(got.len(), total);
+                for i in 0..total {
+                    assert_eq!(got[i], base[(i + offset) % total]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bitmap_images_expand() {
+        // 3x2 bitmap, LSB-first bits, 32-bit scanline pad
+        let data = [0b101u8, 0, 0, 0, 0b010, 0, 0, 0];
+        let px = expand_bitmap_image(3, 2, 1, 0, &data, 0xff, 0x11).unwrap();
+        assert_eq!(px, vec![0xff, 0x11, 0xff, 0x11, 0xff, 0x11]);
+        let px = expand_bitmap_image(3, 2, 1, 2, &data, 0, 0).unwrap();
+        assert_eq!(px, vec![1, 0, 1, 0, 1, 0]);
+        // Depth-2 XYPixmap: most significant plane first
+        let planes = [0b001u8, 0, 0, 0, 0, 0, 0, 0, 0b011, 0, 0, 0, 0, 0, 0, 0];
+        let px = expand_bitmap_image(3, 2, 2, 1, &planes, 0, 0).unwrap();
+        assert_eq!(px, vec![3, 1, 0, 0, 0, 0]);
+        assert!(expand_bitmap_image(3, 2, 24, 2, &data, 0, 0).is_none());
     }
 }
