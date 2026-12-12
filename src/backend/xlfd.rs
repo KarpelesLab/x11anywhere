@@ -296,6 +296,74 @@ pub fn parse_font_name(name: &str) -> FontRequest {
     }
 }
 
+/// Native fonts of a backend keyed by X11 font id.
+///
+/// In X11 a GC keeps using its font after the client closes it (only the
+/// id is freed), and toolkits often close a font right after setting it in
+/// a GC. Closed fonts are therefore kept (up to [`Self::CLOSED_KEPT`], oldest
+/// evicted first) and still resolve until their id is opened again. Methods
+/// that drop entries return them so the backend can free native handles.
+pub struct FontTable<T> {
+    open: std::collections::HashMap<u32, T>,
+    closed: std::collections::VecDeque<(u32, T)>,
+}
+
+impl<T> Default for FontTable<T> {
+    fn default() -> Self {
+        FontTable {
+            open: std::collections::HashMap::new(),
+            closed: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+impl<T> FontTable<T> {
+    /// Closed fonts kept alive for GCs that still refer to them
+    pub const CLOSED_KEPT: usize = 16;
+
+    /// Register `font` as `id`; returns the entries it replaces
+    pub fn insert(&mut self, id: u32, font: T) -> Vec<T> {
+        let mut dropped: Vec<T> = self.take_closed(id).into_iter().collect();
+        dropped.extend(self.open.insert(id, font));
+        dropped
+    }
+
+    /// Mark `id` closed; returns entries evicted to stay within the limit
+    pub fn close(&mut self, id: u32) -> Vec<T> {
+        let mut dropped = Vec::new();
+        if let Some(font) = self.open.remove(&id) {
+            self.closed.push_back((id, font));
+            while self.closed.len() > Self::CLOSED_KEPT {
+                dropped.extend(self.closed.pop_front().map(|(_, f)| f));
+            }
+        }
+        dropped
+    }
+
+    /// Font for `id`, open or recently closed
+    pub fn get(&self, id: u32) -> Option<&T> {
+        self.open.get(&id).or_else(|| {
+            self.closed
+                .iter()
+                .rev()
+                .find(|(i, _)| *i == id)
+                .map(|(_, f)| f)
+        })
+    }
+
+    /// Remove every entry (for backend teardown)
+    pub fn drain(&mut self) -> Vec<T> {
+        let mut all: Vec<T> = self.open.drain().map(|(_, f)| f).collect();
+        all.extend(self.closed.drain(..).map(|(_, f)| f));
+        all
+    }
+
+    fn take_closed(&mut self, id: u32) -> Option<T> {
+        let pos = self.closed.iter().position(|(i, _)| *i == id)?;
+        self.closed.remove(pos).map(|(_, f)| f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +481,39 @@ mod tests {
         assert_eq!(weight_value("black"), Some(900));
         assert_eq!(weight_value("*"), None);
         assert_eq!(GenericFamily::Serif.code(), 2);
+    }
+
+    #[test]
+    fn font_table_keeps_closed_fonts() {
+        let mut t: FontTable<&str> = FontTable::default();
+        assert!(t.insert(1, "a").is_empty());
+        assert_eq!(t.insert(1, "b"), vec!["a"]);
+        assert!(t.close(1).is_empty());
+        // Still usable by GCs after close
+        assert_eq!(t.get(1), Some(&"b"));
+        // Reopening the id frees the closed entry
+        assert_eq!(t.insert(1, "c"), vec!["b"]);
+        assert_eq!(t.get(1), Some(&"c"));
+        assert!(t.close(99).is_empty());
+        assert_eq!(t.get(99), None);
+    }
+
+    #[test]
+    fn font_table_evicts_oldest_closed() {
+        let mut t: FontTable<u32> = FontTable::default();
+        let n = FontTable::<u32>::CLOSED_KEPT as u32;
+        for id in 0..=n {
+            t.insert(id, id * 10);
+        }
+        for id in 0..n {
+            assert!(t.close(id).is_empty());
+        }
+        assert_eq!(t.close(n), vec![0]);
+        assert_eq!(t.get(0), None);
+        assert_eq!(t.get(1), Some(&10));
+        let mut all = t.drain();
+        all.sort();
+        assert_eq!(all.len(), n as usize);
+        assert_eq!(t.get(1), None);
     }
 }

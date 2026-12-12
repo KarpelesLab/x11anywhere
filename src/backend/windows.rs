@@ -4,6 +4,7 @@
 //! Win32 APIs and GDI for drawing. It translates X11 window operations
 //! and drawing commands to their Windows equivalents.
 
+use super::xlfd::{parse_font_name, FontRequest, FontTable, GenericFamily};
 use super::*;
 use crate::protocol::*;
 use std::collections::HashMap;
@@ -337,62 +338,6 @@ fn dash_style(gc: &BackendGC) -> Vec<u32> {
     out
 }
 
-/// Expand an X11 image to 32bpp BGRX pixels (one u32 per pixel, 0x00RRGGBB).
-///
-/// Handles XYBitmap (format 0: 1 bits -> foreground, 0 bits -> background),
-/// XYPixmap (format 1, any depth) and depth-1 ZPixmap. Bitmap data uses the
-/// server's announced layout: LSB-first bit order, 32-bit scanline pad.
-fn expand_bitmap_image(
-    width: u16,
-    height: u16,
-    depth: u8,
-    format: u8,
-    data: &[u8],
-    foreground: u32,
-    background: u32,
-) -> Option<Vec<u32>> {
-    let (w, h) = (width as usize, height as usize);
-    let stride = w.div_ceil(32) * 4;
-    let plane_size = stride * h;
-    let bit = |plane: usize, x: usize, y: usize| -> bool {
-        let idx = plane * plane_size + y * stride + x / 8;
-        data.get(idx).is_some_and(|b| (b >> (x % 8)) & 1 != 0)
-    };
-    let mut out = vec![0u32; w * h];
-    match format {
-        0 => {
-            for y in 0..h {
-                for x in 0..w {
-                    out[y * w + x] = if bit(0, x, y) { foreground } else { background };
-                }
-            }
-        }
-        1 => {
-            let planes = depth.max(1) as usize;
-            for y in 0..h {
-                for x in 0..w {
-                    let mut pixel = 0u32;
-                    for p in 0..planes {
-                        if bit(p, x, y) {
-                            pixel |= 1 << (planes - 1 - p);
-                        }
-                    }
-                    out[y * w + x] = pixel;
-                }
-            }
-        }
-        2 if depth == 1 => {
-            for y in 0..h {
-                for x in 0..w {
-                    out[y * w + x] = bit(0, x, y) as u32;
-                }
-            }
-        }
-        _ => return None,
-    }
-    Some(out)
-}
-
 /// Saved bit pattern of a bitmap cursor, kept so RecolorCursor can rebuild it
 struct BitmapCursor {
     width: i32,
@@ -455,6 +400,13 @@ pub struct WindowsBackend {
     /// destroyed once no window refers to them any more
     orphan_cursors: Vec<HCURSOR>,
 
+    /// GDI fonts opened by clients (X11 font id -> HFONT)
+    fonts: FontTable<HFONT>,
+
+    /// Font for GCs without a (known) font: the `fixed` equivalent,
+    /// created on first use (0 = not yet)
+    default_font: HFONT,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -480,6 +432,8 @@ impl WindowsBackend {
             cursors: HashMap::new(),
             bitmap_cursors: HashMap::new(),
             orphan_cursors: Vec::new(),
+            fonts: FontTable::default(),
+            default_font: 0,
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
@@ -936,30 +890,49 @@ impl WindowsBackend {
         Self::end_op(hdc, saved);
     }
 
-    /// Text with a raster op or plane mask: render the glyph coverage into a
-    /// scratch bitmap with the DC's font and alignment, then composite the
-    /// foreground through it
-    unsafe fn draw_text_composite(&self, hdc: HDC, gc: &BackendGC, x: i32, y: i32, text: &[u16]) {
+    /// Text with a raster op or plane mask: render the glyph coverage of
+    /// `font` (baseline at `x`, `y`) into a scratch bitmap, then composite
+    /// the foreground through it
+    unsafe fn draw_text_composite(
+        &self,
+        hdc: HDC,
+        gc: &BackendGC,
+        font: HFONT,
+        (x, y): (i32, i32),
+        text: &[u16],
+    ) {
         let n = text.len() as i32;
+        let tmp = CreateCompatibleDC(hdc);
+        let old_font = if font != 0 {
+            SelectObject(tmp, font)
+        } else {
+            0
+        };
         let mut size: SIZE = mem::zeroed();
-        if GetTextExtentPoint32W(hdc, text.as_ptr(), n, &mut size) == 0
+        if GetTextExtentPoint32W(tmp, text.as_ptr(), n, &mut size) == 0
             || size.cx <= 0
             || size.cy <= 0
         {
+            if old_font != 0 {
+                SelectObject(tmp, old_font);
+            }
+            DeleteDC(tmp);
             return;
         }
-        // Room for any text alignment plus overhangs around the reference
-        // point (rx, ry)
+        // Room for the glyphs plus overhangs around the baseline origin
+        // (rx, ry)
         let margin = size.cy / 2 + 2;
-        let (rx, ry) = (size.cx + margin, size.cy + margin);
-        let (w, h) = (2 * rx, 2 * ry);
+        let (rx, ry) = (size.cy + margin, size.cy + margin);
+        let (w, h) = (size.cx + 2 * rx, 2 * ry);
         let Some((dib, bits)) = Self::create_dib_section(w, h) else {
+            if old_font != 0 {
+                SelectObject(tmp, old_font);
+            }
+            DeleteDC(tmp);
             return;
         };
-        let tmp = CreateCompatibleDC(hdc);
         let old_bm = SelectObject(tmp, dib);
-        let old_font = SelectObject(tmp, GetCurrentObject(hdc, OBJ_FONT as u32));
-        SetTextAlign(tmp, GetTextAlign(hdc) & !TA_UPDATECP);
+        SetTextAlign(tmp, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
         SetTextColor(tmp, rgb(255, 255, 255));
         SetBkMode(tmp, TRANSPARENT as i32);
         TextOutW(tmp, rx, ry, text.as_ptr(), n);
@@ -971,13 +944,104 @@ impl WindowsBackend {
                 r.max(g).max(b) >= 0x80
             })
             .collect();
-        SelectObject(tmp, old_font);
+        if old_font != 0 {
+            SelectObject(tmp, old_font);
+        }
         SelectObject(tmp, old_bm);
         DeleteDC(tmp);
         DeleteObject(dib);
 
         let src = vec![gc.foreground & PIXEL_PLANES; coverage.len()];
         self.composite(hdc, gc, (x - rx, y - ry, w, h), &src, Some(&coverage));
+    }
+
+    /// Installed faces tried for a generic family, best first
+    fn generic_faces(generic: GenericFamily) -> &'static [&'static str] {
+        match generic {
+            GenericFamily::Monospace => &["Consolas", "Courier New", "Lucida Console"],
+            GenericFamily::SansSerif => &["Arial", "Segoe UI", "Tahoma"],
+            GenericFamily::Serif => &["Times New Roman", "Georgia"],
+        }
+    }
+
+    /// Name of the face GDI actually realised for `font`
+    unsafe fn realized_face(hdc: HDC, font: HFONT) -> String {
+        let old = SelectObject(hdc, font);
+        let mut buf = [0u16; 64];
+        let n = GetTextFaceW(hdc, buf.len() as i32, buf.as_mut_ptr());
+        SelectObject(hdc, old);
+        let n = (n.max(0) as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[..n])
+            .trim_end_matches('\0')
+            .to_string()
+    }
+
+    /// Create a GDI font for an X11 font request: the requested family if it
+    /// is installed, else the first installed face of its generic class.
+    ///
+    /// The height is the cell height (ascent + descent), like the pixel
+    /// size of X bitmap fonts, and glyphs are not antialiased so the direct
+    /// and the raster-op (coverage compositing) text paths render alike.
+    unsafe fn create_font(req: &FontRequest) -> HFONT {
+        let pitch_family = match req.generic {
+            GenericFamily::Monospace => FIXED_PITCH | FF_MODERN,
+            GenericFamily::SansSerif => VARIABLE_PITCH | FF_SWISS,
+            GenericFamily::Serif => VARIABLE_PITCH | FF_ROMAN,
+        };
+        let mut faces: Vec<&str> = Vec::new();
+        if let Some(family) = &req.family {
+            faces.push(family);
+        }
+        faces.extend_from_slice(Self::generic_faces(req.generic));
+
+        let screen = GetDC(0);
+        let mut chosen: HFONT = 0;
+        for (i, face) in faces.iter().enumerate() {
+            let wide = to_wide_string(face);
+            let font = CreateFontW(
+                req.pixel_size as i32,
+                0,
+                0,
+                0,
+                req.weight as i32,
+                req.italic as u32,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_TT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                NONANTIALIASED_QUALITY as u32,
+                pitch_family as u32,
+                wide.as_ptr(),
+            );
+            if font == 0 {
+                continue;
+            }
+            // GDI substitutes missing faces silently: keep this one only if
+            // it is the face asked for (or the last resort)
+            let last = i + 1 == faces.len();
+            if last || screen == 0 || Self::realized_face(screen, font).eq_ignore_ascii_case(face) {
+                chosen = font;
+                break;
+            }
+            DeleteObject(font);
+        }
+        if screen != 0 {
+            ReleaseDC(0, screen);
+        }
+        chosen
+    }
+
+    /// Font to draw `gc`'s text with: its font if open (or recently
+    /// closed), else the `fixed` equivalent
+    unsafe fn text_font(&mut self, gc: &BackendGC) -> HFONT {
+        if let Some(&font) = gc.font.and_then(|id| self.fonts.get(id)) {
+            return font;
+        }
+        if self.default_font == 0 {
+            self.default_font = Self::create_font(&FontRequest::default());
+        }
+        self.default_font
     }
 
     /// Create a pattern brush from 0x00RRGGBB pixels
@@ -1734,6 +1798,11 @@ impl Backend for WindowsBackend {
         }
     }
 
+    /// Text is drawn with X11 ImageText semantics (the trait does not
+    /// distinguish PolyText): the box from the baseline origin up by the font
+    /// ascent, down by its descent and as wide as the text is filled with the
+    /// GC background, then the glyphs are drawn in the foreground with the
+    /// GC font. Both go through the GC function, plane mask and clip.
     fn draw_text(
         &mut self,
         drawable: BackendDrawable,
@@ -1751,23 +1820,63 @@ impl Backend for WindowsBackend {
             {
                 return Ok(());
             }
+            let font = self.text_font(gc);
+            let n = text_wide.len() as i32;
+            let (x, y) = (x as i32, y as i32);
+
+            // Background box from the font metrics and the text extent
+            let old_font = if font != 0 {
+                SelectObject(hdc, font)
+            } else {
+                0
+            };
+            let mut tm: TEXTMETRICW = mem::zeroed();
+            let mut size: SIZE = mem::zeroed();
+            let measured = GetTextMetricsW(hdc, &mut tm) != 0
+                && GetTextExtentPoint32W(hdc, text_wide.as_ptr(), n, &mut size) != 0;
+            if old_font != 0 {
+                SelectObject(hdc, old_font);
+            }
+            let bg_box = if measured {
+                (x, y - tm.tmAscent, size.cx, tm.tmAscent + tm.tmDescent)
+            } else {
+                (x, y, 0, 0)
+            };
+
             if gc.function != GCFunction::Copy || gc.plane_mask & PIXEL_PLANES != PIXEL_PLANES {
-                // TextOut ignores raster ops: composite the glyphs instead
-                self.draw_text_composite(hdc, gc, x as i32, y as i32, &text_wide);
+                // TextOut and FillRect ignore raster ops: composite instead
+                let (_, _, bw, bh) = bg_box;
+                if bw > 0 && bh > 0 {
+                    let bg = vec![gc.background & PIXEL_PLANES; (bw * bh) as usize];
+                    self.composite(hdc, gc, bg_box, &bg, None);
+                }
+                self.draw_text_composite(hdc, gc, font, (x, y), &text_wide);
                 return Ok(());
             }
 
             let saved = self.begin_op(hdc, gc);
+            let (bx, by, bw, bh) = bg_box;
+            if bw > 0 && bh > 0 {
+                let (r, g, b) = color_to_rgb(gc.background);
+                let brush = CreateSolidBrush(rgb(r, g, b));
+                let rect = RECT {
+                    left: bx,
+                    top: by,
+                    right: bx + bw,
+                    bottom: by + bh,
+                };
+                FillRect(hdc, &rect, brush);
+                DeleteObject(brush);
+            }
+            if font != 0 {
+                SelectObject(hdc, font);
+            }
+            SetTextAlign(hdc, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
             let (r, g, b) = color_to_rgb(gc.foreground);
             SetTextColor(hdc, rgb(r, g, b));
             SetBkMode(hdc, TRANSPARENT as i32);
-            TextOutW(
-                hdc,
-                x as i32,
-                y as i32,
-                text_wide.as_ptr(),
-                text_wide.len() as i32,
-            );
+            TextOutW(hdc, x, y, text_wide.as_ptr(), n);
+            // RestoreDC also restores the font and text alignment
             Self::end_op(hdc, saved);
             Ok(())
         }
@@ -1959,53 +2068,44 @@ impl Backend for WindowsBackend {
         unsafe {
             let hdc = self.get_dc(drawable)?;
 
-            // X11 image formats:
-            // 0 = XYBitmap (1 bit per pixel, fg/bg colours)
-            // 1 = XYPixmap (planar format)
-            // 2 = ZPixmap (packed pixels - most common)
-            let expanded;
-            let (pixels, bits_per_pixel): (*const u8, u16) = if format == 2 && depth > 1 {
-                let bpp = if depth <= 8 {
-                    8
-                } else if depth <= 16 {
-                    16
-                } else if depth <= 24 {
-                    24
-                } else {
-                    32
-                };
-                (data.as_ptr(), bpp)
-            } else {
-                match expand_bitmap_image(
-                    width,
-                    height,
-                    depth,
-                    format,
-                    data,
-                    gc.foreground & 0x00ff_ffff,
-                    gc.background & 0x00ff_ffff,
-                ) {
-                    Some(px) => {
-                        expanded = px;
-                        (expanded.as_ptr() as *const u8, 32)
-                    }
-                    None => return Err(format!("Unknown image format: {}", format).into()),
-                }
-            };
-
-            let mut bmi: BITMAPINFO = mem::zeroed();
-            bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
-            bmi.bmiHeader.biWidth = width as i32;
-            bmi.bmiHeader.biHeight = -(height as i32); // Negative for top-down bitmap
-            bmi.bmiHeader.biPlanes = 1;
-            bmi.bmiHeader.biBitCount = bits_per_pixel;
-            bmi.bmiHeader.biCompression = BI_RGB;
-
             let plane_mask = gc.plane_mask & PIXEL_PLANES;
             if plane_mask == 0 || gc.function == GCFunction::NoOp || width == 0 || height == 0 {
                 return Ok(());
             }
+
+            // Decode every format (XYBitmap with GC fg/bg, XYPixmap, ZPixmap
+            // at the announced 32 bpp for depth 24) to 0x00RRGGBB pixels,
+            // which in memory are exactly a top-down 32bpp BI_RGB DIB (BGRX)
+            let pixels: Vec<u32> = super::ximage::decode_image(
+                width,
+                height,
+                depth,
+                format,
+                data,
+                gc.foreground,
+                gc.background,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "Unsupported or truncated image (format {}, depth {}, {} bytes)",
+                    format,
+                    depth,
+                    data.len()
+                )
+            })?
+            .into_iter()
+            .map(|p| p & PIXEL_PLANES)
+            .collect();
+            let (w, h) = (width as i32, height as i32);
+
             if gc.function == GCFunction::Copy && plane_mask == PIXEL_PLANES {
+                let mut bmi: BITMAPINFO = mem::zeroed();
+                bmi.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h; // Negative for top-down bitmap
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
                 // Clip region applies to SetDIBitsToDevice
                 let saved = self.begin_op(hdc, gc);
                 SetDIBitsToDevice(
@@ -2018,7 +2118,7 @@ impl Backend for WindowsBackend {
                     0,
                     0,
                     height as u32,
-                    pixels as *const _,
+                    pixels.as_ptr() as *const _,
                     &bmi as *const _,
                     DIB_RGB_COLORS,
                 );
@@ -2026,35 +2126,8 @@ impl Backend for WindowsBackend {
                 return Ok(());
             }
 
-            // SetDIBitsToDevice ignores raster ops: convert the image to
-            // 0x00RRGGBB pixels (GDI does the bpp conversion) and composite
-            let (w, h) = (width as i32, height as i32);
-            let (dib, bits) = Self::create_dib_section(w, h).ok_or("PutImage: out of memory")?;
-            let tmp = CreateCompatibleDC(hdc);
-            let old = SelectObject(tmp, dib);
-            SetDIBitsToDevice(
-                tmp,
-                0,
-                0,
-                width as u32,
-                height as u32,
-                0,
-                0,
-                0,
-                height as u32,
-                pixels as *const _,
-                &bmi as *const _,
-                DIB_RGB_COLORS,
-            );
-            GdiFlush();
-            let src: Vec<u32> = std::slice::from_raw_parts(bits, (w * h) as usize)
-                .iter()
-                .map(|p| p & PIXEL_PLANES)
-                .collect();
-            SelectObject(tmp, old);
-            DeleteDC(tmp);
-            DeleteObject(dib);
-            self.composite(hdc, gc, (dst_x as i32, dst_y as i32, w, h), &src, None);
+            // SetDIBitsToDevice ignores raster ops: composite the pixels
+            self.composite(hdc, gc, (dst_x as i32, dst_y as i32, w, h), &pixels, None);
             Ok(())
         }
     }
@@ -2793,6 +2866,70 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn open_font(&mut self, font_id: u32, name: &str) -> BackendResult<()> {
+        let req = parse_font_name(name);
+        unsafe {
+            let font = Self::create_font(&req);
+            if font == 0 {
+                return Err(format!("CreateFontW failed for {:?}", name).into());
+            }
+            for old in self.fonts.insert(font_id, font) {
+                DeleteObject(old);
+            }
+        }
+        Ok(())
+    }
+
+    fn close_font(&mut self, font_id: u32) -> BackendResult<()> {
+        // Kept for GCs still using it; only evicted fonts are deleted
+        for old in self.fonts.close(font_id) {
+            unsafe {
+                DeleteObject(old);
+            }
+        }
+        Ok(())
+    }
+
+    /// Metrics of the GDI font `font_name` maps to, so QueryFont matches
+    /// what draw_text renders
+    fn query_font_metrics(&mut self, font_name: &str) -> BackendResult<Option<BackendFontInfo>> {
+        let req = parse_font_name(font_name);
+        unsafe {
+            let font = Self::create_font(&req);
+            if font == 0 {
+                return Ok(None);
+            }
+            let screen = GetDC(0);
+            if screen == 0 {
+                DeleteObject(font);
+                return Ok(None);
+            }
+            let face = Self::realized_face(screen, font);
+            let old = SelectObject(screen, font);
+            let mut tm: TEXTMETRICW = mem::zeroed();
+            let ok = GetTextMetricsW(screen, &mut tm) != 0;
+            SelectObject(screen, old);
+            ReleaseDC(0, screen);
+            DeleteObject(font);
+            if !ok {
+                return Ok(None);
+            }
+            Ok(Some(BackendFontInfo {
+                xlfd_name: font_name.to_string(),
+                family: face,
+                weight: if req.is_bold() { "bold" } else { "medium" }.to_string(),
+                slant: if req.italic { "i" } else { "r" }.to_string(),
+                pixel_size: req.pixel_size,
+                point_size: ((req.pixel_size as u32 * 720) / 96) as u16,
+                char_width: tm.tmAveCharWidth.max(1) as u16,
+                ascent: tm.tmAscent as i16,
+                descent: tm.tmDescent as i16,
+                registry: "iso10646".to_string(),
+                encoding: "1".to_string(),
+            }))
+        }
+    }
+
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
         let mut fonts: Vec<BackendFontInfo> = Vec::new();
 
@@ -2998,21 +3135,6 @@ mod gc_tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn bitmap_images_expand() {
-        // 3x2 bitmap, LSB-first bits, 32-bit scanline pad
-        let data = [0b101u8, 0, 0, 0, 0b010, 0, 0, 0];
-        let px = expand_bitmap_image(3, 2, 1, 0, &data, 0xff, 0x11).unwrap();
-        assert_eq!(px, vec![0xff, 0x11, 0xff, 0x11, 0xff, 0x11]);
-        let px = expand_bitmap_image(3, 2, 1, 2, &data, 0, 0).unwrap();
-        assert_eq!(px, vec![1, 0, 1, 0, 1, 0]);
-        // Depth-2 XYPixmap: most significant plane first
-        let planes = [0b001u8, 0, 0, 0, 0, 0, 0, 0, 0b011, 0, 0, 0, 0, 0, 0, 0];
-        let px = expand_bitmap_image(3, 2, 2, 1, &planes, 0, 0).unwrap();
-        assert_eq!(px, vec![3, 1, 0, 0, 0, 0]);
-        assert!(expand_bitmap_image(3, 2, 24, 2, &data, 0, 0).is_none());
     }
 }
 
