@@ -26,6 +26,9 @@ pub struct X11Backend {
     gc_map: Arc<Mutex<HashMap<usize, u32>>>,
     cursor_map: Arc<Mutex<HashMap<usize, u32>>>,
 
+    // Recycled XIDs of freed temporary GCs
+    free_gc_ids: Vec<u32>,
+
     // For generating our own resource IDs
     next_resource_id: usize,
     next_gc_id: usize,
@@ -53,6 +56,7 @@ impl X11Backend {
             pixmap_map: Arc::new(Mutex::new(HashMap::new())),
             gc_map: Arc::new(Mutex::new(HashMap::new())),
             cursor_map: Arc::new(Mutex::new(HashMap::new())),
+            free_gc_ids: Vec::new(),
             next_resource_id: 1,
             next_gc_id: 1,
             next_cursor_id: 1,
@@ -136,179 +140,150 @@ impl X11Backend {
         Ok(reply_data)
     }
 
-    /// Create a GC on the server
-    fn create_server_gc(&mut self, drawable: u32, gc_id: u32, gc: &BackendGC) -> BackendResult<()> {
-        // Build CreateGC request (opcode 55)
-        let mut req = Vec::new();
-        req.push(55); // Opcode: CreateGC
-        req.push(0); // Padding
-        req.extend_from_slice(&4u16.to_le_bytes()); // Length placeholder
-        req.extend_from_slice(&gc_id.to_le_bytes()); // cid
-        req.extend_from_slice(&drawable.to_le_bytes()); // drawable
-
-        // Value mask and value list
-        // X11 GC attribute bits:
-        // 0x00000001 = function
-        // 0x00000004 = foreground
-        // 0x00000008 = background
-        // 0x00000010 = line-width (CARD16, but stored as 4 bytes)
-        // 0x00000020 = line-style
-        // 0x00000040 = cap-style
-        // 0x00000080 = join-style
-        // 0x00000100 = fill-style
-        // 0x00000200 = fill-rule
-        let mut value_mask = 0u32;
-        let mut value_list = Vec::new();
-
-        // Function (bit 0)
-        value_mask |= 0x00000001;
-        value_list.extend_from_slice(&(gc.function as u32).to_le_bytes());
-
-        // Foreground (bit 2)
-        value_mask |= 0x00000004;
-        value_list.extend_from_slice(&gc.foreground.to_le_bytes());
-
-        // Background (bit 3)
-        value_mask |= 0x00000008;
-        value_list.extend_from_slice(&gc.background.to_le_bytes());
-
-        // Line width (bit 4) - CARD16 but padded to 4 bytes
-        value_mask |= 0x00000010;
-        value_list.extend_from_slice(&(gc.line_width as u32).to_le_bytes());
-
-        // Line style (bit 5)
-        value_mask |= 0x00000020;
-        value_list.extend_from_slice(&(gc.line_style as u32).to_le_bytes());
-
-        // Cap style (bit 6)
-        value_mask |= 0x00000040;
-        value_list.extend_from_slice(&(gc.cap_style as u32).to_le_bytes());
-
-        // Join style (bit 7)
-        value_mask |= 0x00000080;
-        value_list.extend_from_slice(&(gc.join_style as u32).to_le_bytes());
-
-        // Fill style (bit 8)
-        value_mask |= 0x00000100;
-        value_list.extend_from_slice(&(gc.fill_style as u32).to_le_bytes());
-
-        // Fill rule (bit 9)
-        value_mask |= 0x00000200;
-        value_list.extend_from_slice(&(gc.fill_rule as u32).to_le_bytes());
-
-        req.extend_from_slice(&value_mask.to_le_bytes());
-        req.extend_from_slice(&value_list);
-
-        // Update length
-        let len_words = req.len().div_ceil(4);
-        req[2..4].copy_from_slice(&(len_words as u16).to_le_bytes());
-
-        // Pad to 4-byte boundary
-        while req.len() % 4 != 0 {
-            req.push(0);
+    /// Allocate an XID for a temporary GC, reusing freed GC IDs first so that
+    /// per-operation GCs never exhaust the upstream resource-ID space.
+    fn alloc_gc_id(&mut self) -> u32 {
+        match self.free_gc_ids.pop() {
+            Some(id) => id,
+            None => self.allocate_server_resource_id(),
         }
+    }
 
+    /// Free a temporary GC on the upstream server and recycle its ID
+    fn free_server_gc(&mut self, gc_id: u32) -> BackendResult<()> {
+        // FreeGC (opcode 60): opcode(1), unused(1), length(2)=2, gc(4)
+        let mut req = Vec::with_capacity(8);
+        req.push(60);
+        req.push(0);
+        req.extend_from_slice(&2u16.to_le_bytes());
+        req.extend_from_slice(&gc_id.to_le_bytes());
         self.send_request(&req)?;
-
-        if self.debug {
-            log::debug!(
-                "Created GC: id=0x{:x}, fg=0x{:x}, bg=0x{:x}, line_width={}, function={:?}",
-                gc_id,
-                gc.foreground,
-                gc.background,
-                gc.line_width,
-                gc.function
-            );
-        }
-
+        self.free_gc_ids.push(gc_id);
         Ok(())
     }
 
-    /// Change a GC on the server
-    fn change_server_gc(&mut self, gc_id: u32, gc: &BackendGC) -> BackendResult<()> {
-        // Build ChangeGC request (opcode 56)
-        let mut req = Vec::new();
-        req.push(56); // Opcode: ChangeGC
-        req.push(0); // Padding
-        req.extend_from_slice(&3u16.to_le_bytes()); // Length placeholder
-        req.extend_from_slice(&gc_id.to_le_bytes()); // gc
+    /// Map an optional backend pixmap handle to the upstream pixmap XID
+    fn server_pixmap_id(&self, pixmap: Option<usize>) -> Option<u32> {
+        let p = pixmap?;
+        let id = self.pixmap_map.lock().unwrap().get(&p).copied();
+        if id.is_none() {
+            log::warn!("GC references freed/unknown backend pixmap {}", p);
+        }
+        id
+    }
 
-        // Value mask and value list
-        // X11 GC attribute bits:
-        // 0x00000001 = function
-        // 0x00000004 = foreground
-        // 0x00000008 = background
-        // 0x00000010 = line-width (CARD16, but stored as 4 bytes)
-        // 0x00000020 = line-style
-        // 0x00000040 = cap-style
-        // 0x00000080 = join-style
-        // 0x00000100 = fill-style
-        // 0x00000200 = fill-rule
-        let mut value_mask = 0u32;
-        let mut value_list = Vec::new();
+    /// Build the CreateGC value mask and value list for a BackendGC.
+    ///
+    /// Every attribute is sent explicitly. Clip rectangles and non-uniform
+    /// dash lists cannot be expressed in the value list; they are sent by
+    /// [`Self::send_gc_extras`] after the GC is created.
+    fn gc_value_list(&self, gc: &BackendGC, font_id: Option<u32>) -> (u32, Vec<u8>) {
+        let mut values: Vec<(u32, u32)> = vec![
+            (gc_mask::FUNCTION, gc.function as u32),
+            (gc_mask::PLANE_MASK, gc.plane_mask),
+            (gc_mask::FOREGROUND, gc.foreground),
+            (gc_mask::BACKGROUND, gc.background),
+            (gc_mask::LINE_WIDTH, gc.line_width as u32),
+            (gc_mask::LINE_STYLE, gc.line_style as u32),
+            (gc_mask::CAP_STYLE, gc.cap_style as u32),
+            (gc_mask::JOIN_STYLE, gc.join_style as u32),
+            (gc_mask::FILL_RULE, gc.fill_rule as u32),
+            (gc_mask::TILE_STIPPLE_X_ORIGIN, gc.ts_x_origin as i32 as u32),
+            (gc_mask::TILE_STIPPLE_Y_ORIGIN, gc.ts_y_origin as i32 as u32),
+            (gc_mask::SUBWINDOW_MODE, gc.subwindow_mode as u32),
+            // GraphicsExpose/NoExpose events from the upstream server are not
+            // forwarded to clients, so don't ask for them.
+            (gc_mask::GRAPHICS_EXPOSURES, 0),
+            (gc_mask::CLIP_X_ORIGIN, gc.clip_x_origin as i32 as u32),
+            (gc_mask::CLIP_Y_ORIGIN, gc.clip_y_origin as i32 as u32),
+            (gc_mask::DASH_OFFSET, gc.dash_offset as u32),
+            (gc_mask::DASHES, gc.dash_pattern()[0] as u32),
+            (gc_mask::ARC_MODE, gc.arc_mode as u32),
+        ];
 
-        // Function (bit 0)
-        value_mask |= 0x00000001;
-        value_list.extend_from_slice(&(gc.function as u32).to_le_bytes());
+        // Fill style needs its tile/stipple pixmap; fall back to solid if the
+        // pixmap is gone so drawing still happens.
+        let tile = self.server_pixmap_id(gc.tile);
+        let stipple = self.server_pixmap_id(gc.stipple);
+        let fill_style = match gc.fill_style {
+            FillStyle::Tiled if tile.is_none() => FillStyle::Solid,
+            FillStyle::Stippled | FillStyle::OpaqueStippled if stipple.is_none() => {
+                FillStyle::Solid
+            }
+            fs => fs,
+        };
+        values.push((gc_mask::FILL_STYLE, fill_style as u32));
+        if let Some(t) = tile {
+            values.push((gc_mask::TILE, t));
+        }
+        if let Some(s) = stipple {
+            values.push((gc_mask::STIPPLE, s));
+        }
+        if let Some(f) = font_id {
+            values.push((gc_mask::FONT, f));
+        }
+        if gc.clip_rectangles.is_none() {
+            if let Some(m) = self.server_pixmap_id(gc.clip_mask) {
+                values.push((gc_mask::CLIP_MASK, m));
+            }
+        }
 
-        // Foreground (bit 2)
-        value_mask |= 0x00000004;
-        value_list.extend_from_slice(&gc.foreground.to_le_bytes());
+        // Value list must be in increasing bit order
+        values.sort_by_key(|&(bit, _)| bit);
+        let mut mask = 0u32;
+        let mut list = Vec::with_capacity(values.len() * 4);
+        for (bit, value) in values {
+            mask |= bit;
+            list.extend_from_slice(&value.to_le_bytes());
+        }
+        (mask, list)
+    }
 
-        // Background (bit 3)
-        value_mask |= 0x00000008;
-        value_list.extend_from_slice(&gc.background.to_le_bytes());
-
-        // Line width (bit 4) - CARD16 but padded to 4 bytes
-        value_mask |= 0x00000010;
-        value_list.extend_from_slice(&(gc.line_width as u32).to_le_bytes());
-
-        // Line style (bit 5)
-        value_mask |= 0x00000020;
-        value_list.extend_from_slice(&(gc.line_style as u32).to_le_bytes());
-
-        // Cap style (bit 6)
-        value_mask |= 0x00000040;
-        value_list.extend_from_slice(&(gc.cap_style as u32).to_le_bytes());
-
-        // Join style (bit 7)
-        value_mask |= 0x00000080;
-        value_list.extend_from_slice(&(gc.join_style as u32).to_le_bytes());
-
-        // Fill style (bit 8)
-        value_mask |= 0x00000100;
-        value_list.extend_from_slice(&(gc.fill_style as u32).to_le_bytes());
-
-        // Fill rule (bit 9)
-        value_mask |= 0x00000200;
-        value_list.extend_from_slice(&(gc.fill_rule as u32).to_le_bytes());
-
-        req.extend_from_slice(&value_mask.to_le_bytes());
-        req.extend_from_slice(&value_list);
-
-        // Update length
-        let len_words = req.len().div_ceil(4);
-        req[2..4].copy_from_slice(&(len_words as u16).to_le_bytes());
-
-        // Pad to 4-byte boundary
-        while req.len() % 4 != 0 {
+    /// Send SetDashes / SetClipRectangles for GC state that the CreateGC
+    /// value list cannot carry.
+    fn send_gc_extras(&mut self, gc_id: u32, gc: &BackendGC) -> BackendResult<()> {
+        let dashes = gc.dash_pattern();
+        if dashes.len() != 2 || dashes[0] != dashes[1] {
+            // SetDashes (opcode 58): gc(4), dash-offset(2), n(2), dashes(n)+pad
+            let pad = (4 - dashes.len() % 4) % 4;
+            let mut req = Vec::with_capacity(12 + dashes.len() + pad);
+            req.push(58);
             req.push(0);
+            let len = 3 + (dashes.len() + pad) / 4;
+            req.extend_from_slice(&(len as u16).to_le_bytes());
+            req.extend_from_slice(&gc_id.to_le_bytes());
+            req.extend_from_slice(&gc.dash_offset.to_le_bytes());
+            req.extend_from_slice(&(dashes.len() as u16).to_le_bytes());
+            req.extend_from_slice(&dashes);
+            req.extend(std::iter::repeat_n(0u8, pad));
+            self.send_request(&req)?;
         }
 
-        self.send_request(&req)?;
-
-        if self.debug {
-            log::debug!(
-                "Changed GC: id=0x{:x}, fg=0x{:x}, bg=0x{:x}, line_width={}, function={:?}",
-                gc_id,
-                gc.foreground,
-                gc.background,
-                gc.line_width,
-                gc.function
-            );
+        if let Some(ref rects) = gc.clip_rectangles {
+            // SetClipRectangles (opcode 59): ordering in byte 1,
+            // gc(4), clip-x(2), clip-y(2), rectangles(8 each)
+            let mut req = Vec::with_capacity(12 + rects.len() * 8);
+            req.push(59);
+            req.push(gc.clip_ordering);
+            let len = 3 + rects.len() * 2;
+            req.extend_from_slice(&(len as u16).to_le_bytes());
+            req.extend_from_slice(&gc_id.to_le_bytes());
+            req.extend_from_slice(&gc.clip_x_origin.to_le_bytes());
+            req.extend_from_slice(&gc.clip_y_origin.to_le_bytes());
+            for r in rects {
+                req.extend_from_slice(&r.x.to_le_bytes());
+                req.extend_from_slice(&r.y.to_le_bytes());
+                req.extend_from_slice(&r.width.to_le_bytes());
+                req.extend_from_slice(&r.height.to_le_bytes());
+            }
+            self.send_request(&req)?;
         }
-
         Ok(())
+    }
+
+    /// Create a GC on the server with the complete state of `gc`
+    fn create_server_gc(&mut self, drawable: u32, gc_id: u32, gc: &BackendGC) -> BackendResult<()> {
+        self.create_server_gc_with_font(drawable, gc_id, gc, None)
     }
 
     /// Open a default font for text rendering
@@ -343,7 +318,8 @@ impl X11Backend {
         Ok(())
     }
 
-    /// Create a GC on the server with optional font
+    /// Create a GC on the server with the complete state of `gc` and an
+    /// optional upstream font
     fn create_server_gc_with_font(
         &mut self,
         drawable: u32,
@@ -351,51 +327,33 @@ impl X11Backend {
         gc: &BackendGC,
         font_id: Option<u32>,
     ) -> BackendResult<()> {
-        // Build CreateGC request (opcode 55)
-        let mut req = Vec::new();
-        req.push(55); // Opcode: CreateGC
-        req.push(0); // Padding
-        req.extend_from_slice(&4u16.to_le_bytes()); // Length placeholder
-        req.extend_from_slice(&gc_id.to_le_bytes()); // cid
-        req.extend_from_slice(&drawable.to_le_bytes()); // drawable
+        let (value_mask, value_list) = self.gc_value_list(gc, font_id);
 
-        // Value mask and value list
-        let mut value_mask = 0u32;
-        let mut value_list = Vec::new();
-
-        // Foreground (bit 2)
-        value_mask |= 0x00000004;
-        value_list.extend_from_slice(&gc.foreground.to_le_bytes());
-
-        // Background (bit 3)
-        value_mask |= 0x00000008;
-        value_list.extend_from_slice(&gc.background.to_le_bytes());
-
-        // Font (bit 14)
-        if let Some(fid) = font_id {
-            value_mask |= 0x00004000;
-            value_list.extend_from_slice(&fid.to_le_bytes());
-        }
-
+        // CreateGC (opcode 55): cid(4), drawable(4), value-mask(4), values
+        let mut req = Vec::with_capacity(16 + value_list.len());
+        req.push(55);
+        req.push(0);
+        let len_words = 4 + value_list.len() / 4;
+        req.extend_from_slice(&(len_words as u16).to_le_bytes());
+        req.extend_from_slice(&gc_id.to_le_bytes());
+        req.extend_from_slice(&drawable.to_le_bytes());
         req.extend_from_slice(&value_mask.to_le_bytes());
         req.extend_from_slice(&value_list);
-
-        // Update length
-        let len_words = req.len().div_ceil(4);
-        req[2..4].copy_from_slice(&(len_words as u16).to_le_bytes());
-
-        // Pad to 4-byte boundary
-        while req.len() % 4 != 0 {
-            req.push(0);
-        }
-
         self.send_request(&req)?;
+        self.send_gc_extras(gc_id, gc)?;
 
         if self.debug {
             log::debug!(
-                "Created GC with font: id=0x{:x}, fg=0x{:x}, font={:?}",
+                "Created GC: id=0x{:x}, fg=0x{:x}, bg=0x{:x}, function={:?}, plane_mask=0x{:x}, \
+                 line_style={:?}, fill_style={:?}, clip={}, font={:?}",
                 gc_id,
                 gc.foreground,
+                gc.background,
+                gc.function,
+                gc.plane_mask,
+                gc.line_style,
+                gc.fill_style,
+                gc.has_clip(),
                 font_id
             );
         }
@@ -1183,7 +1141,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolyRectangle request (opcode 67)
@@ -1199,6 +1157,7 @@ impl Backend for X11Backend {
         req.extend_from_slice(&height.to_le_bytes());
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1251,7 +1210,7 @@ impl Backend for X11Backend {
 
         // Create or get GC on server
         // For simplicity, create a temporary GC for each draw call
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolyFillRectangle request (opcode 70)
@@ -1269,6 +1228,7 @@ impl Backend for X11Backend {
         req.extend_from_slice(&height.to_le_bytes()); // height
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1311,7 +1271,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolySegment request (opcode 66) for a single line segment
@@ -1327,6 +1287,7 @@ impl Backend for X11Backend {
         req.extend_from_slice(&y2.to_le_bytes());
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1368,7 +1329,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolyPoint request (opcode 64)
@@ -1386,6 +1347,7 @@ impl Backend for X11Backend {
         }
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1433,7 +1395,7 @@ impl Backend for X11Backend {
         };
 
         // Create GC with font
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc_with_font(server_drawable, gc_id, gc, Some(font_id))?;
 
         // Convert to bytes (Latin-1 encoding, truncate to 255 chars max per request)
@@ -1458,6 +1420,7 @@ impl Backend for X11Backend {
         req.extend(std::iter::repeat_n(0u8, text_pad));
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1498,7 +1461,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolyArc request (opcode 68)
@@ -1521,6 +1484,7 @@ impl Backend for X11Backend {
         }
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!("Drew {} arcs: drawable=0x{:x}", arcs.len(), server_drawable);
@@ -1555,7 +1519,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PolyFillArc request (opcode 71)
@@ -1577,6 +1541,7 @@ impl Backend for X11Backend {
         }
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1615,7 +1580,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build FillPoly request (opcode 69)
@@ -1636,6 +1601,7 @@ impl Backend for X11Backend {
         }
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1692,7 +1658,7 @@ impl Backend for X11Backend {
                 .ok_or("Destination pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_dst, gc_id, gc)?;
 
         // Build CopyArea request (opcode 62)
@@ -1713,6 +1679,7 @@ impl Backend for X11Backend {
         req.extend_from_slice(&height.to_le_bytes());
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -1831,7 +1798,7 @@ impl Backend for X11Backend {
                 .ok_or("Pixmap not found")?,
         };
 
-        let gc_id = self.allocate_server_resource_id();
+        let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
         // Build PutImage request (opcode 72)
@@ -1864,6 +1831,7 @@ impl Backend for X11Backend {
         req.extend(std::iter::repeat_n(0u8, data_pad));
 
         self.send_request(&req)?;
+        self.free_server_gc(gc_id)?;
 
         if self.debug {
             log::debug!(
@@ -2229,6 +2197,15 @@ impl Backend for X11Backend {
         &mut self,
         cursor_shape: StandardCursor,
     ) -> BackendResult<BackendCursor> {
+        self.create_glyph_cursor(cursor_shape, CursorColor::BLACK, CursorColor::WHITE)
+    }
+
+    fn create_glyph_cursor(
+        &mut self,
+        cursor_shape: StandardCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> BackendResult<BackendCursor> {
         if self.connection.is_none() {
             return Ok(BackendCursor::NONE);
         }
@@ -2261,36 +2238,104 @@ impl Backend for X11Backend {
         req.extend_from_slice(&source_font_id.to_le_bytes()); // Mask font (same as source)
         req.extend_from_slice(&source_char.to_le_bytes());
         req.extend_from_slice(&mask_char.to_le_bytes());
-        // Foreground color: black
-        req.extend_from_slice(&0u16.to_le_bytes()); // fore_red
-        req.extend_from_slice(&0u16.to_le_bytes()); // fore_green
-        req.extend_from_slice(&0u16.to_le_bytes()); // fore_blue
-                                                    // Background color: white
-        req.extend_from_slice(&0xFFFFu16.to_le_bytes()); // back_red
-        req.extend_from_slice(&0xFFFFu16.to_le_bytes()); // back_green
-        req.extend_from_slice(&0xFFFFu16.to_le_bytes()); // back_blue
+        Self::push_cursor_colors(&mut req, foreground, background);
 
         self.send_request(&req)?;
         self.flush()?;
 
-        // Assign our cursor ID
-        let our_cursor_id = self.next_cursor_id;
-        self.next_cursor_id += 1;
-
-        // Store the mapping
-        let mut cursor_map = self.cursor_map.lock().unwrap();
-        cursor_map.insert(our_cursor_id, server_cursor_id);
+        let our_cursor_id = self.register_cursor(server_cursor_id);
 
         if self.debug {
             log::debug!(
                 "Created cursor: our_id={}, server_id=0x{:x}, shape={:?}",
-                our_cursor_id,
+                our_cursor_id.0,
                 server_cursor_id,
                 cursor_shape
             );
         }
 
-        Ok(BackendCursor(our_cursor_id))
+        Ok(our_cursor_id)
+    }
+
+    fn create_pixmap_cursor(
+        &mut self,
+        source: usize,
+        mask: Option<usize>,
+        foreground: CursorColor,
+        background: CursorColor,
+        x_hot: u16,
+        y_hot: u16,
+    ) -> BackendResult<BackendCursor> {
+        if self.connection.is_none() {
+            return Ok(BackendCursor::NONE);
+        }
+
+        let server_source = self
+            .server_pixmap_id(Some(source))
+            .ok_or("CreateCursor: source pixmap not found")?;
+        let server_mask = match mask {
+            Some(m) => self
+                .server_pixmap_id(Some(m))
+                .ok_or("CreateCursor: mask pixmap not found")?,
+            None => 0,
+        };
+
+        let server_cursor_id = self.allocate_server_resource_id();
+
+        // CreateCursor (opcode 93): cid(4), source(4), mask(4),
+        // fore RGB(6), back RGB(6), x(2), y(2) -> 8 words
+        let mut req = Vec::with_capacity(32);
+        req.push(93);
+        req.push(0);
+        req.extend_from_slice(&8u16.to_le_bytes());
+        req.extend_from_slice(&server_cursor_id.to_le_bytes());
+        req.extend_from_slice(&server_source.to_le_bytes());
+        req.extend_from_slice(&server_mask.to_le_bytes());
+        Self::push_cursor_colors(&mut req, foreground, background);
+        req.extend_from_slice(&x_hot.to_le_bytes());
+        req.extend_from_slice(&y_hot.to_le_bytes());
+
+        self.send_request(&req)?;
+        self.flush()?;
+
+        let cursor = self.register_cursor(server_cursor_id);
+        if self.debug {
+            log::debug!(
+                "Created pixmap cursor: our_id={}, server_id=0x{:x}, source=0x{:x}, mask=0x{:x}",
+                cursor.0,
+                server_cursor_id,
+                server_source,
+                server_mask
+            );
+        }
+        Ok(cursor)
+    }
+
+    fn recolor_cursor(
+        &mut self,
+        cursor: BackendCursor,
+        foreground: CursorColor,
+        background: CursorColor,
+    ) -> BackendResult<()> {
+        if self.connection.is_none() || cursor == BackendCursor::NONE {
+            return Ok(());
+        }
+        let server_cursor_id = match self.cursor_map.lock().unwrap().get(&cursor.0) {
+            Some(&id) => id,
+            None => return Err("Invalid cursor handle".into()),
+        };
+
+        // RecolorCursor (opcode 96): cursor(4), fore RGB(6), back RGB(6) -> 5 words
+        let mut req = Vec::with_capacity(20);
+        req.push(96);
+        req.push(0);
+        req.extend_from_slice(&5u16.to_le_bytes());
+        req.extend_from_slice(&server_cursor_id.to_le_bytes());
+        Self::push_cursor_colors(&mut req, foreground, background);
+
+        self.send_request(&req)?;
+        self.flush()?;
+        Ok(())
     }
 
     fn free_cursor(&mut self, cursor: BackendCursor) -> BackendResult<()> {
@@ -2386,6 +2431,24 @@ impl X11Backend {
     /// This is useful for debugging - we can return this to clients
     pub fn setup_info(&self) -> Option<&SetupSuccess> {
         self.setup_info.as_ref()
+    }
+
+    /// Append foreground and background cursor colours (6 x CARD16)
+    fn push_cursor_colors(req: &mut Vec<u8>, fg: CursorColor, bg: CursorColor) {
+        for c in [fg.red, fg.green, fg.blue, bg.red, bg.green, bg.blue] {
+            req.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+
+    /// Record an upstream cursor XID and return our backend handle for it
+    fn register_cursor(&mut self, server_cursor_id: u32) -> BackendCursor {
+        let our_cursor_id = self.next_cursor_id;
+        self.next_cursor_id += 1;
+        self.cursor_map
+            .lock()
+            .unwrap()
+            .insert(our_cursor_id, server_cursor_id);
+        BackendCursor(our_cursor_id)
     }
 
     /// Close a font on the upstream X server (opcode 46)
@@ -2700,5 +2763,73 @@ impl X11Backend {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod gc_tests {
+    use super::*;
+
+    #[test]
+    fn gc_value_list_round_trips() {
+        let backend = X11Backend::new(":99");
+        backend.pixmap_map.lock().unwrap().insert(5, 0x4000_0005);
+        backend.pixmap_map.lock().unwrap().insert(6, 0x4000_0006);
+
+        let gc = BackendGC {
+            function: GCFunction::Xor,
+            plane_mask: 0x00ff_00ff,
+            foreground: 0x123456,
+            line_width: 2,
+            line_style: LineStyle::OnOffDash,
+            fill_style: FillStyle::Tiled,
+            tile: Some(5),
+            stipple: Some(6),
+            ts_x_origin: -3,
+            clip_x_origin: 7,
+            clip_y_origin: -8,
+            clip_mask: Some(6),
+            dash_offset: 1,
+            dashes: vec![3, 3],
+            arc_mode: ArcMode::Chord,
+            graphics_exposures: false,
+            ..Default::default()
+        };
+        let (mask, list) = backend.gc_value_list(&gc, Some(0x77));
+        assert_eq!(mask, gc_mask::ALL, "every attribute is sent");
+
+        let values = parse_gc_value_list(mask, &list, true);
+        // Map upstream pixmap XIDs back to backend handles
+        let resolve = |id: u32| match id {
+            0x4000_0005 => Some(5),
+            0x4000_0006 => Some(6),
+            _ => None,
+        };
+        let mut parsed = BackendGC::default();
+        parsed.apply_values(&values, &resolve).unwrap();
+        let expected = BackendGC {
+            font: Some(0x77),
+            ..gc
+        };
+        assert_eq!(parsed, expected);
+    }
+
+    #[test]
+    fn missing_tile_falls_back_to_solid() {
+        let backend = X11Backend::new(":99");
+        let gc = BackendGC {
+            fill_style: FillStyle::Tiled,
+            tile: Some(42),
+            clip_rectangles: Some(vec![]),
+            clip_mask: None,
+            ..Default::default()
+        };
+        let (mask, list) = backend.gc_value_list(&gc, None);
+        assert_eq!(
+            mask & (gc_mask::TILE | gc_mask::FONT | gc_mask::CLIP_MASK),
+            0
+        );
+        let values = parse_gc_value_list(mask, &list, true);
+        assert!(values.contains(&(gc_mask::FILL_STYLE, FillStyle::Solid as u32)));
     }
 }
