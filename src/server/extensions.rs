@@ -295,13 +295,8 @@ fn core_drawing_damage(
     };
     let (_, _, dw, dh) = drawable_geometry(server, drawable).unwrap_or((0, 0, 0, 0));
     let whole = Region::from_rect(Rect::new(0, 0, dw as i32, dh as i32));
-    let line_margin = || {
-        server
-            .gcs
-            .get(&crate::protocol::GContext::new(r32(4)))
-            .map(|gc| gc.line_width as i32 / 2 + 1)
-            .unwrap_or(1)
-    };
+    let gc = server.gcs.get(&crate::protocol::GContext::new(r32(4)));
+    let line_margin = || gc.map(line_damage_margin).unwrap_or(1);
     let bbox =
         |pts: &mut dyn Iterator<Item = (i32, i32, i32, i32)>, margin: i32| {
             Region::from_rects(pts.map(|(x, y, w, h)| {
@@ -310,6 +305,16 @@ fn core_drawing_damage(
         };
     let items = |stride: usize, from: usize| {
         (0..data.len().saturating_sub(from) / stride).map(move |i| from + i * stride)
+    };
+    // Points of a PolyPoint/PolyLine/FillPoly request, made absolute
+    let points = |from: usize, relative: bool| {
+        let mut pts: Vec<(i32, i32)> = items(4, from).map(|o| (ri16(o), ri16(o + 2))).collect();
+        if relative {
+            for i in 1..pts.len() {
+                pts[i] = (pts[i].0 + pts[i - 1].0, pts[i].1 + pts[i - 1].1);
+            }
+        }
+        pts
     };
     let region = match opcode {
         61 => {
@@ -320,6 +325,36 @@ fn core_drawing_damage(
             Region::from_rect(Rect::new(x, y, w, h))
         }
         62 | 63 => Region::from_rect(Rect::new(ri16(16), ri16(18), r16(20), r16(22))),
+        64 => {
+            // PolyPoint: one pixel per point
+            let pts = points(8, header[1] == 1);
+            if pts.len() > MAX_DAMAGE_RECTS {
+                points_bbox(&pts, 0)
+            } else {
+                Region::from_rects(pts.into_iter().map(|(x, y)| Rect::new(x, y, 1, 1)))
+            }
+        }
+        65 => {
+            // PolyLine: one box per segment, widened by the line width
+            let pts = points(8, header[1] == 1);
+            let m = line_margin();
+            if pts.len() > MAX_DAMAGE_RECTS || pts.len() == 1 {
+                points_bbox(&pts, m)
+            } else {
+                bbox(
+                    &mut pts.windows(2).map(|p| {
+                        let ((x1, y1), (x2, y2)) = (p[0], p[1]);
+                        (
+                            x1.min(x2),
+                            y1.min(y2),
+                            (x1 - x2).abs() + 1,
+                            (y1 - y2).abs() + 1,
+                        )
+                    }),
+                    m,
+                )
+            }
+        }
         66 => {
             let m = line_margin();
             bbox(
@@ -344,21 +379,8 @@ fn core_drawing_damage(
                 m,
             )
         }
-        69 if wire::r8(data, 9) == 0 => {
-            // FillPoly with CoordModeOrigin: bounding box of the points
-            let pts: Vec<(i32, i32)> = items(4, 12).map(|o| (ri16(o), ri16(o + 2))).collect();
-            match (
-                pts.iter().map(|p| p.0).min(),
-                pts.iter().map(|p| p.0).max(),
-                pts.iter().map(|p| p.1).min(),
-                pts.iter().map(|p| p.1).max(),
-            ) {
-                (Some(x1), Some(x2), Some(y1), Some(y2)) => {
-                    Region::from_rect(Rect::new(x1, y1, x2 - x1 + 1, y2 - y1 + 1))
-                }
-                _ => Region::empty(),
-            }
-        }
+        // FillPoly: bounding box of the (absolute) points
+        69 => points_bbox(&points(12, wire::r8(data, 9) == 1), 0),
         70 | 71 => {
             let stride = if opcode == 70 { 8 } else { 12 };
             bbox(
@@ -367,11 +389,108 @@ fn core_drawing_damage(
             )
         }
         72 => Region::from_rect(Rect::new(ri16(12), ri16(14), r16(8), r16(10))),
-        // PolyPoint/PolyLine (coordinate mode not available here), relative
-        // FillPoly and text: report the whole drawable.
+        74..=77 => text_damage(server, opcode, header[1], data, gc.and_then(|g| g.font)),
         _ => whole.clone(),
     };
     (drawable, region.intersect(&whole))
+}
+
+/// Above this many points/segments a drawing request is damaged by its
+/// bounding box instead of one rectangle per element
+const MAX_DAMAGE_RECTS: usize = 128;
+
+/// How far a line drawn with `gc` can reach beyond its path: half the
+/// line width (caps, round joins) or the miter length of the sharpest
+/// join X allows (11 degrees, about 5.2 line widths) for wide miter lines
+fn line_damage_margin(gc: &crate::backend::BackendGC) -> i32 {
+    let lw = gc.line_width as i32;
+    if lw > 1 && gc.join_style == crate::protocol::JoinStyle::Miter {
+        lw * 11 / 2 + 1
+    } else {
+        lw / 2 + 1
+    }
+}
+
+/// Bounding box of points, widened by `margin`
+fn points_bbox(pts: &[(i32, i32)], margin: i32) -> Region {
+    let (Some(x1), Some(x2), Some(y1), Some(y2)) = (
+        pts.iter().map(|p| p.0).min(),
+        pts.iter().map(|p| p.0).max(),
+        pts.iter().map(|p| p.1).min(),
+        pts.iter().map(|p| p.1).max(),
+    ) else {
+        return Region::empty();
+    };
+    Region::from_rect(Rect::new(
+        x1 - margin,
+        y1 - margin,
+        x2 - x1 + 1 + 2 * margin,
+        y2 - y1 + 1 + 2 * margin,
+    ))
+}
+
+/// (ascent, descent, character width) of a font for damage bounds: the
+/// opened font's metrics, else the server's default font estimate
+fn font_extents(server: &Server, font: Option<u32>) -> (i32, i32, i32) {
+    let default = super::FontInfo::new("");
+    let f = font
+        .and_then(|id| server.fonts.get(&id))
+        .unwrap_or(&default);
+    (
+        f.ascent.max(1) as i32,
+        f.descent.max(0) as i32,
+        f.char_width.max(1) as i32,
+    )
+}
+
+/// Damage of a PolyText8/16 or ImageText8/16 request: one box per string,
+/// from the font's ascent/descent and an advance estimate, widened by a
+/// bearing margin (glyph ink can stick out of the advance box).
+fn text_damage(server: &Server, opcode: u8, n: u8, data: &[u8], font: Option<u32>) -> Region {
+    let wide = opcode == 75 || opcode == 77;
+    let (x0, y) = (wire::ri16(data, 8) as i32, wire::ri16(data, 10) as i32);
+    let mut font = font;
+    let mut boxes = Vec::new();
+    let mut add = |font: Option<u32>, x: i32, chars: i32| -> i32 {
+        let (asc, desc, cw) = font_extents(server, font);
+        let width = chars * cw;
+        let margin = (asc + desc) / 4 + 1;
+        boxes.push(Rect::new(
+            x - margin,
+            y - asc - 1,
+            width + 2 * margin,
+            asc + desc + 2,
+        ));
+        width
+    };
+    if opcode >= 76 {
+        // ImageText: string length in the request header
+        add(font, x0, n as i32);
+        return Region::from_rects(boxes);
+    }
+    let (mut x, mut off) = (x0, 12usize);
+    let unit = if wide { 2 } else { 1 };
+    while off + 2 <= data.len() {
+        let len = data[off] as usize;
+        if len == 255 {
+            // Font shift: 4-byte font id, most significant byte first
+            let Some(id) = data.get(off + 1..off + 5) else {
+                break;
+            };
+            font = Some(u32::from_be_bytes([id[0], id[1], id[2], id[3]]));
+            off += 5;
+            continue;
+        }
+        x += data[off + 1] as i8 as i32;
+        if len == 0 {
+            off += 2; // delta only (or trailing padding)
+            continue;
+        }
+        let chars = len.min(data.len().saturating_sub(off + 2) / unit) as i32;
+        x += add(font, x, chars);
+        off += 2 + len * unit;
+    }
+    Region::from_rects(boxes)
 }
 
 /// Handle extension request based on major opcode
@@ -2691,6 +2810,115 @@ mod tests {
         assert!(req(&s, DAMAGE_MAJOR, 2, 1, &0x300u32.to_le_bytes()).is_empty());
         let e = req(&s, DAMAGE_MAJOR, 2, 1, &0x300u32.to_le_bytes());
         assert_eq!(e[1], DAMAGE_ERROR_BASE);
+    }
+
+    #[test]
+    fn damage_bounds_of_points_lines_and_text() {
+        use crate::backend::gc_mask;
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 200, 200, 0);
+        // Raw-level damage object: one event per damaged rectangle
+        let create = le(&[
+            &0x300u32.to_le_bytes(),
+            &0x200u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+        ]);
+        assert!(req(&s, DAMAGE_MAJOR, 1, 1, &create).is_empty());
+        {
+            let mut g = s.lock().unwrap();
+            let d = g.resolve_drawable(0x200);
+            g.create_gc(crate::protocol::GContext::new(0x600), d, &[])
+                .unwrap();
+            let wide = [(gc_mask::LINE_WIDTH, 10)];
+            g.create_gc(crate::protocol::GContext::new(0x601), d, &wide)
+                .unwrap();
+            let round = [(gc_mask::LINE_WIDTH, 10), (gc_mask::JOIN_STYLE, 1)];
+            g.create_gc(crate::protocol::GContext::new(0x602), d, &round)
+                .unwrap();
+        }
+        let rects = |opcode: u8, mode: u8, gc: u32, body: &[i16]| {
+            let mut data = le(&[&0x200u32.to_le_bytes(), &gc.to_le_bytes()]);
+            for v in body {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            observe_core_request(&s, 1, &[opcode, mode, 1, 0], &data);
+            events(&s)
+                .iter()
+                .map(|e| (r16(e, 16) as i16, r16(e, 18) as i16, r16(e, 20), r16(e, 22)))
+                .collect::<Vec<_>>()
+        };
+        // PolyPoint: one pixel per point, CoordModePrevious accumulates
+        assert_eq!(
+            rects(64, 0, 0x600, &[5, 5, 50, 60]),
+            vec![(5, 5, 1, 1), (50, 60, 1, 1)]
+        );
+        assert_eq!(
+            rects(64, 1, 0x600, &[5, 5, 1, 2]),
+            vec![(5, 5, 1, 1), (6, 7, 1, 1)]
+        );
+        // PolyLine: segment boxes widened by the line width
+        assert_eq!(rects(65, 0, 0x600, &[10, 10, 20, 10]), vec![(9, 9, 13, 3)]);
+        assert_eq!(rects(65, 1, 0x600, &[10, 10, 10, 0]), vec![(9, 9, 13, 3)]);
+        assert_eq!(
+            rects(65, 0, 0x602, &[50, 50, 60, 50]),
+            vec![(44, 44, 23, 13)]
+        );
+        // Wide miter lines: allow for the longest miter
+        assert_eq!(
+            rects(65, 0, 0x601, &[100, 100, 101, 100]),
+            vec![(44, 44, 114, 113)]
+        );
+        // FillPoly with relative coordinates
+        let fp = [0x0100i16, 0, 1, 2, 10, 0, 0, 10]; // shape 0, mode 1
+        assert_eq!(rects(69, 0, 0x600, &fp), vec![(1, 2, 11, 11)]);
+        // PolyText8 "abc" at (10, 30), default font metrics (12/4/8)
+        let mut pt = le(&[
+            &10i16.to_le_bytes(),
+            &30i16.to_le_bytes(),
+            &[3, 0],
+            b"abc",
+            &[0],
+        ]);
+        pt.resize(pt.len().div_ceil(4) * 4, 0);
+        let mut data = le(&[&0x200u32.to_le_bytes(), &0x600u32.to_le_bytes(), &pt]);
+        observe_core_request(&s, 1, &[74, 0, 1, 0], &data);
+        let ev = events(&s);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (
+                r16(&ev[0], 16),
+                r16(&ev[0], 18),
+                r16(&ev[0], 20),
+                r16(&ev[0], 22)
+            ),
+            (5, 17, 34, 18)
+        );
+        // Two items with a delta: one box each
+        data.truncate(8);
+        data.extend_from_slice(&le(&[&0i16.to_le_bytes(), &100i16.to_le_bytes()]));
+        data.extend_from_slice(&[1, 0, b'a', 2, 20, b'b', b'c', 0]);
+        observe_core_request(&s, 1, &[74, 0, 1, 0], &data);
+        let xs: Vec<_> = events(&s).iter().map(|e| r16(e, 16) as i16).collect();
+        assert_eq!(xs, vec![0, 23]); // first box clipped at the window edge
+                                     // ImageText8 "ab" at (100, 50)
+        let it = le(&[
+            &0x200u32.to_le_bytes(),
+            &0x600u32.to_le_bytes(),
+            &100i16.to_le_bytes(),
+            &50i16.to_le_bytes(),
+            b"ab\0\0",
+        ]);
+        observe_core_request(&s, 1, &[76, 2, 1, 0], &it);
+        let ev = events(&s);
+        assert_eq!(
+            (
+                r16(&ev[0], 16),
+                r16(&ev[0], 18),
+                r16(&ev[0], 20),
+                r16(&ev[0], 22)
+            ),
+            (95, 37, 26, 18)
+        );
     }
 
     #[test]
