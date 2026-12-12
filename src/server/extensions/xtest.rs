@@ -5,12 +5,10 @@
 //! is found by hit-testing the window tree, and core or XI2 events are
 //! queued for the interested window.
 
-use super::input::{
-    self, InputEvent, BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY,
-};
+use super::input::{self, BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
 use super::wire::{err, error, r32, r8, ri16, Buf};
-use super::{xkb, XTEST_MAJOR};
-use crate::server::dispatch::DeviceInput;
+use super::XTEST_MAJOR;
+use crate::server::dispatch::{DeviceInput, InputOrigin};
 use crate::server::Server;
 use std::collections::HashSet;
 
@@ -90,82 +88,37 @@ pub fn effective_cursor(server: &Server, window: u32) -> u32 {
 
 /// Process a FakeInput request body. Err carries the bad value.
 ///
-/// Core events go through the server's normal input path (grabs, focus,
-/// propagation, crossing events); XI2 events are delivered afterwards.
+/// Events go through the server's normal input path (grabs, freezing,
+/// focus, propagation, crossing events, XI2 and XKB). Their state and
+/// position are taken when the event is processed, so events queued by a
+/// frozen device see the effect of the events queued before them.
 pub fn fake_input(server: &mut Server, d: &[u8]) -> Result<(), u32> {
     let kind = r8(d, 0);
     let detail = r8(d, 1);
     let (rx, ry) = (ri16(d, 20) as i32, ri16(d, 22) as i32);
     let time = server.server_time();
     let (px, py) = input::pointer_pos(server);
-    let state_before = input::core_state(server);
+    let event = DeviceInput {
+        code: kind,
+        detail,
+        time,
+        root_x: px as i16,
+        root_y: py as i16,
+        state: 0, // computed when the event is processed
+    };
     match kind {
         KEY_PRESS | KEY_RELEASE => {
             if detail < 8 {
                 return Err(detail as u32);
             }
-            xkb::key_transition(server, detail, kind == KEY_PRESS, kind);
-            server.handle_key_input(DeviceInput {
-                code: kind,
-                detail,
-                time,
-                root_x: px as i16,
-                root_y: py as i16,
-                state: state_before,
-            });
-            if let Some((source, stop_at)) = input::key_source(server) {
-                input::deliver_xi2(
-                    server,
-                    InputEvent {
-                        code: kind,
-                        detail,
-                        time,
-                        root_x: px,
-                        root_y: py,
-                        state: state_before,
-                        source,
-                        stop_at,
-                    },
-                );
-            }
+            server.handle_key_input_from(event, InputOrigin::Xtest);
         }
         BUTTON_PRESS | BUTTON_RELEASE => {
             if detail == 0 {
                 return Err(0);
             }
             let root = server.root_window();
-            server.handle_pointer_input(
-                root,
-                DeviceInput {
-                    code: kind,
-                    detail,
-                    time,
-                    root_x: px as i16,
-                    root_y: py as i16,
-                    state: state_before,
-                },
-            );
-            if detail <= 5 {
-                let old = server.ext.xkb.ptr_buttons;
-                server.ext.xkb.ptr_buttons = server.pointer_state() & 0x1f00;
-                if old != server.ext.xkb.ptr_buttons {
-                    xkb::send_state_notify(server, xkb::STATE_POINTER_BUTTONS, 0, kind, 0, 0);
-                }
-            }
-            let source = server.last_pointer_window.id().get();
-            input::deliver_xi2(
-                server,
-                InputEvent {
-                    code: kind,
-                    detail,
-                    time,
-                    root_x: px,
-                    root_y: py,
-                    state: state_before,
-                    source,
-                    stop_at: None,
-                },
-            );
+            server.handle_pointer_input_from(root, event, InputOrigin::Xtest);
         }
         MOTION_NOTIFY => {
             if detail > 1 {

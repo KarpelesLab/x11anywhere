@@ -2,6 +2,7 @@
 //!
 //! This module handles requests for X11 extensions like COMPOSITE, XFIXES, DAMAGE, etc.
 
+use super::dispatch::{ActiveGrab, DeviceInput, InputOrigin, Xi2GrabMask};
 use super::Server;
 use crate::backend::{BackendEvent, RenderTrapezoid};
 use crate::protocol::Window;
@@ -158,10 +159,55 @@ pub(crate) fn xi2_selected(server: &Server, window: Window, client: u32, xi_type
 }
 
 /// Hook for every backend event, called by `Server::poll_and_queue_events`
-/// before core event translation: keeps XKB state current and delivers XI2
-/// events.
+/// after core event translation: delivers XI2 crossing and focus events.
+/// Device events (key, button, motion) are handled by the core input path
+/// (see `before_device_event` / `after_device_event` and the XI2 delivery
+/// helpers below), so that they freeze and replay with the core events.
 pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
     xinput::on_backend_event(server, event);
+}
+
+/// Core state (modifiers | buttons) for an XTEST event processed now
+pub(crate) fn xtest_input_state(server: &Server) -> u16 {
+    input::core_state(server)
+}
+
+/// Called by the core input path when a device event is processed (not
+/// when it is queued by a frozen device), before core/XI2 delivery:
+/// delivers the XI2 raw event to root-window selectors (raw events ignore
+/// grabs).
+pub(crate) fn before_device_event(server: &mut Server, ev: &DeviceInput) {
+    xinput::deliver_raw(server, ev);
+}
+
+/// Called by the core input path after a device event was delivered:
+/// updates the XKB state (StateNotify / IndicatorStateNotify).
+pub(crate) fn after_device_event(server: &mut Server, ev: &DeviceInput, origin: InputOrigin) {
+    input::update_xkb(server, ev, origin);
+}
+
+/// Ungrabbed XI2 delivery of a device event, propagating from `source`
+/// (stopping after `stop_at`). Returns the window and the first client
+/// it was delivered to with that client's XI2 mask there (for implicit
+/// grabs).
+pub(crate) fn xi2_deliver_normally(
+    server: &mut Server,
+    ev: &DeviceInput,
+    source: Window,
+    stop_at: Option<Window>,
+) -> Option<(Window, u32, Xi2GrabMask)> {
+    input::deliver_xi2(server, input::InputEvent::new(ev, source, stop_at))
+}
+
+/// Delivery of a device event through an XI2 grab. Returns true if the
+/// grabbing client was sent the event.
+pub(crate) fn xi2_deliver_grabbed(
+    server: &mut Server,
+    grab: &ActiveGrab,
+    ev: &DeviceInput,
+    source: Window,
+) -> bool {
+    xinput::deliver_grabbed(server, grab, &input::InputEvent::new(ev, source, None))
 }
 
 /// Hook called by the listener after each core request was handled. It
@@ -2213,6 +2259,7 @@ mod tests {
     use super::*;
     use crate::backend::null::NullBackend;
     use crate::protocol::{VisualID, WindowClass};
+    use crate::server::dispatch::InputDevice;
     use wire::{r16, r32};
 
     type Srv = Arc<Mutex<Server>>;
@@ -2839,9 +2886,18 @@ mod tests {
         let ev = events(&s);
         assert!(ev.iter().any(|e| e[0] == 35 && r16(e, 8) == 4));
         assert!(!ev.iter().any(|e| e[0] == 4), "core ButtonPress suppressed");
-        // ButtonRelease is not XI2-selected: the core event is delivered
+        // The XI2 press started an implicit XI2 grab: the release is
+        // reported through it only if XI2-selected (it is not), never as
+        // a core event (Xorg semantics)
+        assert!(s
+            .lock()
+            .unwrap()
+            .pointer_grab
+            .as_ref()
+            .is_some_and(|g| g.xi2.is_some()));
         req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
-        assert!(events(&s).iter().any(|e| e[0] == 5));
+        assert!(events(&s).is_empty());
+        assert!(s.lock().unwrap().pointer_grab.is_none());
 
         // Keys: client 1 only gets XI2, client 2 still gets the core event
         let kc = caps_lock_keycode(&s).unwrap() - 28; // some letter key
@@ -2851,6 +2907,293 @@ mod tests {
         assert!(!ev1.iter().any(|e| e[0] == 2));
         assert!(events_for(&s, 2).iter().any(|e| e[0] == 2));
         req(&s, XTEST_MAJOR, 2, 1, &fake(3, kc, 0, 0));
+    }
+
+    /// Core event codes / XI2 event types of the events in `ev`
+    fn kinds(ev: &[Vec<u8>]) -> Vec<(u8, u16)> {
+        ev.iter()
+            .map(|e| (e[0], if e[0] == 35 { r16(e, 8) } else { 0 }))
+            .collect()
+    }
+
+    #[test]
+    fn xi2_and_core_events_freeze_and_replay_together() {
+        use crate::server::dispatch::PassiveGrab;
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0);
+        // Client 1: synchronous passive core grab of button 1, raw events
+        s.lock()
+            .unwrap()
+            .grab_button(PassiveGrab {
+                client: 1,
+                window: Window::new(0x200),
+                detail: 1,
+                modifiers: crate::server::dispatch::ANY_MODIFIER,
+                owner_events: false,
+                event_mask: crate::server::dispatch::event_mask::BUTTON_PRESS,
+                pointer_mode: 0,
+                keyboard_mode: 1,
+                confine_to: Window::NONE,
+                cursor: 0,
+                xi2: None,
+            })
+            .unwrap();
+        // RawButtonPress (15), RawButtonRelease (16), RawMotion (17)
+        assert!(req(&s, XI_MAJOR, 46, 1, &xi_select(ROOT, [0, 0x80, 0x03, 0])).is_empty());
+        // Client 2: XI2 ButtonPress/Release/Motion on the window
+        let m = (1 << 4 | 1 << 5 | 1 << 6) as u8;
+        assert!(req(&s, XI_MAJOR, 46, 2, &xi_select(0x200, [m, 0, 0, 0])).is_empty());
+
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 10, 10));
+        assert_eq!(kinds(&events_for(&s, 1)), vec![(35, 17)]);
+        assert_eq!(kinds(&events_for(&s, 2)), vec![(35, 6)]);
+
+        // The press activates the synchronous grab: core press to client 1,
+        // nothing (but the raw event) elsewhere; the pointer freezes
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        assert_eq!(kinds(&events_for(&s, 1)), vec![(35, 15), (4, 0)]);
+        assert!(events_for(&s, 2).is_empty());
+        assert!(s.lock().unwrap().device_frozen(InputDevice::Pointer));
+        // Motion and release are queued: no core, XI2 or raw event yet
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 20, 20));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
+        assert!(events_for(&s, 1).is_empty());
+        assert!(events_for(&s, 2).is_empty());
+
+        // ReplayPointer: the press is redelivered without the grab (XI2 to
+        // client 2, starting an implicit XI2 grab), then the queued motion
+        // and release follow in order, XI2 and raw alike
+        s.lock().unwrap().allow_events(1, 2, 0);
+        assert_eq!(kinds(&events_for(&s, 1)), vec![(35, 17), (35, 16)]);
+        let ev2 = events_for(&s, 2);
+        assert_eq!(kinds(&ev2), vec![(35, 4), (35, 6), (35, 5)]);
+        assert_eq!(r32(&ev2[1], 24), 0x200);
+        assert_eq!(r32(&ev2[1], 32), 20 << 16);
+        assert_eq!(r32(&ev2[2], 80), 0b10, "button 1 down before the release");
+        let g = s.lock().unwrap();
+        assert!(g.pointer_grab.is_none());
+        assert!(!g.device_frozen(InputDevice::Pointer));
+    }
+
+    #[test]
+    fn xi_grab_device_freezes_xkb_state_and_xi2_events() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0);
+        s.lock().unwrap().set_input_focus(Window::new(0x200), 1);
+        events(&s);
+        let Some(caps) = caps_lock_keycode(&s) else {
+            return;
+        };
+        // Client 2 selects XKB StateNotify
+        assert_eq!(req(&s, XKB_MAJOR, 0, 2, &[1, 0, 0, 0])[1], 1);
+        let sel = le(&[
+            &0x100u16.to_le_bytes(),
+            &(1u16 << 2).to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &(1u16 << 2).to_le_bytes(),
+            &[0, 0, 0, 0],
+        ]);
+        assert!(req(&s, XKB_MAJOR, 1, 2, &sel).is_empty());
+        // Client 1: XIGrabDevice(keyboard, Sync, paired Async) for KeyPress
+        let grab = le(&[
+            &0x200u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &3u16.to_le_bytes(),
+            &[0, 1, 0, 0],
+            &1u16.to_le_bytes(),
+            &[1 << 2 | 1 << 3, 0, 0, 0],
+        ]);
+        let r = req(&s, XI_MAJOR, 51, 1, &grab);
+        assert_eq!((r[0], r[8]), (1, 0));
+        assert!(s.lock().unwrap().device_frozen(InputDevice::Keyboard));
+        // Caps_Lock while frozen: no XI2 event, no XKB state change yet
+        req(&s, XTEST_MAJOR, 2, 1, &fake(2, caps, 0, 0));
+        assert!(events_for(&s, 1).is_empty());
+        assert!(events_for(&s, 2).is_empty());
+        assert_eq!(s.lock().unwrap().ext.xkb.locked_mods, 0);
+        // Another client cannot thaw it; XIAllowEvents(AsyncDevice) can
+        let allow = |mode: u8| le(&[&0u32.to_le_bytes(), &3u16.to_le_bytes(), &[mode, 0]]);
+        assert!(req(&s, XI_MAJOR, 53, 2, &allow(0)).is_empty());
+        assert!(events_for(&s, 1).is_empty());
+        assert!(req(&s, XI_MAJOR, 53, 1, &allow(0)).is_empty());
+        let ev1 = events_for(&s, 1);
+        assert_eq!(kinds(&ev1), vec![(35, 2)]);
+        assert_eq!(r32(&ev1[0], 16), caps as u32);
+        assert_eq!(r32(&ev1[0], 24), 0x200);
+        let st: Vec<_> = events_for(&s, 2)
+            .into_iter()
+            .filter(|e| e[0] == XKB_EVENT_BASE && e[1] == 2)
+            .collect();
+        assert_eq!(st.len(), 1);
+        assert_eq!(s.lock().unwrap().ext.xkb.locked_mods, xkb::LOCK);
+        // XIUngrabDevice releases the grab; bad device -> BadDevice
+        let ungrab = |dev: u16| le(&[&0u32.to_le_bytes(), &dev.to_le_bytes(), &[0, 0]]);
+        assert!(req(&s, XI_MAJOR, 52, 1, &ungrab(3)).is_empty());
+        assert!(s.lock().unwrap().keyboard_grab.is_none());
+        assert_eq!(req(&s, XI_MAJOR, 52, 1, &ungrab(9))[1], XI_ERROR_BASE);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(3, caps, 0, 0));
+    }
+
+    #[test]
+    fn xi2_raw_events_go_to_root_selectors_regardless_of_grabs() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0);
+        // Raw events only on the root window
+        let e = req(&s, XI_MAJOR, 46, 2, &xi_select(0x200, [0, 0x20, 0, 0]));
+        assert_eq!((e[0], e[1]), (0, 2));
+        // RawKeyPress (13), RawButtonPress (15), RawMotion (17)
+        assert!(req(&s, XI_MAJOR, 46, 2, &xi_select(ROOT, [0, 0xa0, 0x02, 0])).is_empty());
+        // Client 1 holds an active pointer grab
+        let status = s.lock().unwrap().grab_pointer(
+            1,
+            Window::new(0x200),
+            false,
+            0x4,
+            1,
+            1,
+            Window::NONE,
+            0,
+            0,
+        );
+        assert_eq!(status, 0);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 30, 40));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 30, 40)); // no movement: no raw motion
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 2, 0, 0));
+        let ev = events_for(&s, 2);
+        assert_eq!(kinds(&ev), vec![(35, 17), (35, 15)]);
+        let m = &ev[0];
+        assert_eq!(r32(m, 4) as usize, (m.len() - 32) / 4);
+        assert_eq!((r16(m, 10), r16(m, 20), r16(m, 22)), (2, 4, 1));
+        assert_eq!(r32(m, 32), 0x3);
+        assert_eq!((r32(m, 36), r32(m, 44)), (30, 40));
+        assert_eq!((r32(m, 52), r32(m, 60)), (30, 40)); // raw values
+        assert_eq!((r16(&ev[1], 10), r32(&ev[1], 16)), (2, 2));
+        assert_eq!(r16(&ev[1], 22), 0);
+        // The grabbing client got the core press
+        assert_eq!(kinds(&events_for(&s, 1)), vec![(4, 0)]);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 2, 0, 0));
+        let kc = caps_lock_keycode(&s).unwrap_or(38);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(2, kc, 0, 0));
+        let ev = events_for(&s, 2);
+        assert_eq!(kinds(&ev), vec![(35, 13)]);
+        assert_eq!((r16(&ev[0], 10), r32(&ev[0], 16)), (3, kc as u32));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(3, kc, 0, 0));
+    }
+
+    /// XIPassiveGrabDevice body
+    #[allow(clippy::too_many_arguments)]
+    fn xi_passive_grab(
+        window: u32,
+        detail: u32,
+        dev: u16,
+        grab_type: u8,
+        mode: u8,
+        owner: u8,
+        mask: [u8; 4],
+        mods: &[u32],
+    ) -> Vec<u8> {
+        let mut v = le(&[
+            &0u32.to_le_bytes(),
+            &window.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &detail.to_le_bytes(),
+            &dev.to_le_bytes(),
+            &(mods.len() as u16).to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &[grab_type, mode, 1, owner, 0, 0],
+            &mask,
+        ]);
+        for m in mods {
+            v.extend_from_slice(&m.to_le_bytes());
+        }
+        v
+    }
+
+    #[test]
+    fn xi2_passive_button_grab_activates() {
+        let s = server();
+        // Client 1 selects core ButtonPress/Release on the window
+        window(&s, 0x200, ROOT, 0, 0, 100, 100, 0x4 | 0x8);
+        let any = 1u32 << 31;
+        let press_release = [1 << 4 | 1 << 5, 0, 0, 0];
+        let r = req(
+            &s,
+            XI_MAJOR,
+            54,
+            2,
+            &xi_passive_grab(0x200, 1, 2, 0, 1, 0, press_release, &[any]),
+        );
+        assert_eq!((r[0], r16(&r, 8)), (1, 0));
+        assert_eq!(r32(&r, 4), 0);
+        // A conflicting XI2 grab of client 1 fails for that modifier set
+        let r = req(
+            &s,
+            XI_MAJOR,
+            54,
+            1,
+            &xi_passive_grab(0x200, 1, 2, 0, 1, 0, press_release, &[0]),
+        );
+        assert_eq!((r16(&r, 8), r32(&r, 32), r[36]), (1, 0, 1));
+        // Keycode grabs need a keyboard; Enter grabs are reported failed
+        let e = req(
+            &s,
+            XI_MAJOR,
+            54,
+            2,
+            &xi_passive_grab(0x200, 38, 2, 1, 1, 0, [0; 4], &[0]),
+        );
+        assert_eq!((e[0], e[1]), (0, 8));
+        let r = req(
+            &s,
+            XI_MAJOR,
+            54,
+            2,
+            &xi_passive_grab(0x200, 0, 2, 2, 1, 0, [0; 4], &[0]),
+        );
+        assert_eq!(r16(&r, 8), 1);
+
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 30, 40));
+        events(&s);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        {
+            let g = s.lock().unwrap();
+            let grab = g.pointer_grab.as_ref().expect("grab activated");
+            assert_eq!(
+                (grab.client, grab.kind),
+                (2, crate::server::dispatch::GrabKind::Passive)
+            );
+        }
+        assert!(events_for(&s, 1).is_empty(), "core press not delivered");
+        let ev = events_for(&s, 2);
+        assert_eq!(kinds(&ev), vec![(35, 4)]);
+        assert_eq!((r32(&ev[0], 16), r32(&ev[0], 24)), (1, 0x200));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
+        assert_eq!(kinds(&events_for(&s, 2)), vec![(35, 5)]);
+        assert!(s.lock().unwrap().pointer_grab.is_none());
+
+        // XIPassiveUngrabDevice: the next press goes to the core selector
+        let ungrab = le(&[
+            &0x200u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &2u16.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &[0, 0, 0, 0],
+            &any.to_le_bytes(),
+        ]);
+        assert!(req(&s, XI_MAJOR, 55, 2, &ungrab).is_empty());
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        assert_eq!(kinds(&events_for(&s, 1)), vec![(4, 0)]);
+        assert!(events_for(&s, 2).is_empty());
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
+
+        // Fixed hierarchy; no device properties
+        let e = req(&s, XI_MAJOR, 43, 1, &[0, 0, 0, 0]);
+        assert_eq!((e[0], e[1]), (0, 17));
+        let r = req(&s, XI_MAJOR, 56, 1, &[2, 0, 0, 0]);
+        assert_eq!((r[0], r16(&r, 8), r.len()), (1, 0, 32));
+        let r = req(&s, XI_MAJOR, 59, 1, &[0; 20]);
+        assert_eq!((r[0], r32(&r, 8), r32(&r, 16), r.len()), (1, 0, 0, 32));
     }
 
     #[test]

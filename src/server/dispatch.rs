@@ -161,6 +161,27 @@ pub struct ActiveGrab {
     pub kind: GrabKind,
     /// Button or keycode that activated a passive/implicit grab
     pub detail: u8,
+    /// Set for grabs established through XInput 2 (XIGrabDevice, XI2
+    /// passive grabs, implicit grabs of XI2 ButtonPress selections): events
+    /// are reported as XI2 events according to this mask instead of core
+    /// events according to `event_mask`
+    pub xi2: Option<Xi2GrabMask>,
+}
+
+/// The XI2 side of a grab: device and XI2 event mask
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Xi2GrabMask {
+    pub deviceid: u16,
+    /// XI2 event mask bytes (bit n = XI2 event type n)
+    pub mask: Vec<u8>,
+}
+
+impl Xi2GrabMask {
+    pub fn has(&self, evtype: u16) -> bool {
+        self.mask
+            .get(evtype as usize / 8)
+            .is_some_and(|b| b & (1 << (evtype % 8)) != 0)
+    }
 }
 
 /// A passive grab registered with GrabButton or GrabKey
@@ -180,6 +201,9 @@ pub struct PassiveGrab {
     pub keyboard_mode: u8,
     pub confine_to: Window,
     pub cursor: u32,
+    /// XI2 passive grab (XIPassiveGrabDevice). Core and XI2 passive grabs
+    /// do not conflict with each other.
+    pub xi2: Option<Xi2GrabMask>,
 }
 
 impl PassiveGrab {
@@ -272,13 +296,27 @@ impl DeviceSync {
     }
 }
 
-/// An input event held back while its device is frozen
+/// Where a device event came from
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputOrigin {
+    /// A backend (native) input event; the state comes with the event
+    #[default]
+    Backend,
+    /// XTEST FakeInput / pointer warps: state and position are taken from
+    /// the server when the event is processed (after earlier queued events)
+    Xtest,
+}
+
+/// An input event held back while its device is frozen. The event is
+/// processed as a whole when the device thaws: XKB state update, XI2 raw
+/// events, core and XI2 delivery all happen together, in arrival order.
 #[derive(Debug, Clone, Copy)]
 pub struct QueuedInput {
     pub device: InputDevice,
     /// Window the backend reported the event for (pointer events)
     pub base: Window,
     pub input: DeviceInput,
+    pub origin: InputOrigin,
 }
 
 /// Synchronous grab state of both devices and the frozen-event queue
@@ -2476,6 +2514,9 @@ impl Server {
         source: Window,
         mask: u32,
     ) -> bool {
+        if grab.xi2.is_some() {
+            return super::extensions::xi2_deliver_grabbed(self, grab, input, source);
+        }
         if grab.owner_events {
             if let Some((w, _)) =
                 self.find_propagation_target(source, mask, None, Some(grab.client))
@@ -2554,6 +2595,7 @@ impl Server {
             time: input.time,
             kind: GrabKind::Passive,
             detail: input.detail,
+            xi2: grab.xi2.clone(),
         }
     }
 
@@ -2640,32 +2682,26 @@ impl Server {
                 break;
             };
             match queued.device {
-                InputDevice::Pointer => self.process_pointer_input(queued.base, queued.input),
-                InputDevice::Keyboard => self.process_key_input(queued.input),
+                InputDevice::Pointer => {
+                    self.process_pointer_input(queued.base, queued.input, queued.origin)
+                }
+                InputDevice::Keyboard => self.process_key_input(queued.input, queued.origin),
             }
         }
         self.sync.replaying = false;
     }
 
     /// Queue an event of a frozen device. Consecutive motion is compressed.
-    fn enqueue_frozen(&mut self, device: InputDevice, base: Window, input: DeviceInput) {
-        if input.code == event_code::MOTION_NOTIFY {
+    fn enqueue_frozen(&mut self, queued: QueuedInput) {
+        if queued.input.code == event_code::MOTION_NOTIFY {
             if let Some(last) = self.sync.queue.back_mut() {
-                if last.device == device && last.input.code == event_code::MOTION_NOTIFY {
-                    *last = QueuedInput {
-                        device,
-                        base,
-                        input,
-                    };
+                if last.device == queued.device && last.input.code == event_code::MOTION_NOTIFY {
+                    *last = queued;
                     return;
                 }
             }
         }
-        self.sync.queue.push_back(QueuedInput {
-            device,
-            base,
-            input,
-        });
+        self.sync.queue.push_back(queued);
     }
 
     /// After an event was reported through a grab: a device in
@@ -2901,15 +2937,46 @@ impl Server {
     /// backend reported the event for. Events of a frozen pointer are
     /// queued until AllowEvents or the end of the grab thaws it.
     pub(crate) fn handle_pointer_input(&mut self, base: Window, input: DeviceInput) {
-        self.note_time(input.time);
-        if self.device_frozen(InputDevice::Pointer) {
-            self.enqueue_frozen(InputDevice::Pointer, base, input);
-            return;
-        }
-        self.process_pointer_input(base, input);
+        self.handle_pointer_input_from(base, input, InputOrigin::Backend);
     }
 
-    fn process_pointer_input(&mut self, base: Window, input: DeviceInput) {
+    /// `handle_pointer_input` for an event of the given origin
+    pub(crate) fn handle_pointer_input_from(
+        &mut self,
+        base: Window,
+        input: DeviceInput,
+        origin: InputOrigin,
+    ) {
+        self.note_time(input.time);
+        if self.device_frozen(InputDevice::Pointer) {
+            self.enqueue_frozen(QueuedInput {
+                device: InputDevice::Pointer,
+                base,
+                input,
+                origin,
+            });
+            return;
+        }
+        self.process_pointer_input(base, input, origin);
+    }
+
+    /// Process one pointer event: XI2 raw event, core and XI2 delivery
+    /// (grabs, propagation), then the XKB state update
+    fn process_pointer_input(&mut self, base: Window, mut input: DeviceInput, origin: InputOrigin) {
+        if origin == InputOrigin::Xtest {
+            input.state = super::extensions::xtest_input_state(self);
+            if input.code != event_code::MOTION_NOTIFY {
+                input.root_x = self.last_pointer_x;
+                input.root_y = self.last_pointer_y;
+            }
+        }
+        super::extensions::before_device_event(self, &input);
+        self.deliver_pointer_input(base, &input);
+        super::extensions::after_device_event(self, &input, origin);
+    }
+
+    fn deliver_pointer_input(&mut self, base: Window, input: &DeviceInput) {
+        let input = *input;
         self.update_pointer_window(base, input.root_x, input.root_y, input.time, input.state);
         let source = self.last_pointer_window;
         match input.code {
@@ -2940,6 +3007,7 @@ impl Server {
                     );
                 } else {
                     self.deliver_device_normally(&input, source, mask, None);
+                    super::extensions::xi2_deliver_normally(self, &input, source, None);
                 }
                 if release_grab {
                     self.deactivate_pointer_grab();
@@ -2952,6 +3020,7 @@ impl Server {
                     self.deliver_grabbed(&grab, &input, source, mask);
                 } else {
                     self.deliver_device_normally(&input, source, mask, None);
+                    super::extensions::xi2_deliver_normally(self, &input, source, None);
                 }
             }
         }
@@ -2974,21 +3043,37 @@ impl Server {
         if let Some(grab) = self.pointer_grab.clone() {
             let delivered = self.deliver_grabbed(&grab, input, source, mask);
             self.after_grabbed_delivery(InputDevice::Pointer, &grab, input, delivered, false);
-        } else if let Some((w, clients)) = self.deliver_device_normally(input, source, mask, None) {
-            let client = clients[0];
-            let client_mask = self.client_mask(w, client);
-            let grab = ActiveGrab {
-                client,
-                window: w,
-                owner_events: client_mask & event_mask::OWNER_GRAB_BUTTON != 0,
-                event_mask: client_mask,
-                confine_to: Window::NONE,
-                cursor: 0,
-                time: input.time,
-                kind: GrabKind::Implicit,
-                detail: input.detail,
+        } else {
+            let core = self.deliver_device_normally(input, source, mask, None);
+            let xi2 = super::extensions::xi2_deliver_normally(self, input, source, None);
+            // The implicit grab goes to the delivery closest to the source
+            // window (XI2 before core on the same window, as in Xorg)
+            let grab = match (core, xi2) {
+                (Some((cw, _)), Some((xw, client, xi_mask)))
+                    if xw == cw || self.is_inferior(cw, xw) =>
+                {
+                    Some((xw, client, Some(xi_mask)))
+                }
+                (None, Some((xw, client, xi_mask))) => Some((xw, client, Some(xi_mask))),
+                (Some((cw, clients)), _) => Some((cw, clients[0], None)),
+                (None, None) => None,
             };
-            self.activate_pointer_grab(grab, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC);
+            if let Some((w, client, xi2)) = grab {
+                let client_mask = self.client_mask(w, client);
+                let grab = ActiveGrab {
+                    client,
+                    window: w,
+                    owner_events: xi2.is_none() && client_mask & event_mask::OWNER_GRAB_BUTTON != 0,
+                    event_mask: if xi2.is_none() { client_mask } else { 0 },
+                    confine_to: Window::NONE,
+                    cursor: 0,
+                    time: input.time,
+                    kind: GrabKind::Implicit,
+                    detail: input.detail,
+                    xi2,
+                };
+                self.activate_pointer_grab(grab, GRAB_MODE_ASYNC, GRAB_MODE_ASYNC);
+            }
         }
     }
 
@@ -3011,20 +3096,39 @@ impl Server {
 
     /// Process a key event. Events of a frozen keyboard are queued.
     pub(crate) fn handle_key_input(&mut self, input: DeviceInput) {
-        self.note_time(input.time);
-        if self.device_frozen(InputDevice::Keyboard) {
-            self.enqueue_frozen(InputDevice::Keyboard, Window::NONE, input);
-            return;
-        }
-        self.process_key_input(input);
+        self.handle_key_input_from(input, InputOrigin::Backend);
     }
 
-    fn process_key_input(&mut self, input: DeviceInput) {
+    /// `handle_key_input` for an event of the given origin
+    pub(crate) fn handle_key_input_from(&mut self, input: DeviceInput, origin: InputOrigin) {
+        self.note_time(input.time);
+        if self.device_frozen(InputDevice::Keyboard) {
+            self.enqueue_frozen(QueuedInput {
+                device: InputDevice::Keyboard,
+                base: Window::NONE,
+                input,
+                origin,
+            });
+            return;
+        }
+        self.process_key_input(input, origin);
+    }
+
+    /// Process one key event: XI2 raw event, core and XI2 delivery, then
+    /// the XKB state update (StateNotify follows the key event, as in Xorg)
+    fn process_key_input(&mut self, mut input: DeviceInput, origin: InputOrigin) {
+        if origin == InputOrigin::Xtest {
+            input.state = super::extensions::xtest_input_state(self);
+            input.root_x = self.last_pointer_x;
+            input.root_y = self.last_pointer_y;
+        }
+        super::extensions::before_device_event(self, &input);
         self.pointer_state =
             (self.pointer_state & BUTTON_STATE_MASK) | (input.state & MODIFIER_STATE_MASK);
         self.motion_hint_window = Window::NONE;
         self.note_key(input.detail, input.code == event_code::KEY_PRESS);
         self.deliver_key_event(&input, None);
+        super::extensions::after_device_event(self, &input, origin);
     }
 
     /// Deliver a key event: activate a passive key grab if one matches
@@ -3071,6 +3175,7 @@ impl Server {
             );
         } else {
             self.deliver_device_normally(input, source, mask, stop_at);
+            super::extensions::xi2_deliver_normally(self, input, source, stop_at);
         }
         if release_grab {
             self.deactivate_keyboard_grab();
@@ -3119,36 +3224,6 @@ impl Server {
         cursor: u32,
         time: u32,
     ) -> u8 {
-        if let Some(grab) = &self.pointer_grab {
-            if grab.client != client {
-                return grab_status::ALREADY_GRABBED;
-            }
-        }
-        if !self.is_viewable(window)
-            || (confine_to != Window::NONE && !self.is_viewable(confine_to))
-        {
-            return grab_status::NOT_VIEWABLE;
-        }
-        if !self.security_policy.allow_pointer_grabs && !self.client_owns_pointer(client) {
-            log::info!(
-                "GrabPointer denied by security policy for client {}",
-                client
-            );
-            return grab_status::ALREADY_GRABBED;
-        }
-        if self.frozen_by_other_client(InputDevice::Pointer, client) {
-            return grab_status::FROZEN;
-        }
-        let now = self.server_time();
-        let time = if time == 0 { now } else { time };
-        if time > now {
-            return grab_status::INVALID_TIME;
-        }
-        if let Some(grab) = &self.pointer_grab {
-            if time < grab.time {
-                return grab_status::INVALID_TIME;
-            }
-        }
         let grab = ActiveGrab {
             client,
             window,
@@ -3159,8 +3234,67 @@ impl Server {
             time,
             kind: GrabKind::Active,
             detail: 0,
+            xi2: None,
         };
-        self.activate_pointer_grab(grab, pointer_mode, keyboard_mode);
+        self.try_active_grab(InputDevice::Pointer, grab, pointer_mode, keyboard_mode)
+    }
+
+    /// Activate an explicit (GrabPointer / GrabKeyboard / XIGrabDevice)
+    /// grab of `device` after the protocol checks; returns the reply status.
+    /// `grab.time` 0 means CurrentTime. `this_mode` / `other_mode` are the
+    /// grabbed and the other device's modes (0 = Synchronous).
+    pub(crate) fn try_active_grab(
+        &mut self,
+        device: InputDevice,
+        mut grab: ActiveGrab,
+        this_mode: u8,
+        other_mode: u8,
+    ) -> u8 {
+        let client = grab.client;
+        if let Some(current) = self.device_grab(device) {
+            if current.client != client {
+                return grab_status::ALREADY_GRABBED;
+            }
+        }
+        if !self.is_viewable(grab.window)
+            || (grab.confine_to != Window::NONE && !self.is_viewable(grab.confine_to))
+        {
+            return grab_status::NOT_VIEWABLE;
+        }
+        let allowed = match device {
+            InputDevice::Pointer => {
+                self.security_policy.allow_pointer_grabs || self.client_owns_pointer(client)
+            }
+            InputDevice::Keyboard => {
+                self.security_policy.allow_keyboard_grabs || self.client_has_focus(client)
+            }
+        };
+        if !allowed {
+            log::info!(
+                "{:?} grab denied by security policy for client {}",
+                device,
+                client
+            );
+            return grab_status::ALREADY_GRABBED;
+        }
+        if self.frozen_by_other_client(device, client) {
+            return grab_status::FROZEN;
+        }
+        let now = self.server_time();
+        let time = if grab.time == 0 { now } else { grab.time };
+        if time > now {
+            return grab_status::INVALID_TIME;
+        }
+        if let Some(current) = self.device_grab(device) {
+            if time < current.time {
+                return grab_status::INVALID_TIME;
+            }
+        }
+        grab.time = time;
+        match device {
+            InputDevice::Pointer => self.activate_pointer_grab(grab, this_mode, other_mode),
+            InputDevice::Keyboard => self.activate_keyboard_grab(grab, this_mode, other_mode),
+        }
         grab_status::SUCCESS
     }
 
@@ -3202,34 +3336,6 @@ impl Server {
         keyboard_mode: u8,
         time: u32,
     ) -> u8 {
-        if let Some(grab) = &self.keyboard_grab {
-            if grab.client != client {
-                return grab_status::ALREADY_GRABBED;
-            }
-        }
-        if !self.is_viewable(window) {
-            return grab_status::NOT_VIEWABLE;
-        }
-        if !self.security_policy.allow_keyboard_grabs && !self.client_has_focus(client) {
-            log::info!(
-                "GrabKeyboard denied by security policy for client {}",
-                client
-            );
-            return grab_status::ALREADY_GRABBED;
-        }
-        if self.frozen_by_other_client(InputDevice::Keyboard, client) {
-            return grab_status::FROZEN;
-        }
-        let now = self.server_time();
-        let time = if time == 0 { now } else { time };
-        if time > now {
-            return grab_status::INVALID_TIME;
-        }
-        if let Some(grab) = &self.keyboard_grab {
-            if time < grab.time {
-                return grab_status::INVALID_TIME;
-            }
-        }
         let grab = ActiveGrab {
             client,
             window,
@@ -3240,9 +3346,17 @@ impl Server {
             time,
             kind: GrabKind::Active,
             detail: 0,
+            xi2: None,
         };
-        self.activate_keyboard_grab(grab, keyboard_mode, pointer_mode);
-        grab_status::SUCCESS
+        self.try_active_grab(InputDevice::Keyboard, grab, keyboard_mode, pointer_mode)
+    }
+
+    /// UngrabPointer / UngrabKeyboard / XIUngrabDevice for `device`
+    pub(crate) fn ungrab_device(&mut self, device: InputDevice, client: u32, time: u32) {
+        match device {
+            InputDevice::Pointer => self.ungrab_pointer(client, time),
+            InputDevice::Keyboard => self.ungrab_keyboard(client, time),
+        }
     }
 
     /// UngrabKeyboard
@@ -3257,13 +3371,18 @@ impl Server {
     }
 
     fn register_passive_grab(grabs: &mut Vec<PassiveGrab>, grab: PassiveGrab) -> Result<(), u8> {
+        // Core and XI2 passive grabs live side by side without conflicts
+        let same_kind = |g: &PassiveGrab| g.xi2.is_some() == grab.xi2.is_some();
         if grabs.iter().any(|g| {
-            g.client != grab.client && g.overlaps(grab.window, grab.detail, grab.modifiers)
+            same_kind(g)
+                && g.client != grab.client
+                && g.overlaps(grab.window, grab.detail, grab.modifiers)
         }) {
             return Err(error_code::BAD_ACCESS);
         }
         grabs.retain(|g| {
-            !(g.client == grab.client
+            !(same_kind(g)
+                && g.client == grab.client
                 && g.window == grab.window
                 && g.detail == grab.detail
                 && g.modifiers == grab.modifiers)
@@ -3304,9 +3423,11 @@ impl Server {
         window: Window,
         detail: u8,
         modifiers: u16,
+        xi2: bool,
     ) {
         grabs.retain(|g| {
             !(g.client == client
+                && g.xi2.is_some() == xi2
                 && g.window == window
                 && (detail == 0 || g.detail == detail)
                 && (modifiers == ANY_MODIFIER || g.modifiers == modifiers))
@@ -3315,12 +3436,36 @@ impl Server {
 
     /// UngrabButton
     pub fn ungrab_button(&mut self, client: u32, window: Window, button: u8, modifiers: u16) {
-        Self::remove_passive_grabs(&mut self.button_grabs, client, window, button, modifiers);
+        Self::remove_passive_grabs(
+            &mut self.button_grabs,
+            client,
+            window,
+            button,
+            modifiers,
+            false,
+        );
     }
 
     /// UngrabKey
     pub fn ungrab_key(&mut self, client: u32, window: Window, key: u8, modifiers: u16) {
-        Self::remove_passive_grabs(&mut self.key_grabs, client, window, key, modifiers);
+        Self::remove_passive_grabs(&mut self.key_grabs, client, window, key, modifiers, false);
+    }
+
+    /// XIPassiveUngrabDevice for a button (`key` false) or keycode grab
+    pub(crate) fn xi2_passive_ungrab(
+        &mut self,
+        key: bool,
+        client: u32,
+        window: Window,
+        detail: u8,
+        modifiers: u16,
+    ) {
+        let grabs = if key {
+            &mut self.key_grabs
+        } else {
+            &mut self.button_grabs
+        };
+        Self::remove_passive_grabs(grabs, client, window, detail, modifiers, true);
     }
 
     /// AllowEvents (modes 0..=7: AsyncPointer, SyncPointer, ReplayPointer,
@@ -4469,6 +4614,7 @@ mod tests {
             keyboard_mode: 1,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         };
         s.grab_button(grab.clone()).unwrap();
         // A conflicting grab from another client is a BadAccess
@@ -4583,6 +4729,7 @@ mod tests {
             keyboard_mode: 1,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         })
         .unwrap();
         s.handle_key_input(key(event_code::KEY_PRESS, 0x8));
@@ -4633,6 +4780,7 @@ mod tests {
             keyboard_mode: 1,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         };
         assert_eq!(s.grab_key(grab), Err(error_code::BAD_ACCESS));
     }
@@ -4845,6 +4993,7 @@ mod tests {
             keyboard_mode: GRAB_MODE_ASYNC,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         })
         .unwrap();
 
@@ -4941,6 +5090,7 @@ mod tests {
             keyboard_mode: GRAB_MODE_ASYNC,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         })
         .unwrap();
         press(&mut s, w(0x10), event_code::BUTTON_PRESS, 1, 20, 20, 0);
@@ -5072,6 +5222,7 @@ mod tests {
             keyboard_mode: GRAB_MODE_SYNC,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         })
         .unwrap();
         s.take_client_events(C1);
@@ -5141,6 +5292,7 @@ mod tests {
             keyboard_mode: 1,
             confine_to: Window::NONE,
             cursor: 0,
+            xi2: None,
         })
         .unwrap();
         // Focus inside 0x20 so its passive grab is on the key path

@@ -1,13 +1,16 @@
 //! Input helpers shared by XTEST and XInput.
 //!
-//! Core input delivery (grabs, focus, propagation, crossing events) is done
-//! by the server's dispatch code (`Server::handle_pointer_input` /
-//! `handle_key_input`); this module adds the XI2 side: finding the window
-//! that should receive an XI2 device event and queueing it per client.
+//! Core input processing (grabs, freezing, focus, propagation, crossing
+//! events) is done by the server's dispatch code (`Server::handle_pointer_input`
+//! / `handle_key_input`). It calls back into the extensions while it
+//! processes an event, so that the XI2 and XKB side of a device event is
+//! frozen, queued and replayed together with the core event. This module
+//! holds the XI2 delivery walk and the XKB state update.
 
 use super::xinput;
+use super::xkb;
 use crate::protocol::Window;
-use crate::server::dispatch::{DeviceInput, POINTER_ROOT};
+use crate::server::dispatch::{DeviceInput, InputOrigin, Xi2GrabMask};
 use crate::server::Server;
 
 // Core event codes (equal to the XI2 event types for key/button/motion)
@@ -35,6 +38,21 @@ pub struct InputEvent {
     pub stop_at: Option<u32>,
 }
 
+impl InputEvent {
+    pub fn new(ev: &DeviceInput, source: Window, stop_at: Option<Window>) -> Self {
+        InputEvent {
+            code: ev.code,
+            detail: ev.detail,
+            time: ev.time,
+            root_x: ev.root_x as i32,
+            root_y: ev.root_y as i32,
+            state: ev.state,
+            source: source.id().get(),
+            stop_at: stop_at.map(|w| w.id().get()),
+        }
+    }
+}
+
 /// Chain of windows from `window` up to the root (inclusive).
 pub fn ancestry(server: &Server, window: u32) -> Vec<u32> {
     let mut chain = vec![window];
@@ -49,38 +67,53 @@ pub fn ancestry(server: &Server, window: u32) -> Vec<u32> {
     chain
 }
 
-/// Deliver an XI2 device event: walk from the source towards the root and
-/// deliver to the first window where some client selected it.
-pub fn deliver_xi2(server: &mut Server, ev: InputEvent) {
+/// Deliver an XI2 device event (no grab active): walk from the source
+/// towards the root and deliver to the first window where some client
+/// selected it. Returns that window, the first receiving client and its
+/// XI2 mask there.
+pub fn deliver_xi2(server: &mut Server, ev: InputEvent) -> Option<(Window, u32, Xi2GrabMask)> {
     if !server.ext.xi.has_selections() {
-        return;
+        return None;
     }
     let chain = ancestry(server, ev.source);
     let mut child = 0u32;
     for &w in &chain {
-        if xinput::deliver_device_event(server, &ev, w, child) {
-            return;
+        if let Some(clients) = xinput::deliver_device_event(server, &ev, w, child, None) {
+            let client = clients[0];
+            let deviceid = xinput::master_for(&ev);
+            let mask = server.ext.xi.client_mask(w, client, deviceid);
+            return Some((Window::new(w), client, Xi2GrabMask { deviceid, mask }));
         }
         if Some(w) == ev.stop_at {
-            return;
+            return None;
         }
         child = w;
     }
+    None
 }
 
-/// (source window, stop-at window) for keyboard events, following the core
-/// focus rules. None when focus is None (events are discarded).
-pub fn key_source(server: &Server) -> Option<(u32, Option<u32>)> {
-    let focus = server.focused_window;
-    let pointer = server.last_pointer_window;
-    if focus == Window::NONE {
-        None
-    } else if focus == POINTER_ROOT || !server.window_exists(focus) {
-        Some((pointer.id().get(), None))
-    } else if pointer == focus || server.is_inferior(focus, pointer) {
-        Some((pointer.id().get(), Some(focus.id().get())))
-    } else {
-        Some((focus.id().get(), Some(focus.id().get())))
+/// Update the XKB state for a processed device event and send the
+/// resulting StateNotify / IndicatorStateNotify events.
+pub fn update_xkb(server: &mut Server, ev: &DeviceInput, origin: InputOrigin) {
+    let is_key = ev.code == KEY_PRESS || ev.code == KEY_RELEASE;
+    match origin {
+        InputOrigin::Backend => {
+            xkb::sync_core_state(server, ev.state);
+            if is_key {
+                xkb::key_transition(server, ev.detail, ev.code == KEY_PRESS, ev.code);
+            }
+        }
+        InputOrigin::Xtest => {
+            if is_key {
+                xkb::key_transition(server, ev.detail, ev.code == KEY_PRESS, ev.code);
+            } else if ev.code != MOTION_NOTIFY && ev.detail <= 5 {
+                let old = server.ext.xkb.ptr_buttons;
+                server.ext.xkb.ptr_buttons = server.pointer_state() & 0x1f00;
+                if old != server.ext.xkb.ptr_buttons {
+                    xkb::send_state_notify(server, xkb::STATE_POINTER_BUTTONS, 0, ev.code, 0, 0);
+                }
+            }
+        }
     }
 }
 
@@ -103,15 +136,14 @@ pub fn core_state(server: &Server) -> u16 {
     (server.pointer_state() & 0x1f00) | server.ext.xkb.effective_mods() as u16
 }
 
-/// Move the pointer through the core path (crossing + MotionNotify) and
-/// deliver the XI2 motion event.
+/// Move the pointer through the core input path (crossing events, core
+/// and XI2 MotionNotify, raw motion).
 pub fn move_pointer(server: &mut Server, x: i32, y: i32, time: u32) {
     let si = server.get_screen_info();
     let x = x.clamp(0, si.width as i32 - 1);
     let y = y.clamp(0, si.height as i32 - 1);
-    let state = core_state(server);
     let root = server.root_window();
-    server.handle_pointer_input(
+    server.handle_pointer_input_from(
         root,
         DeviceInput {
             code: MOTION_NOTIFY,
@@ -119,21 +151,8 @@ pub fn move_pointer(server: &mut Server, x: i32, y: i32, time: u32) {
             time,
             root_x: x as i16,
             root_y: y as i16,
-            state,
+            state: 0, // computed when the event is processed
         },
-    );
-    let source = server.last_pointer_window.id().get();
-    deliver_xi2(
-        server,
-        InputEvent {
-            code: MOTION_NOTIFY,
-            detail: 0,
-            time,
-            root_x: x,
-            root_y: y,
-            state,
-            source,
-            stop_at: None,
-        },
+        InputOrigin::Xtest,
     );
 }

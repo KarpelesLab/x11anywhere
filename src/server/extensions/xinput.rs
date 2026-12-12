@@ -4,13 +4,22 @@
 //! and their XTEST slave devices (4, 5), like a stock X server with no
 //! physical devices. XI2 event selections are stored per client/window and
 //! device events (key, button, motion, enter/leave, focus) are delivered to
-//! windows that selected them.
+//! windows that selected them. Device events are delivered from the core
+//! input path, so they respect grabs and are frozen/replayed together with
+//! the core events. Raw events go to root-window selectors regardless of
+//! grabs. XIGrabDevice, XIAllowEvents and XI2 passive button/keycode grabs
+//! use the core grab machinery (an `ActiveGrab` / `PassiveGrab` carrying an
+//! XI2 mask).
 
 use super::input::{self, InputEvent};
 use super::wire::{err, error, r16, r32, r8, Buf};
 use super::{atom, queue_to, window_abs_origin, window_geometry};
 use super::{XI_ERROR_BASE, XI_EVENT_BASE, XI_MAJOR};
 use crate::backend::BackendEvent;
+use crate::protocol::Window;
+use crate::server::dispatch::{
+    ActiveGrab, DeviceInput, GrabKind, InputDevice, PassiveGrab, Xi2GrabMask, ANY_MODIFIER,
+};
 use crate::server::Server;
 use std::collections::HashMap;
 
@@ -30,6 +39,8 @@ pub const XI_ENTER: u16 = 7;
 pub const XI_LEAVE: u16 = 8;
 pub const XI_FOCUS_IN: u16 = 9;
 pub const XI_FOCUS_OUT: u16 = 10;
+pub const XI_RAW_KEY_PRESS: u16 = 13;
+pub const XI_RAW_MOTION: u16 = 17;
 
 const GENERIC_EVENT: u8 = 35;
 const NUM_BUTTONS: u16 = 10;
@@ -140,6 +151,39 @@ impl XiState {
     pub fn has_selections(&self) -> bool {
         !self.selections.is_empty()
     }
+
+    /// The XI2 mask `client` selected on `window` for master device `dev`
+    /// (union of the AllDevices, AllMasterDevices and `dev` masks)
+    pub fn client_mask(&self, window: u32, client: u32, dev: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        if let Some(masks) = self.selections.get(&(window, client)) {
+            for (&d, m) in masks {
+                if d == ALL_DEVICES || d == ALL_MASTER_DEVICES || d == dev {
+                    if out.len() < m.len() {
+                        out.resize(m.len(), 0);
+                    }
+                    for (o, b) in out.iter_mut().zip(m) {
+                        *o |= b;
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Master device (and its XTEST slave) of a device event
+fn devices_for(code: u8) -> (u16, u16) {
+    if code <= input::KEY_RELEASE {
+        (MASTER_KEYBOARD, XTEST_KEYBOARD)
+    } else {
+        (MASTER_POINTER, XTEST_POINTER)
+    }
+}
+
+/// Master device of an event
+pub fn master_for(ev: &InputEvent) -> u16 {
+    devices_for(ev.code).0
 }
 
 fn fp1616(v: i32) -> u32 {
@@ -260,23 +304,39 @@ pub fn encode_enter_event(
     b.finish_generic_event()
 }
 
-/// Deliver an XI2 device event to the clients that selected it on `window`.
-/// Returns true when delivered (propagation stops).
-pub fn deliver_device_event(server: &mut Server, ev: &InputEvent, window: u32, child: u32) -> bool {
+/// Deliver an XI2 device event to the clients that selected it on `window`
+/// (only `only_client`, if given). Returns the receiving clients, None when
+/// nobody selected it there (propagation continues).
+pub fn deliver_device_event(
+    server: &mut Server,
+    ev: &InputEvent,
+    window: u32,
+    child: u32,
+    only_client: Option<u32>,
+) -> Option<Vec<u32>> {
     let evtype = ev.code as u16; // core codes 2..6 equal XI2 event types 2..6
-    let (master, slave) = if ev.code <= input::KEY_RELEASE {
-        (MASTER_KEYBOARD, XTEST_KEYBOARD)
-    } else {
-        (MASTER_POINTER, XTEST_POINTER)
-    };
-    let clients = server.ext.xi.selecting(window, evtype, master);
-    if clients.is_empty() {
-        return false;
+    let (master, _) = devices_for(ev.code);
+    let mut clients = server.ext.xi.selecting(window, evtype, master);
+    if let Some(only) = only_client {
+        clients.retain(|&c| c == only);
     }
+    if clients.is_empty() {
+        return None;
+    }
+    let e = encode_for_window(server, ev, window, child);
+    for &c in &clients {
+        queue_to(server, c, e.clone());
+    }
+    Some(clients)
+}
+
+/// Encode the XI2 device event as seen from `window`
+fn encode_for_window(server: &Server, ev: &InputEvent, window: u32, child: u32) -> Vec<u8> {
+    let (master, slave) = devices_for(ev.code);
     let (ox, oy) = window_abs_origin(server, window);
     let root = server.root_window().id().get();
-    let e = encode_device_event(
-        evtype,
+    encode_device_event(
+        ev.code as u16,
         master,
         slave,
         ev.detail as u32,
@@ -289,11 +349,104 @@ pub fn deliver_device_event(server: &mut Server, ev: &InputEvent, window: u32, c
         ev.state,
         mods_info(server, ev.state),
         ev.code >= input::BUTTON_PRESS,
-    );
+    )
+}
+
+/// Deliver a device event through an active XI2 grab (Xorg's
+/// DeliverGrabbedEvent for XI2 grabs): with owner_events the event goes
+/// to the grabbing client as if ungrabbed, if it selected the event on
+/// the way to the root; otherwise it is reported relative to the grab
+/// window if the grab mask includes it.
+pub fn deliver_grabbed(server: &mut Server, grab: &ActiveGrab, ev: &InputEvent) -> bool {
+    let Some(xi) = &grab.xi2 else {
+        return false;
+    };
+    let chain = input::ancestry(server, ev.source);
+    if grab.owner_events {
+        let mut child = 0u32;
+        for &w in &chain {
+            if deliver_device_event(server, ev, w, child, Some(grab.client)).is_some() {
+                return true;
+            }
+            child = w;
+        }
+    }
+    if !xi.has(ev.code as u16) {
+        return false;
+    }
+    let window = grab.window.id().get();
+    let child = chain
+        .iter()
+        .position(|&w| w == window)
+        .and_then(|i| i.checked_sub(1).map(|i| chain[i]))
+        .unwrap_or(0);
+    let e = encode_for_window(server, ev, window, child);
+    queue_to(server, grab.client, e);
+    true
+}
+
+/// Encode an XIRawEvent. `delta` adds valuators 0/1 (relative motion).
+pub fn encode_raw_event(
+    evtype: u16,
+    deviceid: u16,
+    sourceid: u16,
+    detail: u32,
+    time: u32,
+    delta: Option<(i32, i32)>,
+) -> Vec<u8> {
+    let mut b = Buf::new();
+    b.u8(GENERIC_EVENT)
+        .u8(XI_MAJOR)
+        .u16(0)
+        .u32(0)
+        .u16(evtype)
+        .u16(deviceid)
+        .u32(time)
+        .u32(detail)
+        .u16(sourceid)
+        .u16(delta.is_some() as u16) // valuators_len
+        .u32(0) // flags
+        .u32(0);
+    if let Some((dx, dy)) = delta {
+        b.u32(0x3);
+        // valuator values, then the raw (unaccelerated) values: FP3232
+        for _ in 0..2 {
+            b.i32(dx).u32(0).i32(dy).u32(0);
+        }
+    }
+    b.finish_generic_event()
+}
+
+/// Deliver the XI2 raw event of a device event to the clients that
+/// selected it on the root window. Called before the event updates the
+/// pointer position (motion deltas are relative to the previous position).
+pub fn deliver_raw(server: &mut Server, ev: &DeviceInput) {
+    if !server.ext.xi.has_selections()
+        || !(input::KEY_PRESS..=input::MOTION_NOTIFY).contains(&ev.code)
+    {
+        return;
+    }
+    let evtype = XI_RAW_KEY_PRESS + (ev.code - input::KEY_PRESS) as u16;
+    let (master, slave) = devices_for(ev.code);
+    let root = server.root_window().id().get();
+    let clients = server.ext.xi.selecting(root, evtype, master);
+    if clients.is_empty() {
+        return;
+    }
+    let delta = if evtype == XI_RAW_MOTION {
+        let (px, py) = input::pointer_pos(server);
+        let (dx, dy) = (ev.root_x as i32 - px, ev.root_y as i32 - py);
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        Some((dx, dy))
+    } else {
+        None
+    };
+    let e = encode_raw_event(evtype, master, slave, ev.detail as u32, ev.time, delta);
     for c in clients {
         queue_to(server, c, e.clone());
     }
-    true
 }
 
 fn deliver_enter_focus(
@@ -334,40 +487,24 @@ fn deliver_enter_focus(
 }
 
 /// Hook for input coming from the backend, run after the core dispatch
-/// processed the event (pointer position, pointer window and focus are
-/// current): keeps XKB state in sync and delivers XI2 events.
+/// processed the event: delivers XI2 enter/leave and focus events. Key,
+/// button and motion events are delivered by the core input path.
 pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
-    let (code, detail, state, time) = match *event {
-        BackendEvent::KeyPress {
-            keycode,
-            state,
-            time,
-            ..
-        } => (input::KEY_PRESS, keycode, state, time),
-        BackendEvent::KeyRelease {
-            keycode,
-            state,
-            time,
-            ..
-        } => (input::KEY_RELEASE, keycode, state, time),
-        BackendEvent::ButtonPress {
-            button,
-            state,
-            time,
-            ..
-        } => (input::BUTTON_PRESS, button, state, time),
-        BackendEvent::ButtonRelease {
-            button,
-            state,
-            time,
-            ..
-        } => (input::BUTTON_RELEASE, button, state, time),
-        BackendEvent::MotionNotify { state, time, .. } => (input::MOTION_NOTIFY, 0, state, time),
+    match *event {
         BackendEvent::EnterNotify { window, .. }
         | BackendEvent::LeaveNotify { window, .. }
         | BackendEvent::FocusIn { window }
         | BackendEvent::FocusOut { window } => {
             if !server.ext.xi.has_selections() {
+                return;
+            }
+            let crossing = matches!(
+                event,
+                BackendEvent::EnterNotify { .. } | BackendEvent::LeaveNotify { .. }
+            );
+            // Like the core path: crossing events of a frozen pointer are
+            // dropped (the queued motion updates the pointer window later)
+            if crossing && server.device_frozen(InputDevice::Pointer) {
                 return;
             }
             let Some(top) = server.backend_to_x11.get(&window).map(|w| w.id().get()) else {
@@ -382,40 +519,120 @@ pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
                 _ => XI_FOCUS_OUT,
             };
             deliver_enter_focus(server, evtype, top, pos, state);
-            return;
         }
-        _ => return,
-    };
-    let is_key = code == input::KEY_PRESS || code == input::KEY_RELEASE;
-    super::xkb::sync_core_state(server, state);
-    if is_key {
-        super::xkb::key_transition(server, detail, code == input::KEY_PRESS, code);
+        _ => {}
     }
-    if !server.ext.xi.has_selections() {
-        return;
-    }
-    let (root_x, root_y) = input::pointer_pos(server);
-    let (source, stop_at) = if is_key {
-        match input::key_source(server) {
-            Some(s) => s,
-            None => return,
+}
+
+/// Core device of an XI2 device id (None for unknown devices)
+fn core_device(dev: u16) -> Option<InputDevice> {
+    device(dev).map(|d| {
+        if is_pointer(d) {
+            InputDevice::Pointer
+        } else {
+            InputDevice::Keyboard
         }
+    })
+}
+
+/// Mask bytes of an XI2 request (`len` in 4-byte units at `off`)
+fn mask_at(data: &[u8], off: usize, len: usize) -> Option<Vec<u8>> {
+    data.get(off..off + len * 4).map(|m| m.to_vec())
+}
+
+/// XI2 modifiers value -> core modifier mask (XIAnyModifier -> AnyModifier)
+fn core_modifiers(m: u32) -> u16 {
+    if m & (1 << 31) != 0 {
+        ANY_MODIFIER
     } else {
-        (server.last_pointer_window.id().get(), None)
+        (m & 0xff) as u16
+    }
+}
+
+/// XIPassiveGrabDevice body: register one passive grab per modifier set.
+/// Returns the reply or an error.
+fn passive_grab(server: &mut Server, client: u32, data: &[u8], seq: u16, minor: u8) -> Vec<u8> {
+    let bad = |code: u8, val: u32| error(code, seq, val, minor as u16, XI_MAJOR);
+    let (window, cursor, detail) = (r32(data, 4), r32(data, 8), r32(data, 12));
+    let (dev, num_mods, mask_len) = (r16(data, 16), r16(data, 18) as usize, r16(data, 20));
+    let (grab_type, grab_mode, paired_mode, owner_events) =
+        (r8(data, 22), r8(data, 23), r8(data, 24), r8(data, 25) != 0);
+    let Some(core_dev) = core_device(dev) else {
+        return error(XI_ERROR_BASE, seq, dev as u32, minor as u16, XI_MAJOR);
     };
-    input::deliver_xi2(
-        server,
-        InputEvent {
-            code,
-            detail,
-            time,
-            root_x,
-            root_y,
-            state,
-            source,
-            stop_at,
-        },
-    );
+    if window_geometry(server, window).is_none() {
+        return bad(err::BAD_WINDOW, window);
+    }
+    let Some(mask) = mask_at(data, 28, mask_len as usize) else {
+        return bad(err::BAD_LENGTH, 0);
+    };
+    let mods_off = 28 + mask_len as usize * 4;
+    let Some(mods) = data.get(mods_off..mods_off + num_mods * 4) else {
+        return bad(err::BAD_LENGTH, 0);
+    };
+    let mods: Vec<u32> = (0..num_mods).map(|i| r32(mods, i * 4)).collect();
+    if grab_mode > 1 || paired_mode > 1 {
+        return bad(err::BAD_VALUE, grab_mode.max(paired_mode) as u32);
+    }
+    // XIGrabtypeButton (0) on a pointer, XIGrabtypeKeycode (1) on a keyboard
+    let key = match (grab_type, core_dev) {
+        (0, InputDevice::Pointer) => false,
+        (1, InputDevice::Keyboard) => true,
+        (0 | 1, _) => return bad(err::BAD_MATCH, dev as u32),
+        _ => {
+            // Enter / FocusIn / touch / gesture grabs are not supported:
+            // report every modifier set as not grabbed
+            let mut b = Buf::reply(0, seq);
+            b.u16(mods.len() as u16).zeros(22);
+            for m in mods {
+                b.u32(m).u8(1).zeros(3);
+            }
+            return b.finish_reply();
+        }
+    };
+    if detail > 255 || (key && detail != 0 && detail < 8) {
+        return bad(err::BAD_VALUE, detail);
+    }
+    let (pointer_mode, keyboard_mode) = if key {
+        (paired_mode, grab_mode)
+    } else {
+        (grab_mode, paired_mode)
+    };
+    let mut failed = Vec::new();
+    for m in mods {
+        let grab = PassiveGrab {
+            client,
+            window: Window::new(window),
+            detail: detail as u8,
+            modifiers: core_modifiers(m),
+            owner_events,
+            event_mask: 0,
+            pointer_mode,
+            keyboard_mode,
+            confine_to: Window::NONE,
+            cursor,
+            xi2: Some(Xi2GrabMask {
+                deviceid: dev,
+                mask: mask.clone(),
+            }),
+        };
+        let res = if key {
+            server.grab_key(grab)
+        } else {
+            server.grab_button(grab)
+        };
+        match res {
+            Ok(()) => {}
+            Err(err::BAD_WINDOW) => return bad(err::BAD_WINDOW, window),
+            Err(_) => failed.push(m), // conflicting grab: AlreadyGrabbed
+        }
+    }
+    let mut b = Buf::reply(0, seq);
+    b.u16(failed.len() as u16).zeros(22);
+    for m in failed {
+        b.u32(m).u8(1).zeros(3);
+    }
+    b.finish_reply()
 }
 
 // ---------------------------------------------------------------------------
@@ -672,6 +889,12 @@ pub fn handle(
                 if dev > ALL_MASTER_DEVICES && device(dev).is_none() {
                     return out.extend(bad_device(dev as u32));
                 }
+                // Raw events (13..=17) can only be selected on the root window
+                let raw = mask.get(1).is_some_and(|b| b & 0xe0 != 0)
+                    || mask.get(2).is_some_and(|b| b & 0x03 != 0);
+                if raw && window != server.root_window().id().get() {
+                    return out.extend(bad(err::BAD_VALUE, window));
+                }
                 parsed.push((dev, mask.to_vec()));
                 off += 4 + len;
             }
@@ -719,12 +942,99 @@ pub fn handle(
             out.extend(b.finish_reply());
         }
         51 => {
-            // XIGrabDevice: report GrabSuccess
-            out.extend(Buf::reply(0, seq).finish_reply());
+            // XIGrabDevice: window, time, cursor, deviceid, mode,
+            // paired_device_mode, owner_events, pad, mask_len, mask
+            let (window, time, cursor) = (r32(data, 0), r32(data, 4), r32(data, 8));
+            let dev = r16(data, 12);
+            let (mode, paired_mode, owner_events) = (r8(data, 14), r8(data, 15), r8(data, 16) != 0);
+            let Some(core_dev) = core_device(dev) else {
+                return out.extend(bad_device(dev as u32));
+            };
+            if window_geometry(server, window).is_none() {
+                return out.extend(bad(err::BAD_WINDOW, window));
+            }
+            if mode > 1 || paired_mode > 1 {
+                return out.extend(bad(err::BAD_VALUE, mode.max(paired_mode) as u32));
+            }
+            let Some(mask) = mask_at(data, 20, r16(data, 18) as usize) else {
+                return out.extend(bad(err::BAD_LENGTH, 0));
+            };
+            let grab = ActiveGrab {
+                client,
+                window: Window::new(window),
+                owner_events,
+                event_mask: 0,
+                confine_to: Window::NONE,
+                cursor,
+                time,
+                kind: GrabKind::Active,
+                detail: 0,
+                xi2: Some(Xi2GrabMask {
+                    deviceid: dev,
+                    mask,
+                }),
+            };
+            let status = server.try_active_grab(core_dev, grab, mode, paired_mode);
+            let mut b = Buf::reply(0, seq);
+            b.u8(status);
+            out.extend(b.finish_reply());
         }
-        54 => {
-            // XIPassiveGrabDevice: no failed modifiers
-            out.extend(Buf::reply(0, seq).finish_reply());
+        52 => {
+            // XIUngrabDevice: time, deviceid
+            let (time, dev) = (r32(data, 0), r16(data, 4));
+            match core_device(dev) {
+                Some(d) => server.ungrab_device(d, client, time),
+                None => out.extend(bad_device(dev as u32)),
+            }
+        }
+        53 => {
+            // XIAllowEvents: time, deviceid, event_mode
+            let (time, dev, mode) = (r32(data, 0), r16(data, 4), r8(data, 6));
+            let Some(d) = core_device(dev) else {
+                return out.extend(bad_device(dev as u32));
+            };
+            // XIAsyncDevice, XISyncDevice, XIReplayDevice, XIAsyncPairedDevice,
+            // XIAsyncPair, XISyncPair -> core AllowEvents modes
+            let pointer = d == InputDevice::Pointer;
+            let core_mode = match (mode, pointer) {
+                (0, true) | (3, false) => 0, // AsyncPointer
+                (1, true) => 1,              // SyncPointer
+                (2, true) => 2,              // ReplayPointer
+                (0, false) | (3, true) => 3, // AsyncKeyboard
+                (1, false) => 4,             // SyncKeyboard
+                (2, false) => 5,             // ReplayKeyboard
+                (4, _) => 6,                 // AsyncBoth
+                (5, _) => 7,                 // SyncBoth
+                (6 | 7, _) => return,        // touch accept/reject: no touch
+                _ => return out.extend(bad(err::BAD_VALUE, mode as u32)),
+            };
+            server.allow_events(client, core_mode, time);
+        }
+        54 => out.extend(passive_grab(server, client, data, seq, minor)),
+        55 => {
+            // XIPassiveUngrabDevice: grab_window, detail, deviceid,
+            // num_modifiers, grab_type, pad, modifiers
+            let (window, detail, dev) = (r32(data, 0), r32(data, 4), r16(data, 8));
+            let (num_mods, grab_type) = (r16(data, 10) as usize, r8(data, 12));
+            if core_device(dev).is_none() {
+                return out.extend(bad_device(dev as u32));
+            }
+            if window_geometry(server, window).is_none() {
+                return out.extend(bad(err::BAD_WINDOW, window));
+            }
+            if grab_type > 1 || detail > 255 {
+                return; // unsupported grab types were never registered
+            }
+            for i in 0..num_mods {
+                let m = core_modifiers(r32(data, 16 + i * 4));
+                server.xi2_passive_ungrab(
+                    grab_type == 1,
+                    client,
+                    Window::new(window),
+                    detail as u8,
+                    m,
+                );
+            }
         }
         56 => out.extend(Buf::reply(0, seq).finish_reply()), // XIListProperties
         59 => out.extend(Buf::reply(0, seq).finish_reply()), // XIGetProperty: None
@@ -753,7 +1063,11 @@ pub fn handle(
             }
             out.extend(b.finish_reply());
         }
-        42 | 43 | 52 | 53 | 55 | 57 | 58 | 61 => {}
+        43 => {
+            // XIChangeHierarchy: the device hierarchy is fixed
+            out.extend(bad(err::BAD_IMPLEMENTATION, 0));
+        }
+        42 | 57 | 58 | 61 => {}
         _ => out.extend(bad(err::BAD_REQUEST, 0)),
     }
 }

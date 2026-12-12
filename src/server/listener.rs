@@ -3614,6 +3614,7 @@ fn handle_grab_button<S: Write>(
         keyboard_mode: data[7],
         confine_to: crate::protocol::Window::new(rd_u32(data, 8)),
         cursor: rd_u32(data, 12),
+        xi2: None,
     };
     log::debug!("GrabButton: {:?}", grab);
     let window_id = grab.window.id().get();
@@ -3757,6 +3758,7 @@ fn handle_grab_key<S: Write>(
         keyboard_mode: data[8],
         confine_to: crate::protocol::Window::NONE,
         cursor: 0,
+        xi2: None,
     };
     log::debug!("GrabKey: {:?}", grab);
     let window_id = grab.window.id().get();
