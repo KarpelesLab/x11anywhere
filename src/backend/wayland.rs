@@ -5,7 +5,8 @@
 //! Wayland has no drawing API, so every window and pixmap is backed by a
 //! software framebuffer ([`Canvas`]) and all drawing is done by the software
 //! rasterizer in [`super::softraster`]. Top-level X11 windows (children of the
-//! root) become `xdg_toplevel` surfaces; child windows are composited into
+//! root) become `xdg_toplevel` surfaces (override-redirect ones `xdg_popup`s of
+//! the focused surface); child windows are composited into
 //! their top-level ancestor's buffer when the frame is presented.
 //!
 //! Presentation is throttled with `wl_surface.frame` callbacks: drawing only
@@ -33,7 +34,9 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_cursor::CursorTheme;
-use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+use wayland_protocols::xdg::shell::client::{
+    xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+};
 
 /// Visual ID reported for the (single) TrueColor visual.
 const VISUAL_ID: u32 = 0x21;
@@ -49,21 +52,43 @@ const BUTTON1_MASK: u16 = 0x100;
 
 static SHM_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// xdg-shell role of a mapped top-level X11 window.
+enum ShellRole {
+    Toplevel(xdg_toplevel::XdgToplevel),
+    /// Override-redirect window shown as a popup of another shell surface.
+    Popup {
+        popup: xdg_popup::XdgPopup,
+        parent: usize,
+    },
+}
+
 /// Wayland objects backing a mapped top-level window.
-struct Toplevel {
+struct ShellSurface {
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
-    xdg_toplevel: xdg_toplevel::XdgToplevel,
+    role: ShellRole,
     configured: bool,
     pending_size: Option<(i32, i32)>,
     frame_pending: Option<Instant>,
     buffers: Vec<ShmBuffer>,
 }
 
-impl Drop for Toplevel {
+impl ShellSurface {
+    fn popup_parent(&self) -> Option<usize> {
+        match self.role {
+            ShellRole::Popup { parent, .. } => Some(parent),
+            ShellRole::Toplevel(_) => None,
+        }
+    }
+}
+
+impl Drop for ShellSurface {
     fn drop(&mut self) {
         self.buffers.clear();
-        self.xdg_toplevel.destroy();
+        match &self.role {
+            ShellRole::Toplevel(t) => t.destroy(),
+            ShellRole::Popup { popup, .. } => popup.destroy(),
+        }
         self.xdg_surface.destroy();
         self.surface.destroy();
     }
@@ -111,7 +136,9 @@ struct Win {
     input_only: bool,
     title: String,
     cursor: BackendCursor,
-    toplevel: Option<Toplevel>,
+    /// Override-redirect (menus, tooltips): mapped as an xdg_popup.
+    override_redirect: bool,
+    shell: Option<ShellSurface>,
 }
 
 /// Image of an X11 cursor.
@@ -182,6 +209,9 @@ pub struct WlState {
     screen_size: Option<(i32, i32)>,
     screen_mm: Option<(i32, i32)>,
 
+    /// Most recently mapped xdg_toplevel (fallback popup parent).
+    active_toplevel: Option<usize>,
+
     // Pointer state
     pointer_toplevel: Option<usize>,
     pointer_pos: (f64, f64),
@@ -235,6 +265,7 @@ impl WlState {
             dirty: HashSet::new(),
             screen_size: None,
             screen_mm: None,
+            active_toplevel: None,
             pointer_toplevel: None,
             pointer_pos: (0.0, 0.0),
             pointer_win: None,
@@ -316,7 +347,7 @@ impl WlState {
             match self.windows.get(&id) {
                 Some(w) if w.mapped => match w.parent {
                     Some(p) if self.windows.contains_key(&p) => id = p,
-                    _ => return w.toplevel.is_some(),
+                    _ => return w.shell.is_some(),
                 },
                 _ => return false,
             }
@@ -686,7 +717,7 @@ impl WlState {
         let dirty: Vec<usize> = self.dirty.iter().copied().collect();
         for id in dirty {
             match self.windows.get(&id) {
-                Some(w) if w.mapped && w.toplevel.is_some() => {}
+                Some(w) if w.mapped && w.shell.is_some() => {}
                 _ => {
                     // Not visible: it will be redrawn when mapped.
                     self.dirty.remove(&id);
@@ -705,7 +736,7 @@ impl WlState {
             return true;
         };
         {
-            let Some(tl) = self.windows.get(&id).and_then(|w| w.toplevel.as_ref()) else {
+            let Some(tl) = self.windows.get(&id).and_then(|w| w.shell.as_ref()) else {
                 return true;
             };
             if !tl.configured {
@@ -721,7 +752,7 @@ impl WlState {
             return true;
         };
         let compositor_version = self.compositor_version;
-        let Some(tl) = self.windows.get_mut(&id).and_then(|w| w.toplevel.as_mut()) else {
+        let Some(tl) = self.windows.get_mut(&id).and_then(|w| w.shell.as_mut()) else {
             return true;
         };
         tl.buffers.retain(|b| b.width == w && b.height == h);
@@ -774,7 +805,7 @@ impl WlState {
             return Err("Wayland backend not initialized".into());
         };
         let win = self.windows.get_mut(&id).ok_or("Window not found")?;
-        if win.toplevel.is_some() {
+        if win.shell.is_some() {
             return Ok(());
         }
         let surface = compositor.create_surface(&qh, id);
@@ -785,16 +816,123 @@ impl WlState {
             xdg_toplevel.set_title(win.title.clone());
         }
         surface.commit();
-        win.toplevel = Some(Toplevel {
+        win.shell = Some(ShellSurface {
             surface,
             xdg_surface,
-            xdg_toplevel,
+            role: ShellRole::Toplevel(xdg_toplevel),
             configured: false,
             pending_size: None,
             frame_pending: None,
             buffers: Vec::new(),
         });
         Ok(())
+    }
+
+    /// Shell surface a new popup should be attached to: the surface under
+    /// the pointer, else the keyboard focus, else the last mapped toplevel.
+    fn popup_parent_for(&self, id: usize) -> Option<usize> {
+        [self.pointer_toplevel, self.kbd_focus, self.active_toplevel]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != id && self.windows.get(&c).is_some_and(|w| w.shell.is_some()))
+    }
+
+    /// Popup placement relative to the parent surface:
+    /// `(x, y, anchor_x, anchor_y)` where the anchor point is clamped inside
+    /// the parent and the remainder is applied as positioner offset.
+    fn popup_position(&self, id: usize, parent: usize) -> Option<(i32, i32, i32, i32)> {
+        let w = self.windows.get(&id)?;
+        let p = self.windows.get(&parent)?;
+        // Both are top-level X windows: their x/y are root coordinates.
+        let x = (w.x + w.border_width) - (p.x + p.border_width);
+        let y = (w.y + w.border_width) - (p.y + p.border_width);
+        let ax = x.clamp(0, p.canvas.width() - 1);
+        let ay = y.clamp(0, p.canvas.height() - 1);
+        Some((x, y, ax, ay))
+    }
+
+    /// Map an override-redirect top-level window as an xdg_popup of `parent`.
+    fn create_popup(&mut self, id: usize, parent: usize) -> BackendResult<()> {
+        let (Some(compositor), Some(wm_base), Some(qh)) = (
+            self.compositor.clone(),
+            self.wm_base.clone(),
+            self.qh.clone(),
+        ) else {
+            return Err("Wayland backend not initialized".into());
+        };
+        let (x, y, ax, ay) = self
+            .popup_position(id, parent)
+            .ok_or("Popup window or parent not found")?;
+        let parent_xdg = self
+            .windows
+            .get(&parent)
+            .and_then(|p| p.shell.as_ref())
+            .map(|s| s.xdg_surface.clone())
+            .ok_or("Popup parent has no surface")?;
+        let win = self.windows.get_mut(&id).ok_or("Window not found")?;
+        if win.shell.is_some() {
+            return Ok(());
+        }
+        let positioner = wm_base.create_positioner(&qh, ());
+        positioner.set_size(win.canvas.width(), win.canvas.height());
+        positioner.set_anchor_rect(ax, ay, 1, 1);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        positioner.set_offset(x - ax, y - ay);
+        positioner.set_constraint_adjustment(
+            xdg_positioner::ConstraintAdjustment::SlideX
+                | xdg_positioner::ConstraintAdjustment::SlideY,
+        );
+        let surface = compositor.create_surface(&qh, id);
+        let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, id);
+        let popup = xdg_surface.get_popup(Some(&parent_xdg), &positioner, &qh, id);
+        positioner.destroy();
+        surface.commit();
+        win.shell = Some(ShellSurface {
+            surface,
+            xdg_surface,
+            role: ShellRole::Popup { popup, parent },
+            configured: false,
+            pending_size: None,
+            frame_pending: None,
+            buffers: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Give a mapped top-level window its shell surface: an xdg_popup for
+    /// override-redirect windows (when there is a surface to attach it
+    /// to), an xdg_toplevel otherwise.
+    fn create_shell(&mut self, id: usize) -> BackendResult<()> {
+        let override_redirect = self.windows.get(&id).is_some_and(|w| w.override_redirect);
+        if override_redirect {
+            if let Some(parent) = self.popup_parent_for(id) {
+                return self.create_popup(id, parent);
+            }
+        }
+        self.create_toplevel(id)?;
+        self.active_toplevel = Some(id);
+        Ok(())
+    }
+
+    /// Destroy the shell surface of a window, and first (topmost first)
+    /// those of the popups attached to it.
+    fn drop_shell(&mut self, id: usize) {
+        let popups: Vec<usize> = self
+            .windows
+            .iter()
+            .filter(|(_, w)| w.shell.as_ref().and_then(|s| s.popup_parent()) == Some(id))
+            .map(|(&k, _)| k)
+            .collect();
+        for p in popups {
+            self.drop_shell(p);
+        }
+        if let Some(w) = self.windows.get_mut(&id) {
+            w.shell = None;
+        }
+        if self.active_toplevel == Some(id) {
+            self.active_toplevel = None;
+        }
     }
 
     /// Forget input state referring to windows in the subtree of `id`.
@@ -1246,7 +1384,7 @@ impl Dispatch<wl_callback::WlCallback, usize> for WlState {
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.toplevel.as_mut()) {
+            if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.shell.as_mut()) {
                 tl.frame_pending = None;
             }
         }
@@ -1285,7 +1423,7 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for WlState {
         let Some(win) = state.windows.get_mut(&id) else {
             return;
         };
-        let Some(tl) = win.toplevel.as_mut() else {
+        let Some(tl) = win.shell.as_mut() else {
             return;
         };
         if tl.xdg_surface != *xdg_surface {
@@ -1330,7 +1468,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for WlState {
     ) {
         match event {
             xdg_toplevel::Event::Configure { width, height, .. } => {
-                if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.toplevel.as_mut()) {
+                if let Some(tl) = state.windows.get_mut(id).and_then(|w| w.shell.as_mut()) {
                     tl.pending_size = Some((width, height));
                 }
             }
@@ -1340,6 +1478,35 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for WlState {
                 });
             }
             _ => {}
+        }
+    }
+}
+
+delegate_noop!(WlState: ignore xdg_positioner::XdgPositioner);
+
+impl Dispatch<xdg_popup::XdgPopup, usize> for WlState {
+    fn event(
+        state: &mut Self,
+        popup: &xdg_popup::XdgPopup,
+        event: xdg_popup::Event,
+        id: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        // The compositor dismissed the popup: the X11 window stays mapped
+        // but has no surface until it is mapped again.
+        if let xdg_popup::Event::PopupDone = event {
+            let ours = state
+                .windows
+                .get(id)
+                .and_then(|w| w.shell.as_ref())
+                .is_some_and(
+                    |s| matches!(&s.role, ShellRole::Popup { popup: p, .. } if p == popup),
+                );
+            if ours {
+                state.forget_input_subtree(*id);
+                state.drop_shell(*id);
+            }
         }
     }
 }
@@ -1437,7 +1604,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
                 let is_ours = state
                     .windows
                     .get(&id)
-                    .and_then(|w| w.toplevel.as_ref())
+                    .and_then(|w| w.shell.as_ref())
                     .is_some_and(|tl| tl.surface == surface);
                 if !is_ours {
                     return;
@@ -1810,7 +1977,8 @@ impl Backend for WaylandBackend {
                 input_only,
                 title: String::new(),
                 cursor: BackendCursor::NONE,
-                toplevel: None,
+                override_redirect: params.override_redirect,
+                shell: None,
             },
         );
         if let Some(p) = parent {
@@ -1827,6 +1995,8 @@ impl Backend for WaylandBackend {
             return Ok(());
         }
         self.state.forget_input_subtree(id);
+        // Popups attached to this window must go before its surface.
+        self.state.drop_shell(id);
         let parent = self.state.windows.get(&id).and_then(|w| w.parent);
         if let Some(p) = parent {
             self.state.mark_dirty(p);
@@ -1851,7 +2021,7 @@ impl Backend for WaylandBackend {
         let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
         win.mapped = true;
         if win.parent.is_none() {
-            self.state.create_toplevel(id)?;
+            self.state.create_shell(id)?;
         }
         self.state.mark_dirty(id);
         self.state.update_pointer_window();
@@ -1864,9 +2034,8 @@ impl Backend for WaylandBackend {
             return Ok(());
         }
         self.state.forget_input_subtree(id);
-        let win = self.state.windows.get_mut(&id).unwrap();
-        win.mapped = false;
-        win.toplevel = None;
+        self.state.drop_shell(id);
+        self.state.windows.get_mut(&id).unwrap().mapped = false;
         self.state.mark_dirty(id);
         self.state.update_pointer_window();
         Ok(())
@@ -1879,6 +2048,7 @@ impl Backend for WaylandBackend {
     ) -> BackendResult<()> {
         let id = window.0;
         let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        let old_geometry = (win.x, win.y, win.canvas.width(), win.canvas.height());
         if let Some(x) = config.x {
             win.x = x as i32;
         }
@@ -1894,6 +2064,25 @@ impl Backend for WaylandBackend {
             if (w as i32, h as i32) != (win.canvas.width(), win.canvas.height()) {
                 let fill = if win.input_only { None } else { win.background };
                 win.canvas = win.canvas.resized(w, h, fill);
+            }
+        }
+        // Popups are placed by the positioner: re-create a moved or resized
+        // popup at its new geometry (xdg_popup.reposition needs xdg-shell v3).
+        let win = &self.state.windows[&id];
+        let new_geometry = (win.x, win.y, win.canvas.width(), win.canvas.height());
+        if let Some(parent) = win.shell.as_ref().and_then(|s| s.popup_parent()) {
+            if new_geometry != old_geometry {
+                self.state.drop_shell(id);
+                if self
+                    .state
+                    .windows
+                    .get(&parent)
+                    .is_some_and(|p| p.shell.is_some())
+                {
+                    self.state.create_popup(id, parent)?;
+                } else {
+                    self.state.create_shell(id)?;
+                }
             }
         }
         match config.stack_mode {
@@ -1923,8 +2112,8 @@ impl Backend for WaylandBackend {
             .get_mut(&window.0)
             .ok_or("Window not found")?;
         win.title = title.to_string();
-        if let Some(tl) = &win.toplevel {
-            tl.xdg_toplevel.set_title(title.to_string());
+        if let Some(ShellRole::Toplevel(t)) = win.shell.as_ref().map(|s| &s.role) {
+            t.set_title(title.to_string());
         }
         Ok(())
     }
@@ -2364,6 +2553,7 @@ mod tests {
                 class: WindowClass::InputOutput,
                 background_pixel: Some(0xffffff),
                 event_mask: 0,
+                override_redirect: false,
             })
             .unwrap();
         let child = b
@@ -2377,6 +2567,7 @@ mod tests {
                 class: WindowClass::InputOutput,
                 background_pixel: Some(0xff0000),
                 event_mask: 0,
+                override_redirect: false,
             })
             .unwrap();
         (b, top, child)
@@ -2457,6 +2648,7 @@ mod tests {
                 class: WindowClass::InputOutput,
                 background_pixel: None,
                 event_mask: 0,
+                override_redirect: false,
             })
             .unwrap();
         assert_eq!(b.state.windows[&top.0].children, vec![child.0, second.0]);
@@ -2591,5 +2783,49 @@ mod tests {
         assert_eq!(b.state.effective_cursor(top.0), Some(cursor.0));
         b.set_window_cursor(top, BackendCursor::NONE).unwrap();
         assert!(!b.state.cursors.contains_key(&cursor.0));
+    }
+
+    #[test]
+    fn popup_position_relative_to_parent() {
+        let (mut b, top, _) = backend_with_windows();
+        let params = |x, y| WindowParams {
+            parent: None,
+            x,
+            y,
+            width: 20,
+            height: 10,
+            border_width: 1,
+            class: WindowClass::InputOutput,
+            background_pixel: None,
+            event_mask: 0,
+            override_redirect: true,
+        };
+        b.configure_window(
+            top,
+            WindowConfig {
+                x: Some(100),
+                y: Some(50),
+                width: None,
+                height: None,
+                border_width: None,
+                stack_mode: None,
+            },
+        )
+        .unwrap();
+        let menu = b.create_window(params(130, 90)).unwrap();
+        assert!(b.state.windows[&menu.0].override_redirect);
+        // Content origin (131, 91) relative to the parent's content (100, 50)
+        assert_eq!(
+            b.state.popup_position(menu.0, top.0),
+            Some((31, 41, 31, 41))
+        );
+        // Outside the parent: anchor clamped inside, rest as offset
+        let far = b.create_window(params(300, 10)).unwrap();
+        assert_eq!(
+            b.state.popup_position(far.0, top.0),
+            Some((201, -39, 99, 0))
+        );
+        // Without any mapped surface there is no popup parent
+        assert_eq!(b.state.popup_parent_for(menu.0), None);
     }
 }

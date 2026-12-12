@@ -639,6 +639,9 @@ pub struct WindowParams {
     pub class: WindowClass,
     pub background_pixel: Option<u32>,
     pub event_mask: u32,
+    /// Override-redirect window (menus, tooltips): not managed by the
+    /// window manager. Backends may map such windows as popups.
+    pub override_redirect: bool,
 }
 
 /// Window configuration

@@ -1033,6 +1033,7 @@ impl Server {
             class,
             background_pixel: attrs.background_pixel,
             event_mask,
+            override_redirect: attrs.override_redirect.unwrap_or(false),
         };
 
         let backend_window = self.backend.create_window(params)?;
