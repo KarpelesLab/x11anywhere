@@ -1,10 +1,17 @@
-//! MIT-SHM extension (version 1.1) using System V shared memory.
+//! MIT-SHM extension (version 1.2).
 //!
-//! Segments are attached with `shmat` (read-only when requested) and image
-//! data is copied between the segment and the backend for PutImage,
-//! GetImage and CreatePixmap. Shared pixmaps are not advertised because the
-//! backend owns pixmap storage: ShmCreatePixmap initializes the pixmap from
-//! the segment contents at creation time. Unavailable on non-Unix systems.
+//! Segments are System V shared memory attached with `shmat` (Attach) or
+//! file descriptors passed over the Unix socket and mapped with `mmap`
+//! (AttachFd, CreateSegment). Image data is copied between the segment and
+//! the backend for PutImage and GetImage.
+//!
+//! Shared pixmaps (ShmCreatePixmap) are supported although the backend owns
+//! pixmap storage: the server keeps the pixmap and its segment in sync.
+//! Before a request reads or draws with a shared pixmap, changed segment
+//! contents are uploaded to the backend pixmap; after a request draws into
+//! one, the pixmap is read back into the segment. A shadow copy of the last
+//! synchronized contents avoids redundant uploads. Unavailable on non-Unix
+//! systems.
 
 use super::damage;
 use super::region::Rect;
@@ -13,14 +20,30 @@ use super::{drawable_geometry, queue_to, SHM_ERROR_BASE, SHM_EVENT_BASE, SHM_MAJ
 use crate::protocol::GContext;
 use crate::server::Server;
 use std::collections::HashMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
 
-/// An attached segment. Detached (shmdt) when dropped.
+/// How a segment is mapped into the server
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mapping {
+    /// System V segment (shmat / shmdt)
+    SysV,
+    /// mmap of a passed file descriptor (munmap)
+    Mmap,
+}
+
+/// An attached segment. Unmapped when the last reference (the segment id
+/// or a shared pixmap using it) is dropped.
 #[derive(Debug)]
 pub struct Segment {
     addr: usize,
     pub size: usize,
     pub read_only: bool,
     pub client: u32,
+    mapping: Mapping,
 }
 
 impl Segment {
@@ -30,12 +53,23 @@ impl Segment {
             return None;
         }
         let mut v = vec![0u8; len];
-        // SAFETY: the range is within the attached mapping of `size` bytes;
-        // the segment stays attached while `self` is alive.
+        // SAFETY: the range is within the mapping of `size` bytes, which
+        // stays mapped while `self` is alive.
         unsafe {
             std::ptr::copy_nonoverlapping((self.addr + offset) as *const u8, v.as_mut_ptr(), len)
         };
         Some(v)
+    }
+
+    /// Does the segment hold exactly `data` at `offset`?
+    fn equals(&self, offset: usize, data: &[u8]) -> bool {
+        if offset.checked_add(data.len()).is_none_or(|e| e > self.size) {
+            return false;
+        }
+        // SAFETY: bounds checked above; the mapping outlives `self`.
+        let mem =
+            unsafe { std::slice::from_raw_parts((self.addr + offset) as *const u8, data.len()) };
+        mem == data
     }
 
     /// Copy `data` into the segment at `offset`.
@@ -57,27 +91,102 @@ impl Segment {
 
 impl Drop for Segment {
     fn drop(&mut self) {
-        sys::detach(self.addr);
+        match self.mapping {
+            Mapping::SysV => sys::detach(self.addr),
+            Mapping::Mmap => sys::unmap(self.addr, self.size),
+        }
+    }
+}
+
+/// A pixmap created with ShmCreatePixmap: its contents live in a segment
+#[derive(Debug)]
+pub struct ShmPixmap {
+    seg: Arc<Segment>,
+    offset: usize,
+    width: u16,
+    height: u16,
+    depth: u8,
+    client: u32,
+    /// Contents last exchanged between the segment and the backend pixmap
+    shadow: Vec<u8>,
+}
+
+impl ShmPixmap {
+    /// Size of the pixmap image (ZPixmap, 32-bit scanline pad)
+    fn len(&self) -> usize {
+        stride(self.width as usize, bits_per_pixel(self.depth)) * self.height as usize
     }
 }
 
 #[derive(Debug, Default)]
 pub struct ShmState {
-    segs: HashMap<u32, Segment>,
+    segs: HashMap<u32, Arc<Segment>>,
+    /// Shared pixmaps by pixmap id
+    pixmaps: HashMap<u32, ShmPixmap>,
+    /// Descriptors received from each client, oldest first
+    #[cfg(unix)]
+    received_fds: HashMap<u32, VecDeque<OwnedFd>>,
+    /// Descriptors to send to each client with its next reply
+    #[cfg(unix)]
+    outgoing_fds: HashMap<u32, Vec<OwnedFd>>,
 }
 
 impl ShmState {
     pub fn client_gone(&mut self, client: u32) {
         self.segs.retain(|_, s| s.client != client);
+        self.pixmaps.retain(|_, p| p.client != client);
+        #[cfg(unix)]
+        {
+            self.received_fds.remove(&client);
+            self.outgoing_fds.remove(&client);
+        }
     }
 
     pub fn segs_is_empty(&self) -> bool {
         self.segs.is_empty()
     }
+
+    /// Is `pixmap` a shared (segment-backed) pixmap?
+    pub fn is_shared_pixmap(&self, pixmap: u32) -> bool {
+        self.pixmaps.contains_key(&pixmap)
+    }
+
+    /// Last synchronized contents of a shared pixmap (tests, diagnostics)
+    pub fn shared_pixmap_shadow(&self, pixmap: u32) -> Option<&[u8]> {
+        self.pixmaps.get(&pixmap).map(|p| p.shadow.as_slice())
+    }
+
+    pub fn has_shared_pixmaps(&self) -> bool {
+        !self.pixmaps.is_empty()
+    }
+
+    /// A pixmap was freed
+    pub fn pixmap_freed(&mut self, pixmap: u32) {
+        self.pixmaps.remove(&pixmap);
+    }
+
+    /// Queue descriptors received from a client
+    #[cfg(unix)]
+    pub fn push_fds(&mut self, client: u32, fds: Vec<OwnedFd>) {
+        self.received_fds.entry(client).or_default().extend(fds);
+    }
+
+    /// Descriptors to send with the reply just produced for `client`
+    #[cfg(unix)]
+    pub fn take_outgoing_fds(&mut self, client: u32) -> Vec<OwnedFd> {
+        self.outgoing_fds.remove(&client).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    fn pop_fd(&mut self, client: u32) -> Option<OwnedFd> {
+        self.received_fds.get_mut(&client)?.pop_front()
+    }
 }
 
 #[cfg(unix)]
 mod sys {
+    use std::os::fd::{AsRawFd, OwnedFd};
+
     /// Attach a SysV segment. Returns (address, size) or an X error code.
     pub fn attach(shmid: u32, read_only: bool) -> Result<(usize, usize), u8> {
         // SAFETY: plain libc calls; `ds` is a valid out-parameter.
@@ -113,6 +222,85 @@ mod sys {
         }
     }
 
+    /// Map a passed descriptor (its whole size, shared). Returns
+    /// (address, size) or an X error code (Xorg's ShmAttachFd checks).
+    pub fn map_fd(fd: &OwnedFd, read_only: bool) -> Result<(usize, usize), u8> {
+        let size = std::fs::File::from(fd.try_clone().map_err(|_| super::err::BAD_MATCH)?)
+            .metadata()
+            .map(|m| m.len() as usize)
+            .map_err(|_| super::err::BAD_MATCH)?;
+        if size == 0 {
+            return Err(super::err::BAD_MATCH);
+        }
+        map(fd, size, read_only).ok_or(super::err::BAD_ACCESS)
+    }
+
+    fn map(fd: &OwnedFd, size: usize, read_only: bool) -> Option<(usize, usize)> {
+        let prot = if read_only {
+            libc::PROT_READ
+        } else {
+            libc::PROT_READ | libc::PROT_WRITE
+        };
+        // SAFETY: mapping a valid descriptor; the result is checked.
+        let addr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                size,
+                prot,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            )
+        };
+        (addr != libc::MAP_FAILED).then_some((addr as usize, size))
+    }
+
+    pub fn unmap(addr: usize, size: usize) {
+        // SAFETY: `addr`/`size` describe a mapping made by `map`, unmapped once.
+        unsafe {
+            libc::munmap(addr as *mut libc::c_void, size);
+        }
+    }
+
+    /// Create an anonymous shared memory file of `size` bytes and map it
+    /// read-write. Returns the descriptor and (address, size).
+    pub fn create_segment(size: usize) -> std::io::Result<(OwnedFd, usize)> {
+        let fd = anonymous_file()?;
+        std::fs::File::from(fd.try_clone()?).set_len(size as u64)?;
+        let (addr, _) = map(&fd, size, false).ok_or_else(std::io::Error::last_os_error)?;
+        Ok((fd, addr))
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn anonymous_file() -> std::io::Result<OwnedFd> {
+        use std::os::fd::FromRawFd;
+        // SAFETY: memfd_create with a static name; the result is checked.
+        let fd = unsafe { libc::memfd_create(c"x11anywhere-shm".as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: memfd_create returned a new descriptor we own.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    fn anonymous_file() -> std::io::Result<OwnedFd> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "x11anywhere-shm-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        std::fs::remove_file(&path)?;
+        Ok(file.into())
+    }
+
     pub fn ids() -> (u16, u16) {
         // SAFETY: trivial libc getters.
         unsafe { (libc::geteuid() as u16, libc::getegid() as u16) }
@@ -125,6 +313,7 @@ mod sys {
         Err(super::err::BAD_IMPLEMENTATION)
     }
     pub fn detach(_addr: usize) {}
+    pub fn unmap(_addr: usize, _size: usize) {}
     pub fn ids() -> (u16, u16) {
         (0, 0)
     }
@@ -132,9 +321,128 @@ mod sys {
 
 pub fn encode_query_version(seq: u16) -> Vec<u8> {
     let (uid, gid) = sys::ids();
-    let mut b = Buf::reply(0, seq); // sharedPixmaps = False
-    b.u16(1).u16(1).u16(uid).u16(gid).u8(0);
+    let mut b = Buf::reply(1, seq); // sharedPixmaps = True
+    b.u16(1).u16(2).u16(uid).u16(gid).u8(2); // version 1.2, ZPixmap
     b.finish_reply()
+}
+
+/// Upload the segment contents of a shared pixmap to the backend pixmap
+/// if they changed since the last synchronization.
+pub fn sync_in(server: &mut Server, pixmap: u32) {
+    let Some(&backend_id) = server.pixmaps.get(&pixmap) else {
+        return;
+    };
+    let Some(sp) = server.ext.shm.pixmaps.get(&pixmap) else {
+        return;
+    };
+    let len = sp.len();
+    if sp.shadow.len() == len && sp.seg.equals(sp.offset, &sp.shadow) {
+        return;
+    }
+    let Some(pixels) = sp.seg.read(sp.offset, len) else {
+        return;
+    };
+    let (w, h, depth) = (sp.width, sp.height, sp.depth);
+    let gc = crate::backend::BackendGC::default();
+    let target = crate::backend::BackendDrawable::Pixmap(backend_id);
+    if let Err(e) = server
+        .backend
+        .put_image(target, &gc, w, h, 0, 0, depth, 2, &pixels)
+    {
+        log::warn!("MIT-SHM: shared pixmap upload failed: {}", e);
+        return;
+    }
+    if let Some(sp) = server.ext.shm.pixmaps.get_mut(&pixmap) {
+        sp.shadow = pixels;
+    }
+}
+
+/// Read a shared pixmap back from the backend into its segment (after it
+/// was drawn to).
+pub fn sync_out(server: &mut Server, pixmap: u32) {
+    let Some(&backend_id) = server.pixmaps.get(&pixmap) else {
+        return;
+    };
+    let Some(sp) = server.ext.shm.pixmaps.get(&pixmap) else {
+        return;
+    };
+    let (w, h, len) = (sp.width, sp.height, sp.len());
+    let target = crate::backend::BackendDrawable::Pixmap(backend_id);
+    let pixels = match server.backend.get_image(target, 0, 0, w, h, u32::MAX, 2) {
+        Ok((_, _, pixels)) if pixels.len() == len => pixels,
+        Ok((_, _, pixels)) => {
+            log::warn!(
+                "MIT-SHM: shared pixmap read back {} bytes, expected {}",
+                pixels.len(),
+                len
+            );
+            return;
+        }
+        Err(e) => {
+            log::warn!("MIT-SHM: shared pixmap read back failed: {}", e);
+            return;
+        }
+    };
+    let sp = server.ext.shm.pixmaps.get_mut(&pixmap).unwrap();
+    if !sp.seg.read_only {
+        sp.seg.write(sp.offset, &pixels);
+    }
+    sp.shadow = pixels;
+}
+
+/// Before a core request: upload every shared pixmap it references (any
+/// aligned 32-bit word equal to a shared pixmap id, plus the tile,
+/// stipple and clip mask of the GC of drawing requests).
+pub fn before_core_request(server: &mut Server, opcode: u8, data: &[u8]) {
+    if server.ext.shm.pixmaps.is_empty() {
+        return;
+    }
+    let mut ids: Vec<u32> = data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| u32::from_le_bytes(*w))
+        .filter(|id| server.ext.shm.pixmaps.contains_key(id))
+        .collect();
+    let gc_offset = match opcode {
+        62 | 63 => Some(8),
+        60..=77 => Some(4),
+        _ => None,
+    };
+    if let Some(gc) = gc_offset.and_then(|o| server.gcs.get(&GContext::new(r32(data, o)))) {
+        let used: Vec<usize> = [gc.tile, gc.stipple, gc.clip_mask]
+            .into_iter()
+            .flatten()
+            .collect();
+        ids.extend(
+            server
+                .ext
+                .shm
+                .pixmaps
+                .keys()
+                .filter(|p| server.pixmaps.get(p).is_some_and(|b| used.contains(b))),
+        );
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        sync_in(server, id);
+    }
+}
+
+/// After a core request: write back a shared pixmap it drew into.
+pub fn after_core_request(server: &mut Server, opcode: u8, data: &[u8]) {
+    if server.ext.shm.pixmaps.is_empty() {
+        return;
+    }
+    let target = match opcode {
+        62 | 63 => r32(data, 4),
+        64..=72 | 74..=77 => r32(data, 0),
+        _ => return,
+    };
+    if server.ext.shm.pixmaps.contains_key(&target) {
+        sync_out(server, target);
+    }
 }
 
 pub fn encode_completion(drawable: u32, minor: u16, shmseg: u32, offset: u32) -> Vec<u8> {
@@ -224,20 +532,20 @@ pub fn handle(
             }
             match sys::attach(shmid, ro) {
                 Ok((addr, size)) => {
-                    server.ext.shm.segs.insert(
-                        id,
-                        Segment {
-                            addr,
-                            size,
-                            read_only: ro,
-                            client,
-                        },
-                    );
+                    let seg = Segment {
+                        addr,
+                        size,
+                        read_only: ro,
+                        client,
+                        mapping: Mapping::SysV,
+                    };
+                    server.ext.shm.segs.insert(id, Arc::new(seg));
                 }
                 Err(code) => out.extend(bad(code, shmid)),
             }
         }
         2 => {
+            // Detach: shared pixmaps keep their segment mapped until freed
             let id = r32(data, 0);
             if server.ext.shm.segs.remove(&id).is_none() {
                 out.extend(bad_seg(id));
@@ -245,43 +553,120 @@ pub fn handle(
         }
         3 => put_image(server, client, minor, seq, data, out),
         4 => get_image(server, minor, seq, data, out),
-        5 => {
-            // CreatePixmap: pid, drawable, width, height, depth, shmseg, offset
-            let (pid, drawable) = (r32(data, 0), r32(data, 4));
-            let (w, h, depth) = (r16(data, 8), r16(data, 10), r8(data, 12));
-            let (seg_id, offset) = (r32(data, 16), r32(data, 20) as usize);
-            if drawable_geometry(server, drawable).is_none() {
-                return out.extend(bad(err::BAD_DRAWABLE, drawable));
+        5 => create_pixmap(server, client, minor, seq, data, out),
+        #[cfg(unix)]
+        6 => {
+            // AttachFd: shmseg, readOnly + one passed descriptor
+            let (id, ro) = (r32(data, 0), r8(data, 4) != 0);
+            let fd = server.ext.shm.pop_fd(client);
+            if server.ext.shm.segs.contains_key(&id) {
+                return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
-            if w == 0 || h == 0 || depth == 0 || depth > 32 {
+            let Some(fd) = fd else {
+                return out.extend(bad(err::BAD_MATCH, id));
+            };
+            match sys::map_fd(&fd, ro) {
+                Ok((addr, size)) => {
+                    let seg = Segment {
+                        addr,
+                        size,
+                        read_only: ro,
+                        client,
+                        mapping: Mapping::Mmap,
+                    };
+                    server.ext.shm.segs.insert(id, Arc::new(seg));
+                }
+                Err(code) => out.extend(bad(code, id)),
+            }
+        }
+        #[cfg(unix)]
+        7 => {
+            // CreateSegment: shmseg, size, readOnly. The reply carries the
+            // descriptor of a new segment (sent by the listener).
+            let (id, size, ro) = (r32(data, 0), r32(data, 4) as usize, r8(data, 8) != 0);
+            if server.ext.shm.segs.contains_key(&id) {
+                return out.extend(bad(err::BAD_ID_CHOICE, id));
+            }
+            if size == 0 {
                 return out.extend(bad(err::BAD_VALUE, 0));
             }
-            let Some(seg) = server.ext.shm.segs.get(&seg_id) else {
-                return out.extend(bad_seg(seg_id));
-            };
-            let bpp = bits_per_pixel(depth);
-            let len = stride(w as usize, bpp) * h as usize;
-            let Some(pixels) = seg.read(offset, len) else {
-                return out.extend(bad(err::BAD_VALUE, offset as u32));
-            };
-            if let Err(e) = server.create_pixmap(pid, w, h, depth) {
-                log::warn!("MIT-SHM: CreatePixmap failed: {}", e);
-                return out.extend(bad(err::BAD_ALLOC, pid));
-            }
-            server.track_pixmap(client, pid);
-            if let Some(&backend_id) = server.pixmaps.get(&pid) {
-                let gc = crate::backend::BackendGC::default();
-                let target = crate::backend::BackendDrawable::Pixmap(backend_id);
-                if let Err(e) = server
-                    .backend
-                    .put_image(target, &gc, w, h, 0, 0, depth, 2, &pixels)
-                {
-                    log::warn!("MIT-SHM: CreatePixmap upload failed: {}", e);
+            match sys::create_segment(size) {
+                Ok((fd, addr)) => {
+                    let seg = Segment {
+                        addr,
+                        size,
+                        read_only: ro,
+                        client,
+                        mapping: Mapping::Mmap,
+                    };
+                    server.ext.shm.segs.insert(id, Arc::new(seg));
+                    server
+                        .ext
+                        .shm
+                        .outgoing_fds
+                        .entry(client)
+                        .or_default()
+                        .push(fd);
+                    let mut b = Buf::reply(1, seq); // nfd = 1
+                    b.zeros(24);
+                    out.extend(b.finish_reply());
+                }
+                Err(e) => {
+                    log::warn!("MIT-SHM: CreateSegment of {} bytes failed: {}", size, e);
+                    out.extend(bad(err::BAD_ALLOC, id));
                 }
             }
         }
         _ => out.extend(bad(err::BAD_REQUEST, 0)),
     }
+}
+
+/// ShmCreatePixmap: a pixmap whose contents are kept in sync with the
+/// segment (see the module documentation)
+fn create_pixmap(
+    server: &mut Server,
+    client: u32,
+    minor: u8,
+    seq: u16,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let bad = |code: u8, val: u32| error(code, seq, val, minor as u16, SHM_MAJOR);
+    // pid, drawable, width, height, depth, shmseg, offset
+    let (pid, drawable) = (r32(data, 0), r32(data, 4));
+    let (w, h, depth) = (r16(data, 8), r16(data, 10), r8(data, 12));
+    let (seg_id, offset) = (r32(data, 16), r32(data, 20) as usize);
+    if drawable_geometry(server, drawable).is_none() {
+        return out.extend(bad(err::BAD_DRAWABLE, drawable));
+    }
+    if w == 0 || h == 0 || depth == 0 || depth > 32 {
+        return out.extend(bad(err::BAD_VALUE, 0));
+    }
+    let Some(seg) = server.ext.shm.segs.get(&seg_id).cloned() else {
+        return out.extend(error(SHM_ERROR_BASE, seq, seg_id, minor as u16, SHM_MAJOR));
+    };
+    let len = stride(w as usize, bits_per_pixel(depth)) * h as usize;
+    if offset.checked_add(len).is_none_or(|end| end > seg.size) {
+        return out.extend(bad(err::BAD_VALUE, offset as u32));
+    }
+    if let Err(e) = server.create_pixmap(pid, w, h, depth) {
+        log::warn!("MIT-SHM: CreatePixmap failed: {}", e);
+        return out.extend(bad(err::BAD_ALLOC, pid));
+    }
+    server.track_pixmap(client, pid);
+    server.ext.shm.pixmaps.insert(
+        pid,
+        ShmPixmap {
+            seg,
+            offset,
+            width: w,
+            height: h,
+            depth,
+            client,
+            shadow: Vec::new(),
+        },
+    );
+    sync_in(server, pid);
 }
 
 fn put_image(server: &mut Server, client: u32, minor: u8, seq: u16, d: &[u8], out: &mut Vec<u8>) {
@@ -320,6 +705,7 @@ fn put_image(server: &mut Server, client: u32, minor: u8, seq: u16, d: &[u8], ou
         return out.extend(bad(err::BAD_DRAWABLE, drawable));
     }
     if sw > 0 && sh > 0 {
+        sync_in(server, drawable);
         let buf = extract(&img, bpp, planes, src_stride, th, sx, sy, sw, sh);
         let target = server.resolve_drawable(drawable);
         if let Err(e) = server.put_image(
@@ -336,6 +722,7 @@ fn put_image(server: &mut Server, client: u32, minor: u8, seq: u16, d: &[u8], ou
             log::warn!("MIT-SHM: PutImage failed: {}", e);
             return out.extend(bad(err::BAD_MATCH, gc));
         }
+        sync_out(server, drawable);
         damage::add_damage_rect(
             server,
             drawable,
@@ -369,6 +756,7 @@ fn get_image(server: &mut Server, minor: u8, seq: u16, d: &[u8], out: &mut Vec<u
     if x < 0 || y < 0 || x as i32 + w as i32 > dw as i32 || y as i32 + h as i32 > dh as i32 {
         return out.extend(bad(err::BAD_MATCH, drawable));
     }
+    sync_in(server, drawable);
     let target = server.resolve_drawable(drawable);
     let (depth, visual, pixels) = match server.get_image(target, x, y, w, h, plane_mask, format) {
         Ok(v) => v,
@@ -394,8 +782,9 @@ mod tests {
     fn query_version_and_completion_layout() {
         let r = encode_query_version(4);
         assert_eq!(r.len(), 32);
-        assert_eq!(r[1], 0); // no shared pixmaps
-        assert_eq!((r16(&r, 8), r16(&r, 10)), (1, 1));
+        assert_eq!(r[1], 1); // shared pixmaps
+        assert_eq!((r16(&r, 8), r16(&r, 10)), (1, 2));
+        assert_eq!(r[16], 2); // ZPixmap
         let e = encode_completion(0x200, 3, 0x300, 64);
         assert_eq!(e[0], SHM_EVENT_BASE);
         assert_eq!(r32(&e, 4), 0x200);
@@ -433,6 +822,7 @@ mod tests {
             size,
             read_only: false,
             client: 1,
+            mapping: Mapping::SysV,
         };
         assert!(seg.write(8, &[1, 2, 3]));
         assert_eq!(seg.read(8, 3).unwrap(), vec![1, 2, 3]);
@@ -443,6 +833,7 @@ mod tests {
             size,
             read_only: true,
             client: 1,
+            mapping: Mapping::SysV,
         };
         assert!(!ro.write(0, &[1]));
         std::mem::forget(ro); // `seg` owns the mapping

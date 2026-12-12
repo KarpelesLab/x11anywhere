@@ -15,6 +15,28 @@ use crate::protocol::setup::{SetupRequest, SetupResponse};
 /// Trait for streams that can set read timeouts
 trait TimeoutStream: Read + Write {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
+
+    /// Descriptors received (SCM_RIGHTS) since the last call
+    #[cfg(unix)]
+    fn take_fds(&mut self) -> Vec<std::os::fd::OwnedFd> {
+        Vec::new()
+    }
+
+    /// Write `data`, passing `fds` along with it where the transport can
+    #[cfg(unix)]
+    fn write_with_fds(
+        &mut self,
+        data: &[u8],
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<()> {
+        if !fds.is_empty() {
+            log::warn!(
+                "Dropping {} descriptors: transport cannot pass them",
+                fds.len()
+            );
+        }
+        self.write_all(data)
+    }
 }
 
 impl TimeoutStream for TcpStream {
@@ -27,6 +49,47 @@ impl TimeoutStream for TcpStream {
 impl TimeoutStream for UnixStream {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
         UnixStream::set_read_timeout(self, dur)
+    }
+}
+
+/// Unix client socket that also receives passed file descriptors
+#[cfg(unix)]
+struct FdUnixStream {
+    inner: UnixStream,
+    fds: Vec<std::os::fd::OwnedFd>,
+}
+
+#[cfg(unix)]
+impl Read for FdUnixStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        super::extensions::fdpass::recv_with_fds(&self.inner, buf, &mut self.fds)
+    }
+}
+
+#[cfg(unix)]
+impl Write for FdUnixStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(unix)]
+impl TimeoutStream for FdUnixStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(dur)
+    }
+    fn take_fds(&mut self) -> Vec<std::os::fd::OwnedFd> {
+        std::mem::take(&mut self.fds)
+    }
+    fn write_with_fds(
+        &mut self,
+        data: &[u8],
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<()> {
+        super::extensions::fdpass::send_with_fds(&self.inner, data, &fds)
     }
 }
 
@@ -82,6 +145,10 @@ pub fn start_unix_listener(
             Ok(stream) => {
                 let server = Arc::clone(&server);
                 thread::spawn(move || {
+                    let stream = FdUnixStream {
+                        inner: stream,
+                        fds: Vec::new(),
+                    };
                     if let Err(e) = handle_client(stream, server) {
                         log::error!("Unix client error: {}", e);
                     }
@@ -247,6 +314,15 @@ fn handle_client<S: TimeoutStream>(
             }
         }
 
+        // Descriptors passed with the request bytes (MIT-SHM AttachFd)
+        #[cfg(unix)]
+        {
+            let fds = stream.take_fds();
+            if !fds.is_empty() {
+                server.lock().unwrap().received_fds(client_id, fds);
+            }
+        }
+
         // Security policy pre-check (e.g. GetImage on other clients' windows)
         let denied = server
             .lock()
@@ -261,6 +337,9 @@ fn handle_client<S: TimeoutStream>(
 
         // Handle X11 protocol requests - wrap in closure to handle errors gracefully
         let handle_result: Result<(), Box<dyn Error + Send + Sync>> = (|| {
+            if opcode < 128 {
+                super::extensions::before_core_request(&server, client_id, &header, &request_data);
+            }
             match opcode {
                 1 => handle_create_window(&mut stream, &header, &request_data, &server, client_id)?,
                 2 => handle_change_window_attributes(
@@ -517,14 +596,23 @@ fn handle_client<S: TimeoutStream>(
                 77 => handle_image_text16(&mut stream, &header, &request_data, &server)?,
                 // Extension opcodes (129+)
                 129..=255 => {
+                    // Replies may carry descriptors (MIT-SHM CreateSegment)
+                    let mut reply = Vec::new();
                     super::extensions::handle_extension_request(
-                        &mut stream,
+                        &mut reply,
                         &header,
                         &request_data,
                         opcode,
                         client_id,
                         &server,
                     )?;
+                    #[cfg(unix)]
+                    {
+                        let fds = server.lock().unwrap().take_outgoing_fds(client_id);
+                        stream.write_with_fds(&reply, fds)?;
+                    }
+                    #[cfg(not(unix))]
+                    stream.write_all(&reply)?;
                 }
                 _ => {
                     log::debug!("Unhandled opcode: {}", opcode);
@@ -5656,5 +5744,88 @@ mod copy_tests {
         req.extend(1u32.to_le_bytes());
         handle_copy_plane(&mut out, &[63, 0, 5, 0], &req, &server).unwrap();
         assert_eq!((out[0], out[1]), (0, 13));
+    }
+}
+
+/// MIT-SHM 1.2 descriptor passing over a real Unix socket pair
+#[cfg(all(test, target_os = "linux"))]
+mod fd_passing_tests {
+    use super::*;
+    use crate::server::extensions::fdpass::{recv_with_fds, send_with_fds};
+    use std::os::fd::OwnedFd;
+
+    fn request(opcode: u8, minor: u8, body: &[u8]) -> Vec<u8> {
+        let mut req = vec![opcode, minor, 0, 0];
+        req.extend_from_slice(body);
+        let len = (req.len() / 4) as u16;
+        req[2..4].copy_from_slice(&len.to_le_bytes());
+        req
+    }
+
+    /// Read exactly one 32-byte packet, collecting descriptors
+    fn packet(sock: &UnixStream, fds: &mut Vec<OwnedFd>) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        let mut got = 0;
+        while got < 32 {
+            let n = recv_with_fds(sock, &mut buf[got..], fds).unwrap();
+            assert!(n > 0, "connection closed");
+            got += n;
+        }
+        buf
+    }
+
+    #[test]
+    fn shm_create_segment_and_attach_fd_over_the_socket() {
+        let backend = Box::new(crate::backend::null::NullBackend::new());
+        let server = Arc::new(Mutex::new(Server::new(backend).unwrap()));
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        thread::spawn(move || {
+            let stream = FdUnixStream {
+                inner: theirs,
+                fds: Vec::new(),
+            };
+            let _ = handle_client(stream, server);
+        });
+        ours.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        (&ours)
+            .write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        let mut head = [0u8; 8];
+        (&ours).read_exact(&mut head).unwrap();
+        assert_eq!(head[0], 1);
+        let mut body = vec![0u8; u16::from_le_bytes([head[6], head[7]]) as usize * 4];
+        (&ours).read_exact(&mut body).unwrap();
+        let base = rd_u32(&body, 4);
+        let shm = crate::server::extensions::SHM_MAJOR;
+
+        // CreateSegment: the reply brings a 4096-byte descriptor
+        let mut fds = Vec::new();
+        let cs = [
+            &base.to_le_bytes()[..],
+            &4096u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+        ]
+        .concat();
+        (&ours).write_all(&request(shm, 7, &cs)).unwrap();
+        let reply = packet(&ours, &mut fds);
+        assert_eq!((reply[0], reply[1]), (1, 1));
+        assert_eq!(fds.len(), 1);
+        let file = std::fs::File::from(fds.pop().unwrap());
+        assert_eq!(file.metadata().unwrap().len(), 4096);
+
+        // AttachFd of that descriptor under another id, then a round trip:
+        // no error comes back
+        let seg2 = base + 1;
+        let af = [&seg2.to_le_bytes()[..], &[0, 0, 0, 0]].concat();
+        let fd = OwnedFd::from(file.try_clone().unwrap());
+        send_with_fds(&ours, &request(shm, 6, &af), &[fd]).unwrap();
+        (&ours).write_all(&request(43, 0, &[])).unwrap(); // GetInputFocus
+        let reply = packet(&ours, &mut fds);
+        assert_eq!(reply[0], 1, "AttachFd failed: {:?}", reply);
+        // Without a descriptor AttachFd fails with BadMatch
+        let af = [&(base + 2).to_le_bytes()[..], &[0, 0, 0, 0]].concat();
+        (&ours).write_all(&request(shm, 6, &af)).unwrap();
+        let e = packet(&ours, &mut fds);
+        assert_eq!((e[0], e[1], e[10]), (0, 8, shm));
     }
 }

@@ -12,6 +12,8 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 mod damage;
+#[cfg(unix)]
+pub(crate) mod fdpass;
 mod input;
 mod region;
 mod shape;
@@ -210,9 +212,39 @@ pub(crate) fn xi2_deliver_grabbed(
     xinput::deliver_grabbed(server, grab, &input::InputEvent::new(ev, source, None))
 }
 
+/// Hook called by the listener before each core request is handled:
+/// brings MIT-SHM shared pixmaps the request uses up to date with their
+/// segments.
+pub fn before_core_request(
+    server: &Arc<Mutex<Server>>,
+    _client_id: u32,
+    header: &[u8],
+    data: &[u8],
+) {
+    let mut guard = server.lock().unwrap();
+    shm::before_core_request(&mut guard, header[0], data);
+}
+
+impl Server {
+    /// Descriptors received (SCM_RIGHTS) from a Unix client, for requests
+    /// that take one (MIT-SHM AttachFd)
+    #[cfg(unix)]
+    pub(crate) fn received_fds(&mut self, client: u32, fds: Vec<std::os::fd::OwnedFd>) {
+        self.ext.shm.push_fds(client, fds);
+    }
+
+    /// Descriptors to send along with the reply just produced for a client
+    /// (MIT-SHM CreateSegment)
+    #[cfg(unix)]
+    pub(crate) fn take_outgoing_fds(&mut self, client: u32) -> Vec<std::os::fd::OwnedFd> {
+        self.ext.shm.take_outgoing_fds(client)
+    }
+}
+
 /// Hook called by the listener after each core request was handled. It
 /// tracks state the extensions need from core requests (window cursors,
-/// destroyed resources) and reports drawing damage to DAMAGE.
+/// destroyed resources), writes drawing into MIT-SHM shared pixmaps back
+/// to their segments and reports drawing damage to DAMAGE.
 pub fn observe_core_request(
     server: &Arc<Mutex<Server>>,
     _client_id: u32,
@@ -225,6 +257,7 @@ pub fn observe_core_request(
     }
     let mut guard = server.lock().unwrap();
     let server = &mut *guard;
+    shm::after_core_request(server, opcode, data);
     let r32 = |o: usize| wire::r32(data, o);
     let r16 = |o: usize| wire::r16(data, o) as i32;
     let ri16 = |o: usize| wire::ri16(data, o) as i32;
@@ -266,6 +299,7 @@ pub fn observe_core_request(
         54 => {
             let pixmap = r32(0);
             server.ext.damage.retain_drawables(|d| d != pixmap);
+            server.ext.shm.pixmap_freed(pixmap);
         }
         100 => server.ext.xkb.keymap = None,
         _ => {
@@ -3064,6 +3098,204 @@ mod tests {
         );
         s.lock().unwrap().ext.client_disconnected(1);
         assert!(s.lock().unwrap().ext.shm.segs_is_empty());
+    }
+
+    /// A memfd holding `data`
+    #[cfg(target_os = "linux")]
+    fn memfd(data: &[u8]) -> std::os::fd::OwnedFd {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd;
+        // SAFETY: memfd_create with a static name, result checked.
+        let fd = unsafe { libc::memfd_create(c"test".as_ptr(), 0) };
+        assert!(fd >= 0);
+        // SAFETY: new descriptor owned by the File.
+        let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+        f.write_all(data).unwrap();
+        f.into()
+    }
+
+    /// Read `len` bytes of a descriptor's contents from offset 0
+    #[cfg(target_os = "linux")]
+    fn fd_contents(fd: &std::os::fd::OwnedFd, len: usize) -> Vec<u8> {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::from(fd.try_clone().unwrap());
+        let mut v = vec![0u8; len];
+        f.read_exact_at(&mut v, 0).unwrap();
+        v
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fd_write(fd: &std::os::fd::OwnedFd, data: &[u8]) {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::from(fd.try_clone().unwrap());
+        f.write_all_at(data, 0).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_attach_fd_maps_a_memfd() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 16, 16, 0);
+        let attach = |seg: u32, ro: u8| le(&[&seg.to_le_bytes(), &[ro, 0, 0, 0]]);
+        // No descriptor passed: BadMatch
+        let e = req(&s, SHM_MAJOR, 6, 1, &attach(0x500, 0));
+        assert_eq!((e[0], e[1]), (0, 8));
+        // Empty file: BadMatch
+        s.lock().unwrap().received_fds(1, vec![memfd(&[])]);
+        assert_eq!(req(&s, SHM_MAJOR, 6, 1, &attach(0x500, 0))[1], 8);
+        // 2x2 depth-24 image (16 bytes) at offset 0
+        let pixels: Vec<u8> = (1..=16).collect();
+        let fd = memfd(&pixels);
+        s.lock()
+            .unwrap()
+            .received_fds(1, vec![fd.try_clone().unwrap()]);
+        assert!(req(&s, SHM_MAJOR, 6, 1, &attach(0x500, 0)).is_empty());
+        // Reusing the id: BadIDChoice (the queued descriptor is consumed)
+        s.lock().unwrap().received_fds(1, vec![memfd(&[0; 4])]);
+        assert_eq!(req(&s, SHM_MAJOR, 6, 1, &attach(0x500, 0))[1], 14);
+        // A shared pixmap on the segment starts with the segment contents
+        let cp = le(&[
+            &0x700u32.to_le_bytes(),
+            &0x200u32.to_le_bytes(),
+            &[2, 0, 2, 0, 24, 0, 0, 0],
+            &0x500u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, SHM_MAJOR, 5, 1, &cp).is_empty());
+        {
+            let g = s.lock().unwrap();
+            assert!(g.ext.shm.is_shared_pixmap(0x700));
+            assert_eq!(g.get_pixmap_info(0x700).unwrap().width, 2);
+        }
+        // ShmGetImage writes into the mapping (the null backend reads zeros)
+        let gi = le(&[
+            &0x200u32.to_le_bytes(),
+            &[0, 0, 0, 0, 2, 0, 2, 0],
+            &u32::MAX.to_le_bytes(),
+            &[2, 0, 0, 0],
+            &0x500u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert_eq!(req(&s, SHM_MAJOR, 4, 1, &gi)[0], 1);
+        assert_eq!(fd_contents(&fd, 16), vec![0; 16]);
+        // Detach keeps the mapping alive for the pixmap; freeing both unmaps
+        assert!(req(&s, SHM_MAJOR, 2, 1, &0x500u32.to_le_bytes()).is_empty());
+        assert!(s.lock().unwrap().ext.shm.is_shared_pixmap(0x700));
+        observe_core_request(&s, 1, &[54, 0, 1, 0], &0x700u32.to_le_bytes());
+        assert!(!s.lock().unwrap().ext.shm.has_shared_pixmaps());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn shm_create_segment_and_shared_pixmap_sync() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 16, 16, 0);
+        let r = req(&s, SHM_MAJOR, 0, 1, &[]);
+        assert_eq!((r[1], r16(&r, 8), r16(&r, 10)), (1, 1, 2));
+        // CreateSegment: 64 bytes, the reply passes one descriptor
+        let cs = le(&[&0x500u32.to_le_bytes(), &64u32.to_le_bytes(), &[0, 0, 0, 0]]);
+        let r = req(&s, SHM_MAJOR, 7, 1, &cs);
+        assert_eq!((r[0], r[1], r.len(), r32(&r, 4)), (1, 1, 32, 0));
+        let mut fds = s.lock().unwrap().take_outgoing_fds(1);
+        assert_eq!(fds.len(), 1);
+        let fd = fds.pop().unwrap();
+        assert_eq!(
+            std::fs::File::from(fd.try_clone().unwrap())
+                .metadata()
+                .unwrap()
+                .len(),
+            64
+        );
+        assert_eq!(req(&s, SHM_MAJOR, 7, 1, &cs)[1], 14); // id in use
+        let zero = le(&[&0x501u32.to_le_bytes(), &0u32.to_le_bytes(), &[0, 0, 0, 0]]);
+        assert_eq!(req(&s, SHM_MAJOR, 7, 1, &zero)[1], 2);
+
+        // 4x2 depth-24 shared pixmap at offset 16 (32 bytes)
+        let cp = le(&[
+            &0x700u32.to_le_bytes(),
+            &0x200u32.to_le_bytes(),
+            &[4, 0, 2, 0, 24, 0, 0, 0],
+            &0x500u32.to_le_bytes(),
+            &16u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, SHM_MAJOR, 5, 1, &cp).is_empty());
+        let shadow = |s: &Srv| {
+            s.lock()
+                .unwrap()
+                .ext
+                .shm
+                .shared_pixmap_shadow(0x700)
+                .unwrap()
+                .to_vec()
+        };
+        assert_eq!(shadow(&s), vec![0; 32]);
+        // Out of the segment: BadValue
+        let mut big = cp.clone();
+        big[0] = 1;
+        big[8] = 8;
+        assert_eq!(req(&s, SHM_MAJOR, 5, 1, &big)[1], 2);
+
+        // The client writes into the segment; a CopyArea from the pixmap
+        // uploads the new contents first
+        let mut seg: Vec<u8> = vec![0xaa; 16];
+        seg.extend((0..32).map(|i| i as u8));
+        fd_write(&fd, &seg);
+        {
+            let mut g = s.lock().unwrap();
+            let d = g.resolve_drawable(0x200);
+            g.create_gc(crate::protocol::GContext::new(0x600), d, &[])
+                .unwrap();
+        }
+        let copy = le(&[
+            &0x700u32.to_le_bytes(),
+            &0x200u32.to_le_bytes(),
+            &0x600u32.to_le_bytes(),
+            &[0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 2, 0],
+        ]);
+        before_core_request(&s, 1, &[62, 0, 1, 0], &copy);
+        assert_eq!(shadow(&s), seg[16..].to_vec());
+        // Unchanged contents are not uploaded again (shadow compare)
+        observe_core_request(&s, 1, &[62, 0, 1, 0], &copy);
+        assert_eq!(
+            fd_contents(&fd, 48),
+            seg,
+            "drawing into the window leaves the segment"
+        );
+
+        // Drawing into the pixmap is written back to the segment (the
+        // null backend reads back zeros); bytes outside it are untouched
+        let fill = le(&[
+            &0x700u32.to_le_bytes(),
+            &0x600u32.to_le_bytes(),
+            &[0, 0, 0, 0, 1, 0, 1, 0],
+        ]);
+        before_core_request(&s, 1, &[70, 0, 1, 0], &fill);
+        observe_core_request(&s, 1, &[70, 0, 1, 0], &fill);
+        let after = fd_contents(&fd, 48);
+        assert_eq!(&after[..16], &seg[..16]);
+        assert_eq!(&after[16..], &[0u8; 32][..]);
+        assert_eq!(shadow(&s), vec![0; 32]);
+
+        // The GC tile referencing the shared pixmap is synced too
+        fd_write(&fd, &seg);
+        s.lock()
+            .unwrap()
+            .change_gc(
+                crate::protocol::GContext::new(0x600),
+                &[(crate::backend::gc_mask::TILE, 0x700)],
+            )
+            .unwrap();
+        let fill_window = le(&[
+            &0x200u32.to_le_bytes(),
+            &0x600u32.to_le_bytes(),
+            &[0, 0, 0, 0, 1, 0, 1, 0],
+        ]);
+        before_core_request(&s, 1, &[70, 0, 1, 0], &fill_window);
+        assert_eq!(shadow(&s), seg[16..].to_vec());
+
+        // Disconnect releases segments and shared pixmaps
+        s.lock().unwrap().ext.client_disconnected(1);
+        assert!(!s.lock().unwrap().ext.shm.has_shared_pixmaps());
     }
 
     /// XISelectEvents body for one window and the master devices
