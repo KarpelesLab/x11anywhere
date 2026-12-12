@@ -7,7 +7,7 @@
 use super::*;
 use crate::protocol::*;
 use std::collections::HashMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
 // FFI declarations for Swift backend
@@ -244,6 +244,10 @@ extern "C" {
         cursor_id: i32,
     ) -> i32;
 
+    // Font enumeration (CoreText). Returns a malloc'd string to be released
+    // with macos_backend_free_string.
+    fn macos_backend_list_fonts(handle: BackendHandle) -> *mut c_char;
+    fn macos_backend_free_string(ptr: *mut c_char);
 }
 
 /// Number of packed values passed to `macos_backend_set_gc`
@@ -450,6 +454,48 @@ fn image_to_bgrx(
         out.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8, 0xff]);
     }
     Some(out)
+}
+
+/// Map a CoreText weight trait (-1.0..1.0, scaled by 1000) to an XLFD weight
+fn weight_name(weight_milli: i32) -> &'static str {
+    match weight_milli {
+        i32::MIN..=-500 => "thin",
+        -499..=-250 => "light",
+        -249..=249 => "medium",
+        250..=349 => "demibold",
+        350..=499 => "bold",
+        _ => "black",
+    }
+}
+
+/// Parse one line of `macos_backend_list_fonts` output:
+/// `family \t weight*1000 \t italic \t monospace \t char_width \t ascent \t descent`
+fn parse_font_line(line: &str) -> Option<BackendFontInfo> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != 7 || fields[0].is_empty() {
+        return None;
+    }
+    let weight_milli: i32 = fields[1].parse().ok()?;
+    let italic = fields[2] == "1";
+    let monospace = fields[3] == "1";
+    let char_width: u16 = fields[4].parse().ok()?;
+    let ascent: i16 = fields[5].parse().ok()?;
+    let descent: i16 = fields[6].parse().ok()?;
+    let mut info = BackendFontInfo {
+        xlfd_name: String::new(),
+        family: fields[0].to_string(),
+        weight: weight_name(weight_milli).to_string(),
+        slant: if italic { "i" } else { "r" }.to_string(),
+        pixel_size: 12,
+        point_size: 120,
+        char_width: if monospace { char_width } else { 0 },
+        ascent,
+        descent,
+        registry: "iso10646".to_string(),
+        encoding: "1".to_string(),
+    };
+    info.xlfd_name = info.generate_xlfd();
+    Some(info)
 }
 
 /// Window data stored per-window
@@ -1517,78 +1563,21 @@ impl Backend for MacOSBackend {
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
-        // TODO: Implement font enumeration via CoreText FFI
-        // This would require adding Swift FFI functions to enumerate system fonts
-        // For now, return some common macOS system fonts as a placeholder
-        log::debug!("macOS backend: list_system_fonts called (returning placeholder fonts)");
+        if self.handle.is_null() {
+            return Err("Backend not initialized".into());
+        }
+        let raw = unsafe { macos_backend_list_fonts(self.handle) };
+        if raw.is_null() {
+            return Err("CoreText font enumeration failed".into());
+        }
+        let text = unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { macos_backend_free_string(raw) };
 
-        Ok(vec![
-            BackendFontInfo {
-                xlfd_name: "-*-helvetica-medium-r-normal--12-120-75-75-p-0-iso8859-1".to_string(),
-                family: "Helvetica".to_string(),
-                weight: "medium".to_string(),
-                slant: "r".to_string(),
-                pixel_size: 12,
-                point_size: 120,
-                char_width: 0,
-                ascent: 9,
-                descent: 3,
-                registry: "iso8859".to_string(),
-                encoding: "1".to_string(),
-            },
-            BackendFontInfo {
-                xlfd_name: "-*-helvetica-bold-r-normal--12-120-75-75-p-0-iso8859-1".to_string(),
-                family: "Helvetica".to_string(),
-                weight: "bold".to_string(),
-                slant: "r".to_string(),
-                pixel_size: 12,
-                point_size: 120,
-                char_width: 0,
-                ascent: 9,
-                descent: 3,
-                registry: "iso8859".to_string(),
-                encoding: "1".to_string(),
-            },
-            BackendFontInfo {
-                xlfd_name: "-*-times-medium-r-normal--12-120-75-75-p-0-iso8859-1".to_string(),
-                family: "Times".to_string(),
-                weight: "medium".to_string(),
-                slant: "r".to_string(),
-                pixel_size: 12,
-                point_size: 120,
-                char_width: 0,
-                ascent: 9,
-                descent: 3,
-                registry: "iso8859".to_string(),
-                encoding: "1".to_string(),
-            },
-            BackendFontInfo {
-                xlfd_name: "-*-courier-medium-r-normal--12-120-75-75-m-70-iso8859-1".to_string(),
-                family: "Courier".to_string(),
-                weight: "medium".to_string(),
-                slant: "r".to_string(),
-                pixel_size: 12,
-                point_size: 120,
-                char_width: 70,
-                ascent: 9,
-                descent: 3,
-                registry: "iso8859".to_string(),
-                encoding: "1".to_string(),
-            },
-            BackendFontInfo {
-                xlfd_name: "-*-monaco-medium-r-normal--12-120-75-75-m-70-iso8859-1".to_string(),
-                family: "Monaco".to_string(),
-                weight: "medium".to_string(),
-                slant: "r".to_string(),
-                pixel_size: 12,
-                point_size: 120,
-                char_width: 70,
-                ascent: 9,
-                descent: 3,
-                registry: "iso8859".to_string(),
-                encoding: "1".to_string(),
-            },
-        ])
+        let fonts: Vec<BackendFontInfo> = text.lines().filter_map(parse_font_line).collect();
+        log::debug!("macOS backend: enumerated {} fonts", fonts.len());
+        Ok(fonts)
     }
 }
 
@@ -1772,5 +1761,25 @@ mod tests {
             |_| 0,
         );
         assert_eq!((bitmap[1], bitmap[2], bitmap[3]), (-1, 0xffffff, 0));
+    }
+
+    #[test]
+    fn font_lines_parse() {
+        let f = parse_font_line("Menlo\t0\t0\t1\t7\t10\t3").unwrap();
+        assert_eq!(f.family, "Menlo");
+        assert_eq!(f.weight, "medium");
+        assert_eq!(f.slant, "r");
+        assert_eq!(f.char_width, 7);
+        assert_eq!((f.ascent, f.descent), (10, 3));
+        assert!(f.xlfd_name.starts_with("-*-menlo-medium-r-"));
+        let b = parse_font_line("Helvetica Neue\t400\t1\t0\t9\t11\t3").unwrap();
+        assert_eq!(
+            (b.weight.as_str(), b.slant.as_str(), b.char_width),
+            ("bold", "i", 0)
+        );
+        assert!(parse_font_line("bad line").is_none());
+        assert_eq!(weight_name(-600), "thin");
+        assert_eq!(weight_name(300), "demibold");
+        assert_eq!(weight_name(620), "black");
     }
 }

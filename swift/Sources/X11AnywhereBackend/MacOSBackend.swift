@@ -2015,6 +2015,74 @@ public func macos_backend_recolor_cursor(_ handle: BackendHandle, cursorId: Int3
     return BackendResult.success.rawValue
 }
 
+// MARK: - Fonts
+
+/// Enumerate the installed fonts with CoreText. Returns a malloc'd UTF-8
+/// string (free it with macos_backend_free_string), one font per line:
+/// `family \t weight*1000 \t italic(0/1) \t monospace(0/1) \t charWidth \t ascent \t descent`
+/// Metrics are for a 12-point instance; charWidth is 0 for proportional fonts.
+@_cdecl("macos_backend_list_fonts")
+public func macos_backend_list_fonts(_ handle: BackendHandle) -> UnsafeMutablePointer<CChar>? {
+    let collection = CTFontCollectionCreateFromAvailableFonts(nil)
+    let matching: CFArray? = CTFontCollectionCreateMatchingFontDescriptors(collection)
+    guard let array = matching else {
+        return strdup("")
+    }
+    let descriptors = array as NSArray
+
+    var seen = Set<String>()
+    var lines: [String] = []
+    for item in descriptors {
+        let descriptor = item as! CTFontDescriptor
+        guard let family = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String,
+              !family.isEmpty, !family.hasPrefix(".") else {
+            continue
+        }
+        var symbolic: UInt32 = 0
+        var weight: Double = 0
+        if let traits = CTFontDescriptorCopyAttribute(descriptor, kCTFontTraitsAttribute) as? NSDictionary {
+            if let s = traits[kCTFontSymbolicTrait as String] as? NSNumber {
+                symbolic = s.uint32Value
+            }
+            if let w = traits[kCTFontWeightTrait as String] as? NSNumber {
+                weight = w.doubleValue
+            }
+        }
+        let italic = symbolic & 1 != 0          // kCTFontTraitItalic
+        let monospace = symbolic & (1 << 10) != 0 // kCTFontTraitMonoSpace
+        let weightMilli = Int((weight * 1000.0).rounded())
+
+        let cleanFamily = family.replacingOccurrences(of: "\t", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+        let key = "\(cleanFamily)|\(weightMilli)|\(italic)"
+        if seen.contains(key) {
+            continue
+        }
+        seen.insert(key)
+
+        let font = CTFontCreateWithFontDescriptor(descriptor, 12.0, nil)
+        let ascent = Int(CTFontGetAscent(font).rounded(.up))
+        let descent = Int(CTFontGetDescent(font).rounded(.up))
+        var charWidth = 0
+        if monospace {
+            var chars: [UniChar] = [0x4D] // "M"
+            var glyphs: [CGGlyph] = [0]
+            if CTFontGetGlyphsForCharacters(font, &chars, &glyphs, 1) {
+                let advance = CTFontGetAdvancesForGlyphs(font, .horizontal, &glyphs, nil, 1)
+                charWidth = Int(advance.rounded())
+            }
+        }
+        lines.append("\(cleanFamily)\t\(weightMilli)\t\(italic ? 1 : 0)\t\(monospace ? 1 : 0)\t\(charWidth)\t\(ascent)\t\(descent)")
+    }
+    return strdup(lines.joined(separator: "\n"))
+}
+
+/// Free a string returned by macos_backend_list_fonts
+@_cdecl("macos_backend_free_string")
+public func macos_backend_free_string(_ ptr: UnsafeMutablePointer<CChar>?) {
+    free(ptr)
+}
+
 // MARK: - Run Loop
 
 /// Run the NSApplication event loop. This function never returns.
