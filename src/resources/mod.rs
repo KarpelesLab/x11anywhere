@@ -54,9 +54,16 @@ impl ResourceTracker {
     }
 
     /// Register a new client and return its ID
+    ///
+    /// The lowest ID not currently in use (by a connected client or one whose
+    /// resources are retained) is reused, so IDs stay small and map onto
+    /// distinct resource-ID ranges.
     pub fn register_client(&mut self) -> u32 {
-        let client_id = self.next_client_id;
-        self.next_client_id += 1;
+        let mut client_id = 1;
+        while self.windows.contains_key(&client_id) {
+            client_id += 1;
+        }
+        self.next_client_id = self.next_client_id.max(client_id + 1);
 
         // Initialize empty resource sets for this client
         self.windows.insert(client_id, HashSet::new());
@@ -181,6 +188,33 @@ impl ResourceTracker {
                 // Other requests don't create/destroy tracked resources
             }
         }
+    }
+
+    /// Find which client created a resource (window, pixmap, GC, font, cursor
+    /// or colormap) with the given XID
+    pub fn owner_of(&self, resource: u32) -> Option<u32> {
+        let xid = XID(resource);
+        for (client, set) in &self.windows {
+            if set.contains(&xid) {
+                return Some(*client);
+            }
+        }
+        for (client, set) in self.pixmaps.iter().chain(self.gcs.iter()) {
+            if set.contains(&xid) {
+                return Some(*client);
+            }
+        }
+        for (client, set) in self
+            .fonts
+            .iter()
+            .chain(self.cursors.iter())
+            .chain(self.colormaps.iter())
+        {
+            if set.contains(&resource) {
+                return Some(*client);
+            }
+        }
+        None
     }
 
     /// Get all windows owned by a client
@@ -366,6 +400,30 @@ mod tests {
 
         assert_eq!(client1, 1);
         assert_eq!(client2, 2);
+    }
+
+    #[test]
+    fn test_client_id_reuse() {
+        let mut tracker = ResourceTracker::new();
+        let c1 = tracker.register_client();
+        let c2 = tracker.register_client();
+        tracker.unregister_client(c1);
+        assert_eq!(tracker.register_client(), c1);
+        assert_eq!(tracker.register_client(), c2 + 1);
+    }
+
+    #[test]
+    fn test_owner_of() {
+        let mut tracker = ResourceTracker::new();
+        let c1 = tracker.register_client();
+        let c2 = tracker.register_client();
+        tracker.track_window(c1, 0x0200_0001);
+        tracker.track_pixmap(c2, 0x0220_0001);
+        tracker.track_font(c2, 0x0220_0002);
+        assert_eq!(tracker.owner_of(0x0200_0001), Some(c1));
+        assert_eq!(tracker.owner_of(0x0220_0001), Some(c2));
+        assert_eq!(tracker.owner_of(0x0220_0002), Some(c2));
+        assert_eq!(tracker.owner_of(0x0300_0000), None);
     }
 
     #[test]

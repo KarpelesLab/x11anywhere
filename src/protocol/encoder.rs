@@ -44,6 +44,7 @@ impl ProtocolEncoder {
         visual: VisualID,
         class: WindowClass,
         bit_gravity: u8,
+        win_gravity: u8,
         backing_store: BackingStore,
         backing_planes: u32,
         backing_pixel: u32,
@@ -65,7 +66,7 @@ impl ProtocolEncoder {
         buffer[8..12].copy_from_slice(&self.write_u32(visual.get()));
         buffer[12..14].copy_from_slice(&self.write_u16(class as u16));
         buffer[14] = bit_gravity;
-        buffer[15] = backing_store as u8;
+        buffer[15] = win_gravity;
         buffer[16..20].copy_from_slice(&self.write_u32(backing_planes));
         buffer[20..24].copy_from_slice(&self.write_u32(backing_pixel));
         buffer[24] = if save_under { 1 } else { 0 };
