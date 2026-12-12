@@ -2790,4 +2790,84 @@ mod tests {
         s.lock().unwrap().ext.client_disconnected(1);
         assert!(s.lock().unwrap().ext.shm.segs_is_empty());
     }
+
+    /// XISelectEvents body for one window and the master devices
+    fn xi_select(window: u32, mask: [u8; 4]) -> Vec<u8> {
+        le(&[
+            &window.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &0u16.to_le_bytes(),
+            &1u16.to_le_bytes(), // XIAllMasterDevices
+            &1u16.to_le_bytes(),
+            &mask,
+        ])
+    }
+
+    #[test]
+    fn xi2_takes_precedence_over_core() {
+        use crate::server::dispatch::event_mask as em;
+        let s = server();
+        window(
+            &s,
+            0x200,
+            ROOT,
+            0,
+            0,
+            100,
+            100,
+            em::BUTTON_PRESS | em::BUTTON_RELEASE | em::KEY_PRESS | em::ENTER_WINDOW,
+        );
+        // Client 2 selects core KeyPress on the same window
+        s.lock()
+            .unwrap()
+            .set_client_event_mask(Window::new(0x200), 2, em::KEY_PRESS);
+        // Client 1 selects XI2 ButtonPress (4) and KeyPress (2)
+        assert!(req(
+            &s,
+            XI_MAJOR,
+            46,
+            1,
+            &xi_select(0x200, [1 << 4 | 1 << 2, 0, 0, 0])
+        )
+        .is_empty());
+
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 30, 40));
+        let ev = events(&s);
+        // Core EnterNotify still arrives (no XI2 Enter selection)
+        assert!(ev.iter().any(|e| e[0] == 7));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(4, 1, 0, 0));
+        let ev = events(&s);
+        assert!(ev.iter().any(|e| e[0] == 35 && r16(e, 8) == 4));
+        assert!(!ev.iter().any(|e| e[0] == 4), "core ButtonPress suppressed");
+        // ButtonRelease is not XI2-selected: the core event is delivered
+        req(&s, XTEST_MAJOR, 2, 1, &fake(5, 1, 0, 0));
+        assert!(events(&s).iter().any(|e| e[0] == 5));
+
+        // Keys: client 1 only gets XI2, client 2 still gets the core event
+        let kc = caps_lock_keycode(&s).unwrap() - 28; // some letter key
+        req(&s, XTEST_MAJOR, 2, 1, &fake(2, kc, 0, 0));
+        let ev1 = events_for(&s, 1);
+        assert!(ev1.iter().any(|e| e[0] == 35 && r16(e, 8) == 2));
+        assert!(!ev1.iter().any(|e| e[0] == 2));
+        assert!(events_for(&s, 2).iter().any(|e| e[0] == 2));
+        req(&s, XTEST_MAJOR, 2, 1, &fake(3, kc, 0, 0));
+    }
+
+    #[test]
+    fn xfixes_hide_cursor_reaches_backend() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut srv = Server::new(Box::new(NullBackend::new().with_log(log.clone()))).unwrap();
+        srv.register_client();
+        srv.register_client();
+        let s = Arc::new(Mutex::new(srv));
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        let w = 0x200u32.to_le_bytes();
+        req(&s, XFIXES_MAJOR, 29, 1, &w);
+        req(&s, XFIXES_MAJOR, 29, 2, &w);
+        req(&s, XFIXES_MAJOR, 30, 1, &w);
+        assert_eq!(*log.lock().unwrap(), vec!["cursor_visible false"]);
+        // The last hider disconnects: the cursor comes back
+        s.lock().unwrap().disconnect_client(2);
+        assert_eq!(log.lock().unwrap().last().unwrap(), "cursor_visible true");
+    }
 }

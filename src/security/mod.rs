@@ -9,7 +9,23 @@
 /// Security policy configuration
 #[derive(Debug, Clone)]
 pub struct SecurityPolicy {
-    /// Isolate window trees - clients can only see their own windows
+    /// Isolate window trees - clients can only see their own windows.
+    ///
+    /// When enabled, for windows created by *other* clients (the root and
+    /// server-owned windows stay accessible):
+    /// - QueryTree / GetWindowAttributes fail with BadWindow, GetGeometry
+    ///   with BadDrawable, and QueryTree omits them from children lists;
+    /// - GetProperty / ListProperties report no properties;
+    /// - ChangeWindowAttributes, Destroy(Sub)Window(s), ReparentWindow
+    ///   (window or new parent), Map/Unmap(Sub)Window(s), ConfigureWindow,
+    ///   CirculateWindow, Change/Delete/RotateProperties fail with
+    ///   BadAccess, as does KillClient on another client's resource;
+    /// - SendEvent to them is silently dropped.
+    ///
+    /// Selection transfers keep working: once a client sends a
+    /// ConvertSelection, the selection owner may access the requestor
+    /// window (store the data, select PropertyNotify, send
+    /// SelectionNotify) until that window is destroyed.
     pub window_isolation: bool,
 
     /// Allow access to global selections (clipboard)

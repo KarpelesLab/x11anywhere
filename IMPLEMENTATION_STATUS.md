@@ -35,23 +35,23 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| CreateWindow | ✅ | ✅ | ✅ | 🟡 | CreateWindowExW on Windows, NSWindow on macOS |
+| CreateWindow | ✅ | ✅ | ✅ | 🟡 | CreateWindowExW on Windows, NSWindow on macOS; `WindowParams::border_pixel` carries CWBorderPixel |
 | DestroyWindow | ✅ | ✅ | ✅ | 🟡 | DestroyWindow on Windows, close on macOS |
 | MapWindow (show) | ✅ | ✅ | ✅ | 🟡 | ShowWindow on Windows, makeKeyAndOrderFront on macOS |
 | UnmapWindow (hide) | ✅ | ✅ | ✅ | 🟡 | ShowWindow(SW_HIDE) on Windows, orderOut on macOS |
-| ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos on Windows, setFrame on macOS |
-| ReparentWindow | ✅ | ✅ | ✅ | ✅ | Server-side logical parent tracking; opcode 7 |
-| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor |
+| ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos on Windows, setFrame on macOS; border-width changes also call `Backend::set_window_border` |
+| ReparentWindow | ✅ | ✅ | ✅ | ✅ | Opcode 7; server-side parent tracking, ReparentNotify; passed to `Backend::reparent_window` (default no-op; no native backend implements it yet) |
+| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor, border-pixel (→ `Backend::set_window_border`) |
 | GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; real class, map state, override-redirect, all/your event masks, do-not-propagate, gravity |
 | GetGeometry | ✅ | ✅ | ✅ | ✅ | Server-side; returns window/drawable geometry |
-| QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy |
+| QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy (other clients' windows hidden under window_isolation) |
 | RaiseWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos(HWND_TOP) on Windows, orderFront on macOS |
 | LowerWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos(HWND_BOTTOM) on Windows, orderBack on macOS |
 | DestroySubwindows | ✅ | ✅ | ✅ | ✅ | Opcode 5; destroys all child windows |
 | ChangeSaveSet | ✅ | ✅ | ✅ | ✅ | Opcode 6; parsed/logged (WM save-set) |
 | UnmapSubwindows | ✅ | ✅ | ✅ | ✅ | Opcode 11; unmaps all child windows |
-| CirculateWindow | ✅ | ✅ | ✅ | ✅ | Opcode 13; parsed/logged (stacking order) |
-| SendEvent | ✅ | ✅ | ✅ | ✅ | Opcode 25; delivered with synthetic bit per event-mask/propagate rules, PointerWindow/InputFocus destinations; cross-client input events dropped unless allow_synthetic_events |
+| CirculateWindow | ✅ | ✅ | ✅ | ✅ | Opcode 13; RaiseLowest/LowerHighest restack the occluded/occluding mapped child (backend raise/lower), CirculateNotify + Expose; CirculateRequest when another client holds SubstructureRedirect |
+| SendEvent | ✅ | ✅ | ✅ | ✅ | Opcode 25; delivered with synthetic bit per event-mask/propagate rules, PointerWindow/InputFocus destinations; cross-client input events dropped unless allow_synthetic_events; events to other clients' windows dropped under window_isolation (except selection requestors) |
 
 ### Drawing Operations
 
@@ -139,39 +139,39 @@ This document tracks the implementation status of X11 protocol features across d
 | MapNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated on MapWindow (StructureNotify + parent SubstructureNotify); MapRequest when parent has SubstructureRedirect |
 | UnmapNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated on UnmapWindow / destroy / reparent |
 | DestroyNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated for inferiors then the window; native close sends WM_DELETE_WINDOW (or kills the client) |
-| KeyPress | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_KEYDOWN on Windows; NSEvent keyDown on macOS |
+| KeyPress | ✅ | ✅ | ✅ | 🟡 | X11: upstream keycodes; Windows (scan code) / macOS (kVK) / Wayland report evdev+8 keycodes matching the default keymap |
 | KeyRelease | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_KEYUP on Windows; NSEvent keyUp on macOS |
 | ButtonPress | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_LBUTTONDOWN/etc on Windows; NSEvent mouseDown on macOS |
 | ButtonRelease | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_LBUTTONUP/etc on Windows; NSEvent mouseUp on macOS |
-| MotionNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_MOUSEMOVE on Windows; NSEvent mouseMoved on macOS |
-| EnterNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events (Ancestor/Virtual/Inferior/Nonlinear details) from tracked pointer window, incl. subwindows |
-| LeaveNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events from tracked pointer window, incl. subwindows |
-| FocusIn | ✅ | ✅ | ✅ | 🟡 | Server-generated from SetInputFocus / native focus changes with X11 detail rules |
+| MotionNotify | ✅ | ✅ | ✅ | 🟡 | X11: forwarded from upstream; WM_MOUSEMOVE on Windows; NSEvent mouseMoved on macOS; PointerMotionHint throttling (one Hint event per window until button/key state change, pointer leaves, QueryPointer/GetMotionEvents) |
+| EnterNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events (Ancestor/Virtual/Inferior/Nonlinear details) from tracked pointer window, incl. subwindows; mode Grab/Ungrab on pointer grab (de)activation |
+| LeaveNotify | ✅ | ✅ | ✅ | 🟡 | Server-generated crossing events from tracked pointer window, incl. subwindows; mode Grab/Ungrab on pointer grab (de)activation |
+| FocusIn | ✅ | ✅ | ✅ | 🟡 | Server-generated from SetInputFocus / native focus changes with X11 detail rules; mode Grab/Ungrab/WhileGrabbed for active and passive keyboard grabs |
 | FocusOut | ✅ | ✅ | ✅ | 🟡 | Server-generated from SetInputFocus / native focus changes with X11 detail rules; focus reverts when window becomes unviewable |
 
 ### Input
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| GrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 26; active grab redirects pointer events (owner_events, event mask); AlreadyGrabbed/NotViewable/InvalidTime statuses |
+| GrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 26; active grab redirects pointer events (owner_events, event mask); pointer/keyboard modes Synchronous freeze devices; AlreadyGrabbed/NotViewable/InvalidTime/Frozen statuses; Enter/Leave mode Grab/Ungrab |
 | UngrabPointer | ✅ | ✅ | ✅ | ✅ | Opcode 27; releases the client's active grab |
 | GrabServer | ✅ | ✅ | ✅ | ✅ | Opcode 28 handler; no-op (single client focus) |
 | UngrabServer | ✅ | ✅ | ✅ | ✅ | Opcode 29 handler; no-op |
 | ChangeActivePointerGrab | ✅ | ✅ | ✅ | ✅ | Opcode 30; updates event mask/cursor of the active grab |
-| GrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 28; passive grab stored, activated on matching press (AnyButton/AnyModifier), conflicts -> BadAccess |
+| GrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 28; passive grab stored, activated on matching press (AnyButton/AnyModifier), conflicts -> BadAccess; Synchronous modes freeze with the triggering event kept for ReplayPointer |
 | UngrabButton | ✅ | ✅ | ✅ | ✅ | Opcode 29 |
-| GrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 31; active keyboard grab; policy: denied unless allow_keyboard_grabs or client has focus |
+| GrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 31; active keyboard grab with Synchronous/Asynchronous pointer and keyboard modes; FocusIn/Out mode Grab/Ungrab; policy: denied unless allow_keyboard_grabs or client has focus |
 | UngrabKeyboard | ✅ | ✅ | ✅ | ✅ | Opcode 32 |
-| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; events are never frozen; ReplayPointer/ReplayKeyboard release a sync passive grab and redeliver |
-| GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 33; passive key grab, activated on matching KeyPress, released on key release |
+| AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; full freeze state machine (Xorg semantics): Async/Sync/Replay Pointer and Keyboard, AsyncBoth/SyncBoth; events of frozen devices are queued (motion compressed) and replayed in order on thaw. XI2/XKB state updates are not frozen |
+| GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 33; passive key grab, activated on matching KeyPress (FocusIn/Out mode Grab), released on key release; Synchronous modes freeze, ReplayKeyboard re-checks grabs below the grab window |
 | UngrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 34 |
-| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window, button/modifier state |
+| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window, button/modifier state; re-arms PointerMotionHint |
 | GetMotionEvents | ✅ | ✅ | ✅ | ✅ | Opcode 39 handler; returns empty motion history |
 | TranslateCoords | ✅ | ✅ | ✅ | ✅ | Opcode 40; window-tree absolute coordinates, mapped child at point |
 | WarpPointer | ✅ | ✅ | ✅ | ✅ | Opcode 41 handler; stub (no actual warp) |
 | SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42; None/PointerRoot/window with FocusIn/FocusOut and revert-to handling |
 | GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43; returns current focus and revert-to |
-| QueryKeymap | ✅ | ✅ | ✅ | ✅ | Opcode 44 handler; returns empty keymap |
+| QueryKeymap | ✅ | ✅ | ✅ | ✅ | Opcode 44; logical key state tracked from processed key events |
 
 ### Properties & Atoms
 
@@ -202,6 +202,16 @@ This document tracks the implementation status of X11 protocol features across d
 | RecolorCursor | ✅ | ✅ | 🟡 | 🟡 | Opcode 96 -> Backend::recolor_cursor; X11: RecolorCursor upstream; Windows: bitmap cursors rebuilt (system cursors keep colours); macOS: bitmap cursors rebuilt (system cursors keep colours); Wayland: bitmap cursors re-rendered (theme cursors keep colours) |
 | DefineCursor | ✅ | ✅ | ✅ | 🟡 | X11: ChangeWindowAttributes with CWCursor; SetCursor on Windows; NSCursor.set on macOS |
 
+### Security Policy
+
+| Feature | Status | Notes |
+|---------|--------|-------|
+| window_isolation | ✅ | Enforced (default and strict policies): other clients' windows are invisible to QueryTree/GetWindowAttributes/GetGeometry (BadWindow/BadDrawable, filtered children), GetProperty/ListProperties return nothing, modifying requests (ChangeWindowAttributes, destroy, reparent, map/unmap, configure, circulate, property changes) and KillClient on their resources fail with BadAccess, SendEvent to them is dropped. Selection owners may access the requestor window of a ConvertSelection. Structure events on shared parents (e.g. root SubstructureNotify) still reveal window IDs |
+| allow_synthetic_events | ✅ | Cross-client synthetic input events dropped |
+| allow_keyboard_grabs / allow_pointer_grabs | ✅ | Grabs require focus / pointer ownership when disabled |
+| allow_screen_capture | ✅ | GetImage on other clients' windows → BadAccess when disabled |
+| allow_global_selections | ❌ | Not enforced (pending decision) |
+
 ### Extensions
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
@@ -215,8 +225,8 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | Bell | ✅ | ✅ | ✅ | ✅ | Opcode 104 handler; no-op |
 | QueryBestSize | ✅ | ✅ | ✅ | ✅ | Opcode 97 handler; returns input size as best |
-| ChangeKeyboardMapping | ✅ | ✅ | ✅ | ✅ | Opcode 100 handler; parsed/logged |
-| GetKeyboardMapping | ✅ | ✅ | ✅ | ✅ | Opcode 101 handler; returns basic ASCII mapping |
+| ChangeKeyboardMapping | ✅ | ✅ | ✅ | ✅ | Opcode 100; updates the server keymap (grows keysyms-per-keycode), BadValue checks, MappingNotify to all clients, XKB keymap rebuilt |
+| GetKeyboardMapping | ✅ | ✅ | ✅ | ✅ | Opcode 101; from `Backend::keyboard_layout()` (X11: upstream keymap; others: evdev+8 US layout); BadValue outside min/max keycode |
 | ChangeKeyboardControl | ✅ | ✅ | ✅ | ✅ | Opcode 102 handler; stub |
 | GetKeyboardControl | ✅ | ✅ | ✅ | ✅ | Opcode 103 handler; returns default settings |
 | ChangePointerControl | ✅ | ✅ | ✅ | ✅ | Opcode 105 handler; stub |
@@ -232,8 +242,8 @@ This document tracks the implementation status of X11 protocol features across d
 | ForceScreenSaver | ✅ | ✅ | ✅ | ✅ | Opcode 115 handler; stub (activate/reset) |
 | SetPointerMapping | ✅ | ✅ | ✅ | ✅ | Opcode 116 handler; returns success |
 | GetPointerMapping | ✅ | ✅ | ✅ | ✅ | Opcode 117 handler; returns 1:1 mapping for 5 buttons |
-| SetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 118 handler; returns Success |
-| GetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 119 handler; returns standard 8-modifier mapping |
+| SetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 118; updates the modifier map (Busy if an affected key is down, BadValue for invalid keycodes), MappingNotify |
+| GetModifierMapping | ✅ | ✅ | ✅ | ✅ | Opcode 119; from the backend keyboard layout (same source as GetKeyboardMapping and XKB) |
 | NoOperation | ✅ | ✅ | ✅ | ✅ | Opcode 127 handler; does nothing |
 | GetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 43; returns current focus and revert-to |
 | SetInputFocus | ✅ | ✅ | ✅ | ✅ | Opcode 42; None/PointerRoot/window with FocusIn/FocusOut and revert-to handling |
@@ -261,10 +271,10 @@ This document tracks the implementation status of X11 protocol features across d
 | XEvIE | ❌ Not Implemented | - | Event Interception Extension (deprecated) |
 | XF86-DRI | ❌ Not Implemented | - | XFree86 Direct Rendering |
 | XF86-VidMode | ❌ Not Implemented | - | XFree86 Video Mode |
-| XFIXES | 🟡 Partial | 5.0 | Regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client (`ExtState::cursor_hidden()`, backend hiding TBD); selection/cursor input and barriers still stubs |
+| XFIXES | 🟡 Partial | 5.0 | Regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client and pushed to `Backend::set_cursor_visible` (default no-op; no native backend implements it yet); selection/cursor input and barriers still stubs |
 | Xinerama | ❌ Not Implemented | - | Multi-monitor logical screen |
-| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST. No raw events, grabs always succeed, no device properties |
-| XKB | ✅ Implemented | 1.0 | UseExtension, SelectEvents, GetState, LatchLockState, GetControls, GetMap (all parts, partial ranges), GetCompatMap, GetIndicatorState/Map, GetNamedIndicator, GetNames, PerClientFlags, GetDeviceInfo, ListComponents, GetKbdByName (not loaded), GetGeometry (not found). Keymap derived from core GetKeyboardMapping; StateNotify/IndicatorStateNotify on modifier changes. Set* requests are accepted and ignored |
+| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST; XI2 selections take precedence over the equivalent core event for that client and window. No raw events, grabs always succeed, no device properties |
+| XKB | ✅ Implemented | 1.0 | UseExtension, SelectEvents, GetState, LatchLockState, GetControls, GetMap (all parts, partial ranges), GetCompatMap, GetIndicatorState/Map, GetNamedIndicator, GetNames, PerClientFlags, GetDeviceInfo, ListComponents, GetKbdByName (not loaded), GetGeometry (not found). Keymap and modifier map come from the same backend keyboard layout as the core GetKeyboardMapping/GetModifierMapping (rebuilt on Change*Mapping); StateNotify/IndicatorStateNotify on modifier changes. Set* requests are accepted and ignored |
 | XPrint | ❌ Not Implemented | - | X Print Service (deprecated) |
 | XSELinux | ❌ Not Implemented | - | SELinux security labeling |
 | XTEST | ✅ Implemented | 2.2 | GetVersion, CompareCursor, FakeInput (key/button/motion, absolute and relative) injected through the core input path (grabs, focus, propagation, crossing events) plus XI2 delivery, GrabControl |
@@ -421,7 +431,7 @@ This document tracks the implementation status of X11 protocol features across d
     cursors (CreateCursor / RecolorCursor) rendered into ARGB `wl_shm` cursor buffers
 - **Known Limitations**:
   - Built-in 5x7 bitmap font only (8px advance, matches default server font metrics)
-  - Window borders not drawn: the server does not pass the border pixel/pixmap to backends
+  - Window borders not drawn: `Backend::set_window_border` is not implemented by this backend
   - Top-level window positions are compositor-controlled (X11 x/y ignored)
   - Override-redirect: honoured at CreateWindow only (changing it later via
     ChangeWindowAttributes does not re-map the surface); popups take no input grab and are

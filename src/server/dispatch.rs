@@ -1569,6 +1569,7 @@ impl Server {
         }
         self.focus_saved.remove(&window);
         self.focus_saved.retain(|_, w| *w != window);
+        self.isolation_grants.retain(|(_, w)| *w != window);
         if self.focused_window == window {
             self.focused_window = Window::NONE;
         }
@@ -2067,6 +2068,11 @@ impl Server {
                     property,
                 );
                 self.queue_event(owner.client, event);
+                // Window isolation: the owner may store the converted data
+                // on the requestor window and notify it
+                if owner.client != client {
+                    self.isolation_grants.insert((owner.client, requestor));
+                }
             }
             None => {
                 let event = encode_selection_notify(time, requestor, selection, target, Atom::NONE);
@@ -2126,6 +2132,15 @@ impl Server {
             }
         };
 
+        if self.isolated_from(client, dest) {
+            log::info!(
+                "SendEvent: window isolation dropped event {} from client {} to window 0x{:x}",
+                code,
+                client,
+                dest.id().get()
+            );
+            return Ok(());
+        }
         if !self.security_policy.allow_synthetic_events
             && is_input_event(code)
             && self.window_owner(dest) != client
@@ -3485,6 +3500,66 @@ impl Server {
     // Security policy
     // -----------------------------------------------------------------------
 
+    /// Is `window` hidden from `client` by the window_isolation policy?
+    ///
+    /// With isolation enabled a client may only see and change its own
+    /// windows plus the root and other server-owned windows. Requestor
+    /// windows of selection conversions addressed to the client are
+    /// exempt, so selection transfers keep working.
+    pub fn isolated_from(&self, client: u32, window: Window) -> bool {
+        if !self.security_policy.window_isolation {
+            return false;
+        }
+        let owner = self.window_owner(window);
+        owner != 0 && owner != client && !self.isolation_grants.contains(&(client, window))
+    }
+
+    /// Window-isolation pre-check of a request: requests that would inspect
+    /// another client's window tree fail with BadWindow (BadDrawable for
+    /// GetGeometry), requests that would change another client's windows
+    /// or kill it fail with BadAccess. GetProperty / ListProperties
+    /// (empty replies), QueryTree children and SendEvent (dropped) are
+    /// filtered in their handlers.
+    fn check_isolation(&self, client: u32, opcode: u8, data: &[u8]) -> Option<u8> {
+        if !self.security_policy.window_isolation {
+            return None;
+        }
+        let word = |offset: usize| {
+            data.get(offset..offset + 4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        let foreign = |offset: usize| {
+            word(offset).is_some_and(|id| self.isolated_from(client, Window::new(id)))
+        };
+        let denied = match opcode {
+            // GetWindowAttributes, QueryTree
+            3 | 15 if foreign(0) => Some(error_code::BAD_WINDOW),
+            // GetGeometry
+            14 if foreign(0) => Some(9), // BadDrawable
+            // ChangeWindowAttributes, DestroyWindow, DestroySubwindows,
+            // Map/Unmap(Subwindows), ConfigureWindow, CirculateWindow,
+            // ChangeProperty, DeleteProperty, RotateProperties
+            2 | 4 | 5 | 8..=13 | 18 | 19 | 114 if foreign(0) => Some(error_code::BAD_ACCESS),
+            // ReparentWindow: the window or the new parent
+            7 if foreign(0) || foreign(4) => Some(error_code::BAD_ACCESS),
+            // KillClient on another client's resource
+            113 => word(0)
+                .filter(|&r| r != 0)
+                .and_then(|r| self.resource_owner(r))
+                .filter(|&owner| owner != client)
+                .map(|_| error_code::BAD_ACCESS),
+            _ => None,
+        };
+        if denied.is_some() {
+            log::info!(
+                "Window isolation: denied opcode {} from client {}",
+                opcode,
+                client
+            );
+        }
+        denied
+    }
+
     /// Would reading the contents of `drawable` be screen capture forbidden
     /// by the policy? (GetImage on a window the client did not create)
     pub fn screen_capture_denied(&self, client: u32, drawable: u32) -> bool {
@@ -3503,6 +3578,9 @@ impl Server {
     /// Grabs and SendEvent are policed inside their handlers since their
     /// failure modes are not errors (grab status / silently dropped event).
     pub fn check_request_policy(&self, client: u32, opcode: u8, data: &[u8]) -> Option<u8> {
+        if let Some(code) = self.check_isolation(client, opcode, data) {
+            return Some(code);
+        }
         match opcode {
             73 if data.len() >= 4 => {
                 let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
@@ -4248,7 +4326,10 @@ mod tests {
     #[test]
     fn send_event_policy_blocks_cross_client_input() {
         let mut s = server();
-        s.set_security_policy(crate::security::SecurityPolicy::default());
+        s.set_security_policy(crate::security::SecurityPolicy {
+            window_isolation: false,
+            ..Default::default()
+        });
         let root = s.root_window();
         create(&mut s, C1, 0x10, root, 0, 0, 10, 10);
         let mut key = [0u8; 32];
@@ -4703,5 +4784,574 @@ mod tests {
         assert_eq!(c.width, Some(300));
         assert_eq!(c.stack_mode, Some(1));
         assert_eq!(c.value_mask(), 0x45);
+    }
+
+    fn key_input(code: u8, detail: u8, state: u16) -> DeviceInput {
+        DeviceInput {
+            code,
+            detail,
+            time: 10,
+            root_x: 5,
+            root_y: 5,
+            state,
+        }
+    }
+
+    /// Two mapped top-levels: 0x10 (C1, 0,0 100x100) with child 0x11 (C1),
+    /// and 0x20 (C2) elsewhere. Permissive policy.
+    fn grab_setup() -> Server {
+        let mut s = server();
+        s.set_security_policy(crate::security::SecurityPolicy::permissive());
+        let root = s.root_window();
+        create(&mut s, C1, 0x10, root, 0, 0, 100, 100);
+        create(&mut s, C1, 0x11, w(0x10), 10, 10, 50, 50);
+        create(&mut s, C2, 0x20, root, 200, 0, 100, 100);
+        for id in [0x10, 0x11, 0x20] {
+            s.map_window(w(id), 1).unwrap();
+        }
+        // Pointer inside 0x11
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 20, 20, 0);
+        s.take_client_events(C1);
+        s.take_client_events(C2);
+        s
+    }
+
+    #[test]
+    fn sync_passive_grab_freezes_until_allow_events() {
+        let mut s = grab_setup();
+        let all =
+            event_mask::BUTTON_PRESS | event_mask::BUTTON_RELEASE | event_mask::POINTER_MOTION;
+        select(&mut s, C1, w(0x11), event_mask::BUTTON_PRESS);
+        s.grab_button(PassiveGrab {
+            client: C2,
+            window: w(0x10),
+            detail: 1,
+            modifiers: ANY_MODIFIER,
+            owner_events: false,
+            event_mask: all,
+            pointer_mode: GRAB_MODE_SYNC,
+            keyboard_mode: GRAB_MODE_ASYNC,
+            confine_to: Window::NONE,
+            cursor: 0,
+        })
+        .unwrap();
+
+        press(&mut s, w(0x10), event_code::BUTTON_PRESS, 1, 20, 20, 0);
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::BUTTON_PRESS]
+        );
+        assert_eq!(
+            s.freeze_state(InputDevice::Pointer),
+            FreezeState::FrozenWithEvent
+        );
+        assert!(s.device_frozen(InputDevice::Pointer));
+        assert!(!s.device_frozen(InputDevice::Keyboard));
+
+        // Frozen: motion is queued (and compressed), nothing is delivered
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 21, 21, 0x100);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 22, 22, 0x100);
+        assert!(s.take_client_events(C2).is_empty());
+        assert_eq!(s.sync.queue.len(), 1);
+        assert_eq!(s.last_pointer_x, 20);
+
+        // AllowEvents from another client has no effect
+        s.allow_events(C1, 0, 0);
+        assert!(s.device_frozen(InputDevice::Pointer));
+
+        // SyncPointer: the queued motion is delivered (motion never freezes),
+        // the next button event freezes the pointer again
+        s.allow_events(C2, 1, 0);
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::MOTION_NOTIFY]
+        );
+        assert_eq!(s.last_pointer_x, 22);
+        assert_eq!(
+            s.freeze_state(InputDevice::Pointer),
+            FreezeState::FreezeNextEvent
+        );
+        press(&mut s, w(0x10), event_code::BUTTON_PRESS, 2, 22, 22, 0x100);
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::BUTTON_PRESS]
+        );
+        assert_eq!(
+            s.freeze_state(InputDevice::Pointer),
+            FreezeState::FrozenWithEvent
+        );
+
+        // AsyncPointer thaws; releasing all buttons ends the passive grab
+        press(
+            &mut s,
+            w(0x10),
+            event_code::BUTTON_RELEASE,
+            2,
+            22,
+            22,
+            0x300,
+        );
+        assert!(s.take_client_events(C2).is_empty());
+        s.allow_events(C2, 0, 0);
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::BUTTON_RELEASE]
+        );
+        press(
+            &mut s,
+            w(0x10),
+            event_code::BUTTON_RELEASE,
+            1,
+            22,
+            22,
+            0x100,
+        );
+        assert!(s.pointer_grab.is_none());
+        assert_eq!(
+            s.freeze_state(InputDevice::Pointer),
+            FreezeState::NotGrabbed
+        );
+        assert!(s.sync.queue.is_empty());
+    }
+
+    #[test]
+    fn replay_pointer_delivers_to_the_next_client() {
+        let mut s = grab_setup();
+        select(&mut s, C1, w(0x11), event_mask::BUTTON_PRESS);
+        s.grab_button(PassiveGrab {
+            client: C2,
+            window: w(0x10),
+            detail: 0,
+            modifiers: ANY_MODIFIER,
+            owner_events: false,
+            event_mask: event_mask::BUTTON_PRESS,
+            pointer_mode: GRAB_MODE_SYNC,
+            keyboard_mode: GRAB_MODE_ASYNC,
+            confine_to: Window::NONE,
+            cursor: 0,
+        })
+        .unwrap();
+        press(&mut s, w(0x10), event_code::BUTTON_PRESS, 1, 20, 20, 0);
+        assert_eq!(s.take_client_events(C2).len(), 1);
+        assert!(s.take_client_events(C1).is_empty());
+        // Motion while frozen waits behind the replayed press
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 25, 25, 0x100);
+
+        s.allow_events(C2, 2, 0); // ReplayPointer
+        let ev = s.take_client_events(C1);
+        assert_eq!(codes(&ev), vec![event_code::BUTTON_PRESS]);
+        assert_eq!(u32_at(&ev[0], 12), 0x11);
+        // C1 now holds the implicit grab, the queued motion was processed
+        let grab = s.pointer_grab.clone().unwrap();
+        assert_eq!((grab.client, grab.kind), (C1, GrabKind::Implicit));
+        assert!(!s.device_frozen(InputDevice::Pointer));
+        assert_eq!(s.last_pointer_x, 25);
+        // Replay is only valid when frozen with an event
+        s.allow_events(C2, 2, 0);
+        assert_eq!(s.pointer_grab.unwrap().client, C1);
+    }
+
+    #[test]
+    fn sync_keyboard_grab_freezes_keys_and_pointer() {
+        let mut s = grab_setup();
+        select(&mut s, C1, w(0x11), event_mask::POINTER_MOTION);
+        s.set_input_focus(w(0x10), 1);
+        // Keyboard sync, pointer sync: both devices freeze
+        assert_eq!(
+            s.grab_keyboard(C2, w(0x20), false, GRAB_MODE_SYNC, GRAB_MODE_SYNC, 0),
+            grab_status::SUCCESS
+        );
+        assert_eq!(
+            s.freeze_state(InputDevice::Keyboard),
+            FreezeState::FrozenNoEvent
+        );
+        assert!(s.device_frozen(InputDevice::Pointer));
+        // Another client cannot grab the frozen pointer
+        assert_eq!(
+            s.grab_pointer(C1, w(0x10), false, 0, 1, 1, Window::NONE, 0, 0),
+            grab_status::FROZEN
+        );
+        s.take_client_events(C2);
+        s.handle_key_input(key_input(event_code::KEY_PRESS, 38, 0));
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 30, 30, 0);
+        assert!(s.take_client_events(C2).is_empty());
+        assert!(s.take_client_events(C1).is_empty());
+        assert!(!s.key_is_down(38));
+
+        // SyncKeyboard: the queued press is processed, then the keyboard
+        // freezes again; the pointer stays frozen
+        s.allow_events(C2, 4, 0);
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::KEY_PRESS]
+        );
+        assert!(s.key_is_down(38));
+        assert_eq!(
+            s.freeze_state(InputDevice::Keyboard),
+            FreezeState::FrozenWithEvent
+        );
+        assert!(s.device_frozen(InputDevice::Pointer));
+        assert!(s.take_client_events(C1).is_empty());
+
+        // AsyncKeyboard thaws only the keyboard
+        s.allow_events(C2, 3, 0);
+        s.handle_key_input(key_input(event_code::KEY_RELEASE, 38, 0));
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::KEY_RELEASE]
+        );
+        assert_eq!(s.freeze_state(InputDevice::Keyboard), FreezeState::Thawed);
+        // AsyncBoth needs both devices frozen by the client: no effect
+        s.allow_events(C2, 6, 0);
+        assert!(s.device_frozen(InputDevice::Pointer));
+        // AsyncPointer releases the pointer frozen by the keyboard grab
+        s.allow_events(C2, 0, 0);
+        assert!(!s.device_frozen(InputDevice::Pointer));
+        assert_eq!(
+            codes(&s.take_client_events(C1)),
+            vec![event_code::MOTION_NOTIFY]
+        );
+
+        // SyncBoth then a key event freezes both devices
+        s.grab_keyboard(C2, w(0x20), false, GRAB_MODE_SYNC, GRAB_MODE_SYNC, 0);
+        s.allow_events(C2, 7, 0);
+        assert!(!s.device_frozen(InputDevice::Pointer));
+        assert!(!s.device_frozen(InputDevice::Keyboard));
+        s.handle_key_input(key_input(event_code::KEY_PRESS, 39, 0));
+        assert!(s.device_frozen(InputDevice::Keyboard));
+        assert!(s.device_frozen(InputDevice::Pointer));
+        // AsyncBoth: both frozen by C2, both thaw and queued motion flows
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 31, 31, 0);
+        s.take_client_events(C1);
+        s.allow_events(C2, 6, 0);
+        assert!(!s.device_frozen(InputDevice::Keyboard));
+        assert!(!s.device_frozen(InputDevice::Pointer));
+        assert_eq!(
+            codes(&s.take_client_events(C1)),
+            vec![event_code::MOTION_NOTIFY]
+        );
+
+        // Ungrabbing thaws everything and replays queued events
+        s.grab_keyboard(C2, w(0x20), false, GRAB_MODE_SYNC, GRAB_MODE_SYNC, 0);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 32, 32, 0);
+        assert!(s.take_client_events(C1).is_empty());
+        s.ungrab_keyboard(C2, 0);
+        assert!(!s.device_frozen(InputDevice::Pointer));
+        assert!(!s.device_frozen(InputDevice::Keyboard));
+        assert_eq!(
+            codes(&s.take_client_events(C1)),
+            vec![event_code::MOTION_NOTIFY]
+        );
+    }
+
+    #[test]
+    fn replay_keyboard_reaches_focus_client() {
+        let mut s = grab_setup();
+        select(&mut s, C1, w(0x10), event_mask::KEY_PRESS);
+        s.set_input_focus(w(0x10), 1);
+        s.grab_key(PassiveGrab {
+            client: C2,
+            window: s.root_window(),
+            detail: 38,
+            modifiers: ANY_MODIFIER,
+            owner_events: false,
+            event_mask: 0,
+            pointer_mode: GRAB_MODE_ASYNC,
+            keyboard_mode: GRAB_MODE_SYNC,
+            confine_to: Window::NONE,
+            cursor: 0,
+        })
+        .unwrap();
+        s.take_client_events(C1);
+        s.take_client_events(C2);
+        s.handle_key_input(key_input(event_code::KEY_PRESS, 38, 0));
+        assert!(s
+            .take_client_events(C1)
+            .iter()
+            .all(|e| e[0] != event_code::KEY_PRESS));
+        assert_eq!(
+            codes(&s.take_client_events(C2)),
+            vec![event_code::KEY_PRESS]
+        );
+        assert_eq!(
+            s.freeze_state(InputDevice::Keyboard),
+            FreezeState::FrozenWithEvent
+        );
+        s.allow_events(C2, 5, 0); // ReplayKeyboard
+        assert!(s.keyboard_grab.is_none());
+        let ev = s.take_client_events(C1);
+        assert!(ev
+            .iter()
+            .any(|e| e[0] == event_code::KEY_PRESS && u32_at(e, 12) == 0x10));
+    }
+
+    #[test]
+    fn grab_activation_generates_grab_and_ungrab_crossings() {
+        let mut s = grab_setup();
+        let crossing = event_mask::ENTER_WINDOW | event_mask::LEAVE_WINDOW;
+        select(&mut s, C1, w(0x11), crossing);
+        select(&mut s, C2, w(0x20), crossing);
+        assert_eq!(
+            s.grab_pointer(C2, w(0x20), false, crossing, 1, 1, Window::NONE, 0, 0),
+            grab_status::SUCCESS
+        );
+        // Leave(Grab) on the pointer window, Enter(Grab) on the grab window
+        let ev = s.take_client_events(C1);
+        assert_eq!(codes(&ev), vec![event_code::LEAVE_NOTIFY]);
+        assert_eq!(
+            (ev[0][1], ev[0][30]),
+            (detail::NONLINEAR, crossing_mode::GRAB)
+        );
+        let ev = s.take_client_events(C2);
+        assert_eq!(codes(&ev), vec![event_code::ENTER_NOTIFY]);
+        assert_eq!(ev[0][30], crossing_mode::GRAB);
+        s.ungrab_pointer(C2, 0);
+        let ev = s.take_client_events(C2);
+        assert_eq!(codes(&ev), vec![event_code::LEAVE_NOTIFY]);
+        assert_eq!(ev[0][30], crossing_mode::UNGRAB);
+        let ev = s.take_client_events(C1);
+        assert_eq!(codes(&ev), vec![event_code::ENTER_NOTIFY]);
+        assert_eq!(ev[0][30], crossing_mode::UNGRAB);
+
+        // Passive key grab activation: FocusOut/FocusIn with mode Grab
+        select(&mut s, C1, w(0x10), event_mask::FOCUS_CHANGE);
+        select(&mut s, C2, w(0x20), event_mask::FOCUS_CHANGE);
+        s.set_input_focus(w(0x10), 1);
+        s.take_client_events(C1);
+        s.grab_key(PassiveGrab {
+            client: C2,
+            window: w(0x20),
+            detail: 0,
+            modifiers: ANY_MODIFIER,
+            owner_events: false,
+            event_mask: 0,
+            pointer_mode: 1,
+            keyboard_mode: 1,
+            confine_to: Window::NONE,
+            cursor: 0,
+        })
+        .unwrap();
+        // Focus inside 0x20 so its passive grab is on the key path
+        s.set_input_focus(w(0x20), 1);
+        s.take_client_events(C1);
+        s.take_client_events(C2);
+        s.handle_key_input(key_input(event_code::KEY_PRESS, 38, 0));
+        assert!(s.keyboard_grab.is_some());
+        s.handle_key_input(key_input(event_code::KEY_RELEASE, 38, 0));
+        assert!(s.keyboard_grab.is_none());
+        // Grab and focus window coincide: no focus events
+        assert!(s
+            .take_client_events(C2)
+            .iter()
+            .all(|e| e[0] != event_code::FOCUS_IN && e[0] != event_code::FOCUS_OUT));
+
+        // Active grab on another window: FocusOut(Grab) then FocusIn(Grab)
+        s.set_input_focus(w(0x10), 1);
+        s.take_client_events(C1);
+        s.take_client_events(C2);
+        s.grab_keyboard(C2, w(0x20), false, 1, 1, 0);
+        let ev = s.take_client_events(C1);
+        assert_eq!(codes(&ev), vec![event_code::FOCUS_OUT]);
+        assert_eq!(ev[0][8], crossing_mode::GRAB);
+        let ev = s.take_client_events(C2);
+        assert_eq!(codes(&ev), vec![event_code::FOCUS_IN]);
+        assert_eq!(ev[0][8], crossing_mode::GRAB);
+        s.ungrab_keyboard(C2, 0);
+        assert_eq!(s.take_client_events(C2)[0][8], crossing_mode::UNGRAB);
+        assert_eq!(s.take_client_events(C1)[0][8], crossing_mode::UNGRAB);
+    }
+
+    #[test]
+    fn pointer_motion_hint_throttles_motion() {
+        let mut s = grab_setup();
+        select(
+            &mut s,
+            C1,
+            w(0x11),
+            event_mask::POINTER_MOTION | event_mask::POINTER_MOTION_HINT,
+        );
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 21, 21, 0);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 22, 22, 0);
+        let ev = s.take_client_events(C1);
+        assert_eq!(codes(&ev), vec![event_code::MOTION_NOTIFY]);
+        assert_eq!(ev[0][1], 1); // NotifyHint
+                                 // QueryPointer re-arms the hint
+        s.reset_motion_hint();
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 23, 23, 0);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 24, 24, 0);
+        assert_eq!(s.take_client_events(C1).len(), 1);
+        // A key state change re-arms it too
+        s.handle_key_input(key_input(event_code::KEY_PRESS, 38, 0));
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 25, 25, 0);
+        assert_eq!(
+            codes(&s.take_client_events(C1)),
+            vec![event_code::MOTION_NOTIFY]
+        );
+        // Without the hint every motion is reported with detail Normal
+        select(&mut s, C1, w(0x11), event_mask::POINTER_MOTION);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 26, 26, 0);
+        press(&mut s, w(0x10), event_code::MOTION_NOTIFY, 0, 27, 27, 0);
+        let ev = s.take_client_events(C1);
+        assert_eq!(ev.len(), 2);
+        assert_eq!(ev[1][1], 0);
+    }
+
+    #[test]
+    fn circulate_window_restacks_and_notifies() {
+        let mut s = server();
+        s.set_security_policy(crate::security::SecurityPolicy::permissive());
+        let root = s.root_window();
+        create(&mut s, C1, 0x10, root, 0, 0, 200, 200);
+        create(&mut s, C1, 0x11, w(0x10), 0, 0, 50, 50);
+        create(&mut s, C1, 0x12, w(0x10), 25, 25, 50, 50);
+        create(&mut s, C1, 0x13, w(0x10), 100, 100, 10, 10); // overlaps nothing
+        for id in [0x10, 0x11, 0x12, 0x13] {
+            s.map_window(w(id), C1).unwrap();
+        }
+        select(&mut s, C2, w(0x10), event_mask::SUBSTRUCTURE_NOTIFY);
+        select(
+            &mut s,
+            C1,
+            w(0x11),
+            event_mask::EXPOSURE | event_mask::STRUCTURE_NOTIFY,
+        );
+        s.take_client_events(C1);
+
+        // RaiseLowest: 0x11 is occluded by 0x12 and goes to the top
+        s.circulate_window(w(0x10), 0, C1).unwrap();
+        assert_eq!(s.get_children(w(0x10)), vec![w(0x12), w(0x13), w(0x11)]);
+        let ev = s.take_client_events(C2);
+        assert_eq!(codes(&ev), vec![event_code::CIRCULATE_NOTIFY]);
+        assert_eq!(
+            (u32_at(&ev[0], 4), u32_at(&ev[0], 8), ev[0][16]),
+            (0x10, 0x11, 0)
+        );
+        let ev = s.take_client_events(C1);
+        assert_eq!(
+            codes(&ev),
+            vec![event_code::CIRCULATE_NOTIFY, event_code::EXPOSE]
+        );
+
+        // LowerHighest: 0x11 occludes 0x12 and goes to the bottom
+        s.circulate_window(w(0x10), 1, C1).unwrap();
+        assert_eq!(s.get_children(w(0x10)), vec![w(0x11), w(0x12), w(0x13)]);
+        assert_eq!(s.take_client_events(C2)[0][16], 1);
+
+        // Nothing occluded: no-op
+        s.unmap_window(w(0x12)).unwrap();
+        s.take_client_events(C2);
+        s.circulate_window(w(0x10), 0, C1).unwrap();
+        assert!(s.take_client_events(C2).is_empty());
+        s.map_window(w(0x12), C1).unwrap();
+        s.take_client_events(C2);
+
+        // SubstructureRedirect by another client: CirculateRequest only
+        select(&mut s, C2, w(0x10), event_mask::SUBSTRUCTURE_REDIRECT);
+        s.circulate_window(w(0x10), 0, C1).unwrap();
+        let ev = s.take_client_events(C2);
+        assert_eq!(codes(&ev), vec![event_code::CIRCULATE_REQUEST]);
+        assert_eq!((u32_at(&ev[0], 4), u32_at(&ev[0], 8)), (0x10, 0x11));
+        assert_eq!(s.get_children(w(0x10))[0], w(0x11));
+    }
+
+    #[test]
+    fn border_and_reparent_reach_the_backend() {
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = Server::new(Box::new(NullBackend::new().with_log(log.clone()))).unwrap();
+        s.register_client();
+        let root = s.root_window();
+        create(&mut s, C1, 0x10, root, 0, 0, 100, 100);
+        create(&mut s, C1, 0x11, root, 0, 0, 10, 10);
+        let attrs = WindowAttributes::parse(1 << 3, &0xff0000u32.to_le_bytes());
+        assert_eq!(attrs.border_pixel, Some(0xff0000));
+        s.apply_window_attributes(w(0x11), C1, &attrs).unwrap();
+        s.apply_window_attributes(w(0x11), C1, &attrs).unwrap(); // unchanged
+        let changes = WindowChanges {
+            border_width: Some(3),
+            ..Default::default()
+        };
+        s.configure_window(w(0x11), &changes, C1).unwrap();
+        s.reparent_window(w(0x11), w(0x10), 5, 6, C1).unwrap();
+        let bw11 = s.windows[&w(0x11)].0;
+        let bw10 = s.windows[&w(0x10)].0;
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec![
+                format!("border {} 0 Some(16711680)", bw11),
+                format!("border {} 3 Some(16711680)", bw11),
+                format!("reparent {} Some({}) 5 6", bw11, bw10),
+            ]
+        );
+    }
+
+    #[test]
+    fn window_isolation_policy() {
+        let mut s = server();
+        s.set_security_policy(crate::security::SecurityPolicy::default());
+        let root = s.root_window();
+        create(&mut s, C1, 0x10, root, 0, 0, 10, 10);
+        create(&mut s, C2, 0x20, root, 0, 0, 10, 10);
+        let req = |id: u32| id.to_le_bytes().to_vec();
+        // Inspecting or changing another client's window is refused
+        assert_eq!(
+            s.check_request_policy(C2, 15, &req(0x10)),
+            Some(error_code::BAD_WINDOW)
+        );
+        assert_eq!(
+            s.check_request_policy(C2, 3, &req(0x10)),
+            Some(error_code::BAD_WINDOW)
+        );
+        assert_eq!(s.check_request_policy(C2, 14, &req(0x10)), Some(9));
+        for opcode in [2, 4, 8, 10, 12, 13, 18, 19] {
+            assert_eq!(
+                s.check_request_policy(C2, opcode, &req(0x10)),
+                Some(error_code::BAD_ACCESS),
+                "opcode {}",
+                opcode
+            );
+        }
+        let mut reparent = req(0x20);
+        reparent.extend_from_slice(&req(0x10));
+        assert_eq!(
+            s.check_request_policy(C2, 7, &reparent),
+            Some(error_code::BAD_ACCESS)
+        );
+        assert_eq!(
+            s.check_request_policy(C2, 113, &req(0x10)),
+            Some(error_code::BAD_ACCESS)
+        );
+        // Own windows and the root are fine
+        assert_eq!(s.check_request_policy(C2, 15, &req(0x20)), None);
+        assert_eq!(s.check_request_policy(C2, 15, &req(root.id().get())), None);
+        assert_eq!(s.check_request_policy(C2, 18, &req(root.id().get())), None);
+        assert!(s.isolated_from(C2, w(0x10)));
+        assert!(!s.isolated_from(C1, w(0x10)));
+
+        // SendEvent into another client's window is dropped
+        let mut notify = [0u8; 32];
+        notify[0] = event_code::SELECTION_NOTIFY;
+        s.send_event(C2, false, 0x10, 0, notify).unwrap();
+        assert!(s.take_client_events(C1).is_empty());
+
+        // ...unless C1 asked C2 to convert a selection into that window
+        let primary = Atom::new(1);
+        s.set_selection_owner(C2, w(0x20), primary, 0).unwrap();
+        s.convert_selection(C1, w(0x10), primary, Atom::new(31), Atom::new(1), 0)
+            .unwrap();
+        assert!(!s.isolated_from(C2, w(0x10)));
+        assert_eq!(s.check_request_policy(C2, 18, &req(0x10)), None);
+        s.send_event(C2, false, 0x10, 0, notify).unwrap();
+        assert_eq!(
+            codes(&s.take_client_events(C1)),
+            vec![event_code::SELECTION_NOTIFY | 0x80]
+        );
+        // The grant ends with the window
+        s.destroy_window(w(0x10)).unwrap();
+        assert!(s.isolation_grants.is_empty());
+
+        // Disabled isolation allows everything
+        s.set_security_policy(crate::security::SecurityPolicy::permissive());
+        assert_eq!(s.check_request_policy(C1, 15, &req(0x20)), None);
+        assert!(!s.isolated_from(C1, w(0x20)));
     }
 }

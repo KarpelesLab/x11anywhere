@@ -289,13 +289,15 @@ fn handle_client<S: TimeoutStream>(
                     client_id,
                 )?,
                 14 => handle_get_geometry(&mut stream, &header, &request_data, &server)?,
-                15 => handle_query_tree(&mut stream, &header, &request_data, &server)?,
+                15 => handle_query_tree(&mut stream, &header, &request_data, &server, client_id)?,
                 16 => handle_intern_atom(&mut stream, &header, &request_data, &server)?,
                 17 => handle_get_atom_name(&mut stream, &header, &request_data, &server)?,
                 18 => handle_change_property(&mut stream, &header, &request_data, &server)?,
                 19 => handle_delete_property(&mut stream, &header, &request_data, &server)?,
-                20 => handle_get_property(&mut stream, &header, &request_data, &server)?,
-                21 => handle_list_properties(&mut stream, &header, &request_data, &server)?,
+                20 => handle_get_property(&mut stream, &header, &request_data, &server, client_id)?,
+                21 => {
+                    handle_list_properties(&mut stream, &header, &request_data, &server, client_id)?
+                }
                 22 => handle_set_selection_owner(
                     &mut stream,
                     &header,
@@ -2307,6 +2309,7 @@ fn handle_query_tree<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Parse QueryTree request: window(4)
     if data.len() < 4 {
@@ -2335,8 +2338,9 @@ fn handle_query_tree<S: Write>(
         root
     };
 
-    // Get actual children of this window
-    let children = server.get_children(window);
+    // Children in stacking order; window isolation hides other clients' windows
+    let mut children = server.get_children(window);
+    children.retain(|&c| !server.isolated_from(client_id, c));
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
@@ -2774,6 +2778,7 @@ fn handle_get_property<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Format: delete(header), window(4), property(4), type(4), long_offset(4), long_length(4)
     if data.len() < 20 {
@@ -2798,6 +2803,15 @@ fn handle_get_property<S: Write>(
     );
 
     let mut server = server.lock().unwrap();
+    if server.isolated_from(client_id, crate::protocol::Window::new(window)) {
+        // Window isolation: other clients' properties read as nonexistent
+        let encoder =
+            crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
+        let bytes =
+            encoder.encode_get_property_reply(sequence, 0, crate::protocol::Atom::NONE, 0, &[]);
+        stream.write_all(&bytes)?;
+        return Ok(());
+    }
     match server.get_property_request(
         crate::protocol::Window::new(window),
         crate::protocol::Atom::new(property),
@@ -2836,6 +2850,7 @@ fn handle_list_properties<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Parse ListProperties request: window(4)
     if data.len() < 4 {
@@ -2850,11 +2865,16 @@ fn handle_list_properties<S: Write>(
     let sequence = u16::from_le_bytes([header[2], header[3]]);
 
     let server = server.lock().unwrap();
-    let properties = server.list_properties(crate::protocol::Window::new(window));
+    let w = crate::protocol::Window::new(window);
+    let properties = if server.isolated_from(client_id, w) {
+        Vec::new() // window isolation: other clients' properties are hidden
+    } else {
+        server.list_properties(w)
+    };
 
     // Encode reply: reply(1), pad(1), sequence(2), length(4), num_atoms(2), pad(22), atoms(n*4)
     let num_atoms = properties.len() as u16;
-    let reply_length = (num_atoms as u32 + 5) / 2; // 4-byte units after header
+    let reply_length = num_atoms as u32; // 4-byte units after the 32-byte header
     let mut reply = vec![0u8; 32 + properties.len() * 4];
 
     reply[0] = 1; // Reply
