@@ -192,7 +192,9 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | SetSelectionOwner | ✅ | ✅ | ✅ | ✅ | Opcode 22; timestamp checks, SelectionClear to previous owner; reverts to None when owner window/client goes away |
 | GetSelectionOwner | ✅ | ✅ | ✅ | ✅ | Server-side selection tracking; opcode 23 handler |
-| ConvertSelection | ✅ | ✅ | ✅ | ✅ | Opcode 24; SelectionRequest to owner, or SelectionNotify(property=None) without owner |
+| ConvertSelection | ✅ | ✅ | ✅ | ✅ | Opcode 24; SelectionRequest to owner, or SelectionNotify(property=None) without owner; answered by the clipboard bridge when it owns the selection |
+| Native clipboard bridge (CLIPBOARD) | ✅ | 🟡 | 🟡 | 🟡 | `src/server/clipboard.rs`: a native change makes a hidden server window the owner (SelectionClear to the X owner); it answers TARGETS, TIMESTAMP, UTF8_STRING, STRING, TEXT, text/plain(;charset=utf-8) itself, INCR above ~256 KiB. A new X owner is converted to UTF8_STRING (fallback STRING, INCR supported) once no pointer button is held and the text is pushed to the native clipboard; echoes are ignored, and the bridge keeps serving the text after the X owner exits. `SecurityPolicy::clipboard_bridge` (on by default, off in strict). X11: hidden upstream window owns the upstream selection, XFIXES selection notify (GetSelectionOwner polling fallback); smoke-tested with Xvfb + xclip both ways incl. 800 KB INCR. Windows: CF_UNICODETEXT + AddClipboardFormatListener on a clipboard thread (not runtime-tested). macOS: NSPasteboard.general with changeCount polling (Swift not compiled here, not runtime-tested). Wayland: wl_data_device source/offer via pipe; changes seen only while one of our windows has keyboard focus (not runtime-tested) |
+| Native clipboard bridge (PRIMARY) | ✅ | ⚪ | ⚪ | 🟡 | X11 upstream PRIMARY (smoke-tested); Wayland zwp_primary_selection_v1 when the compositor offers it (not runtime-tested); Windows/macOS have no PRIMARY equivalent, PRIMARY stays X-only |
 
 ### Cursors
 
@@ -213,6 +215,7 @@ This document tracks the implementation status of X11 protocol features across d
 | allow_keyboard_grabs / allow_pointer_grabs | ✅ | Grabs require focus / pointer ownership when disabled |
 | allow_screen_capture | ✅ | GetImage on other clients' windows → BadAccess when disabled |
 | allow_global_selections | ❌ | Not enforced (pending decision) |
+| clipboard_bridge | ✅ | Native clipboard bridge on/off (default and permissive: on; strict: off) |
 
 ### Extensions
 
@@ -254,7 +257,7 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Extension | Status | Version | Notes |
 |-----------|--------|---------|-------|
-| BIG-REQUESTS | ✅ Implemented | - | Enable returns max 4MB request size |
+| BIG-REQUESTS | ✅ Implemented | - | Enable returns max 4MB request size; extended-length requests are read by the listener |
 | COMPOSITE | 🟡 Partial | 0.4 | QueryVersion, Redirect/Unredirect, NameWindowPixmap, GetOverlayWindow |
 | DAMAGE | ✅ Implemented | 1.1 | Create/Destroy/Subtract/Add with real damage regions; DamageNotify for Raw/Delta/BoundingBox/NonEmpty levels from core drawing (listener hook), ShmPutImage and RENDER Trapezoids; damage on child windows reported to ancestors |
 | DPMS | ❌ Not Implemented | - | Display Power Management Signaling |
@@ -441,7 +444,8 @@ This document tracks the implementation status of X11 protocol features across d
   - Override-redirect: honoured at CreateWindow only (changing it later via
     ChangeWindowAttributes does not re-map the surface); popups take no input grab and are
     re-created (not repositioned) on move
-  - No clipboard bridging to Wayland data devices
+  - Clipboard bridging (wl_data_device, primary selection) only sees native changes while
+    one of our windows has keyboard focus (compositor rule); not runtime-tested
 
 ---
 
