@@ -10,6 +10,12 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# One run per branch at a time: screenshot commits from overlapping runs
+# conflict; a newer pending run replaces an older pending one
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   xorg-apps-linux:
     name: X11 Apps Test (Linux)
