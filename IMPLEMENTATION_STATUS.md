@@ -45,7 +45,7 @@ This document tracks the implementation status of X11 protocol features across d
 | Window borders | ✅ | 🟡 | 🟡 | ✅ | `Backend::set_window_border`: X11 border pixel/width upstream; Windows paints child borders in the non-client area (WM_NCCALCSIZE/WM_NCPAINT); macOS paints child borders into the parent buffer on map/configure/change, clipped to their visible part; Wayland composites child borders (outside width/height). Border pixmaps (`src/server/border.rs`): the pixmap contents are copied when set, tiled with the origin at the window interior; new windows and CopyFromParent copy the parent's border pixel or tile (root border = black). X11: CWBorderPixmap upstream (smoke-tested with Xvfb + python-xlib, incl. inherited tiles); Windows: pattern brush in WM_NCPAINT (not runtime-tested); macOS: Tiled GC fill (Swift not compiled here); Wayland: `softraster::draw_frame_tiled` (unit-tested). Top-level windows use the native frame on Windows/macOS/Wayland: the X11 border width of top-level windows is ignored there (not drawn, not part of the native window size) |
 | GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; real class, map state, override-redirect, all/your event masks, do-not-propagate, gravity |
 | GetGeometry | ✅ | ✅ | ✅ | ✅ | Server-side; returns window/drawable geometry |
-| QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy (other clients' windows hidden under window_isolation) |
+| QueryTree | ✅ | ✅ | ✅ | ✅ | Server-side; returns window hierarchy (other clients' windows hidden under window_isolation); BadWindow for unknown windows |
 | RaiseWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos(HWND_TOP) on Windows, orderFront on macOS |
 | LowerWindow | ✅ | ✅ | ✅ | 🟡 | SetWindowPos(HWND_BOTTOM) on Windows, orderBack on macOS |
 | DestroySubwindows | ✅ | ✅ | ✅ | ✅ | Opcode 5; destroys all child windows |
@@ -113,13 +113,13 @@ This document tracks the implementation status of X11 protocol features across d
 | UninstallColormap | ✅ | ✅ | ✅ | ✅ | Opcode 82 handler; TrueColor no-op |
 | ListInstalledColormaps | ✅ | ✅ | ✅ | ✅ | Opcode 83 handler; returns default colormap |
 | AllocColor | ✅ | ✅ | ✅ | ✅ | Opcode 84 handler; RGB to pixel (TrueColor) |
-| AllocNamedColor | ✅ | ✅ | ✅ | ✅ | Opcode 85 handler; named color lookup (70+ colors) |
+| AllocNamedColor | ✅ | ✅ | ✅ | ✅ | Opcode 85 handler; full X color database (`protocol::rgb`, rgb.txt: 676 names, case/spaces ignored); unknown name -> BadName |
 | AllocColorCells | ✅ | ✅ | ✅ | ✅ | Opcode 86 handler; returns Alloc error (TrueColor) |
 | AllocColorPlanes | ✅ | ✅ | ✅ | ✅ | Opcode 87 handler; returns Alloc error (TrueColor) |
 | FreeColors | ✅ | ✅ | ✅ | ✅ | Opcode 88 handler; TrueColor no-op |
 | StoreColors | ✅ | ✅ | ✅ | ✅ | Opcode 89 handler; returns Access error (TrueColor) |
 | StoreNamedColor | ✅ | ✅ | ✅ | ✅ | Opcode 90 handler; returns Access error (TrueColor) |
-| LookupColor | ✅ | ✅ | ✅ | ✅ | Opcode 92 handler; named color lookup |
+| LookupColor | ✅ | ✅ | ✅ | ✅ | Opcode 92 handler; same color database; unknown name -> BadName |
 
 ### Fonts
 
@@ -169,7 +169,7 @@ This document tracks the implementation status of X11 protocol features across d
 | AllowEvents | ✅ | ✅ | ✅ | ✅ | Opcode 35; full freeze state machine (Xorg semantics): Async/Sync/Replay Pointer and Keyboard, AsyncBoth/SyncBoth; events of frozen devices are queued (motion compressed) and replayed in order on thaw; the XI2, XI2 raw and XKB StateNotify side of each device event is queued and replayed with it |
 | GrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 33; passive key grab, activated on matching KeyPress (FocusIn/Out mode Grab), released on key release; Synchronous modes freeze, ReplayKeyboard re-checks grabs below the grab window |
 | UngrabKey | ✅ | ✅ | ✅ | ✅ | Opcode 34 |
-| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window, button/modifier state; re-arms PointerMotionHint |
+| QueryPointer | ✅ | ✅ | ✅ | ✅ | Opcode 38; tracked pointer position, child window (None for other clients' windows under window_isolation), button/modifier state; re-arms PointerMotionHint |
 | GetMotionEvents | ✅ | ✅ | ✅ | ✅ | Opcode 39 handler; returns empty motion history |
 | TranslateCoords | ✅ | ✅ | ✅ | ✅ | Opcode 40; window-tree absolute coordinates, mapped child at point |
 | WarpPointer | ✅ | ✅ | ✅ | ✅ | Opcode 41 handler; stub (no actual warp) |
@@ -225,6 +225,7 @@ This document tracks the implementation status of X11 protocol features across d
 |---------|-----|---------|-------|---------|-------|
 | QueryExtension | ✅ | ✅ | ✅ | ✅ | Returns extension info from server registry |
 | ListExtensions | ✅ | ✅ | ✅ | ✅ | Lists all registered extensions |
+| Request validation | ✅ | ✅ | ✅ | ✅ | Every request is checked before dispatch (`protocol::limits`, minimum sizes from xcb-proto): unknown core opcodes (0, 120-126) and unknown extension majors/minors get BadRequest, requests shorter than their fixed part get BadLength (RENDER validates its own requests). Unit tests send every unknown minor of every extension, every truncated request and check that each request with a reply always gets a reply or an error |
 
 ### Miscellaneous
 
@@ -260,7 +261,7 @@ This document tracks the implementation status of X11 protocol features across d
 | Extension | Status | Version | Notes |
 |-----------|--------|---------|-------|
 | BIG-REQUESTS | ✅ Implemented | - | Enable returns max 4MB request size; extended-length requests are read by the listener |
-| COMPOSITE | 🟡 Partial | 0.4 | QueryVersion, Redirect/Unredirect, NameWindowPixmap, GetOverlayWindow |
+| COMPOSITE | 🟡 Partial | 0.4 | QueryVersion, Redirect/Unredirect, NameWindowPixmap, GetOverlayWindow (stubs: no off-screen redirection); CreateRegionFromBorderClip creates an XFIXES region from the window's bounding shape |
 | DAMAGE | ✅ Implemented | 1.1 | Create/Destroy/Subtract/Add with real damage regions; DamageNotify for Raw/Delta/BoundingBox/NonEmpty levels from core drawing (listener hook), ShmPutImage and all RENDER drawing (Composite, FillRectangles, Trapezoids/Triangles/TriStrip/TriFan, AddTraps, CompositeGlyphs: the drawn area after clipping, plus alpha maps and IncludeInferiors descendants); damage on child windows reported to ancestors. Tight bounds: points per pixel, lines per segment widened by line width (miter length for wide miter lines), text per string from font ascent/descent and advance estimate |
 | DPMS | ❌ Not Implemented | - | Display Power Management Signaling |
 | DRI2 | ❌ Not Implemented | - | Direct Rendering Infrastructure 2 |
@@ -268,19 +269,19 @@ This document tracks the implementation status of X11 protocol features across d
 | GLX | ❌ Not Implemented | - | OpenGL for X11 |
 | MIT-SHM | ✅ Implemented (Unix) | 1.2 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage; shared pixmaps (CreatePixmap): segment uploaded before requests that use the pixmap, drawing read back into the segment after (shadow copy skips unchanged uploads; RENDER alpha shadow kept in sync both ways); AttachFd/CreateSegment with SCM_RIGHTS fd passing on the Unix socket (memfd on Linux). Not registered on non-Unix |
 | Present | ❌ Not Implemented | - | Vsynced presentation |
-| RANDR | 🟡 Partial | 1.5 | QueryVersion, GetScreenResources, GetOutputInfo, GetCrtcInfo, Gamma, Providers |
+| RANDR | ✅ Implemented | 1.6 | `src/server/extensions/randr.rs`: every request of RANDR 1.0-1.6 (minor 0-46). One CRTC driving one output ("default") with one mode matching the backend screen size, one provider (no offload capabilities). GetScreenInfo/SetScreenConfig (1.0), GetScreenSizeRange (min = max = current), SetScreenSize/SetCrtcConfig/SetPanning succeed only for the current configuration (else BadValue / Failed / InvalidConfigTime), GetScreenResources(Current), Get/SetOutputPrimary, output and provider properties (none by default: no EDID; Configure/Change/Delete/Get/List/Query with range/valid-value checks and property notifications), Create/DestroyMode, Add/DeleteOutputMode, Get/SetCrtcGamma (stored), Get/SetCrtcTransform (stored, not applied), GetMonitors/SetMonitor/DeleteMonitor, CreateLease -> BadMatch, FreeLease -> BadLease. RRSelectInput with RRScreenChangeNotify and RRNotify (CrtcChange, OutputChange, OutputProperty, ProviderProperty); `BackendEvent::ScreenChanged` (X11 backend: upstream root resized) resizes the root window and notifies. Verified with xrandr (query, --verbose, --listmonitors, --listproviders, --auto) and an Xvfb resize |
 | Record | ❌ Not Implemented | - | Input recording/playback |
 | RENDER | ✅ Implemented | 0.11 | Software compositing for every backend (`src/server/extensions/render*`): pictures with all attributes (repeat None/Normal/Pad/Reflect, clip rectangles and clip masks, component alpha, poly edge), projective transforms with nearest/bilinear/convolution filters; Composite with all PictOps (Porter-Duff, Add, Saturate, Disjoint*, Conjoint*, PDF blend modes) and masks; FillRectangles; Trapezoids/Triangles/TriStrip/TriFan/AddTraps with antialiased (a8) or sharp (a1) coverage; glyph sets (a1/a8/argb32, Reference/Free/AddGlyphs/FreeGlyphs) and CompositeGlyphs8/16/32 with or without mask format; Solid/Linear/Radial/Conical sources; CreateCursor/CreateAnimCursor mapped to two-colour bitmap cursors (first frame only). Formats a8r8g8b8, x8r8g8b8, a8, a1. Depth-32/8 pixmaps have server-side shadow contents (alpha kept even when the backend drops it); windows/other pixmaps are read with get_image and written with put_image. Alpha maps (pixmap pictures; alpha read from and written to the map, as pixman). Source and mask clips (clip rectangles, clip masks, XFIXES SetPictureClipRegion) restrict the composite region like X.Org. Window destinations: ClipByChildren excludes mapped children, IncludeInferiors also writes into mapped descendants of the same depth. MIT-SHM: segment uploads and ShmPutImage update the depth-32/8 shadows, shared pixmaps drawn by RENDER are written back to their segments (alpha from the shadow). Only direct formats exist: QueryPictIndexValues fails with BadMatch. QueryDithers, Scale, ColorTrapezoids, ColorTriangles, Transform and AddGlyphsFromPicture return BadImplementation (as X.Org). Not implemented: indexed formats, XFIXES CreateRegionFromPicture, window borders under IncludeInferiors. X11 backend runtime-tested (xclock -render, xclock -digital, xeyes -render, xfd -fa, an XRender test client: pixel-identical to Xvfb within 1/255); Windows/macOS/Wayland only compiled |
 | Resource (XRes) | ❌ Not Implemented | - | Resource usage tracking |
 | Screensaver | ❌ Not Implemented | - | Screen saver control |
 | SHAPE | ✅ Implemented | 1.1 | All requests; server-side Bounding/Clip/Input regions, per-client ShapeNotify. Native windows are not shaped by backends and input shapes are not used for hit-testing |
-| SYNC | 🟡 Partial | 3.1 | Initialize, Counters, Alarms, Fences, Priority |
+| SYNC | 🟡 Partial | 3.1 | Initialize, Counters, Alarms, Fences, Priority (stubs: counters are not tracked, Await/AwaitFence return immediately) |
 | XEvIE | ❌ Not Implemented | - | Event Interception Extension (deprecated) |
 | XF86-DRI | ❌ Not Implemented | - | XFree86 Direct Rendering |
 | XF86-VidMode | ❌ Not Implemented | - | XFree86 Video Mode |
-| XFIXES | 🟡 Partial | 5.0 | Regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client and pushed to `Backend::set_cursor_visible` (default no-op; no native backend implements it yet); selection/cursor input and barriers still stubs |
+| XFIXES | 🟡 Partial | 5.0 | Get/SetClientDisconnectMode (6.0) answered; regions are real objects (Create/FromBitmap/FromWindow, Set/Copy/Union/Intersect/Subtract/Invert/Translate/Extents/Expand, Fetch, SetWindowShapeRegion); Hide/ShowCursor tracked per client and pushed to `Backend::set_cursor_visible` (default no-op; no native backend implements it yet); selection/cursor input and barriers still stubs |
 | Xinerama | ❌ Not Implemented | - | Multi-monitor logical screen |
-| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST through the core input path (grabs, freezing); XI2 selections take precedence over the equivalent core event for that client and window; implicit XI2 grabs on ButtonPress; raw events (RawKey/Button/Motion) to root selectors regardless of grabs; XIGrabDevice/XIUngrabDevice/XIAllowEvents and XIPassiveGrabDevice/XIPassiveUngrabDevice (button, keycode) use the core grab machinery (Enter/FocusIn/touch passive grabs reported as failed); XIChangeHierarchy -> BadImplementation; no device properties (empty lists) |
+| XInputExtension | 🟡 Partial | 2.3 | XI1 GetExtensionVersion/ListInputDevices/OpenDevice; XI2 QueryVersion/QueryDevice (master pointer+keyboard, XTEST slaves)/SelectEvents/GetSelectedEvents/QueryPointer/WarpPointer/Get/SetClientPointer/Get/SetFocus; XI2 key/button/motion/enter/leave/focus events delivered from backend input and XTEST through the core input path (grabs, freezing); XI2 selections take precedence over the equivalent core event for that client and window; implicit XI2 grabs on ButtonPress; raw events (RawKey/Button/Motion) to root selectors regardless of grabs; XIGrabDevice/XIUngrabDevice/XIAllowEvents and XIPassiveGrabDevice/XIPassiveUngrabDevice (button, keycode) use the core grab machinery (Enter/FocusIn/touch passive grabs reported as failed); XIChangeHierarchy -> BadImplementation; no device properties (empty lists); XI 1.x requests with replies all answer (SetDeviceMode, Get/SetDevice*Mapping, GetDeviceFocus, ChangeDeviceControl, ...; GetDeviceControl -> BadValue, Change{Keyboard,Pointer}Device -> BadDevice) |
 | XKB | ✅ Implemented | 1.0 | UseExtension, SelectEvents, GetState, LatchLockState, GetControls, GetMap (all parts, partial ranges), GetCompatMap, GetIndicatorState/Map, GetNamedIndicator, GetNames, PerClientFlags, GetDeviceInfo, ListComponents, GetKbdByName (not loaded), GetGeometry (not found). Keymap and modifier map come from the same backend keyboard layout as the core GetKeyboardMapping/GetModifierMapping (rebuilt on Change*Mapping); StateNotify/IndicatorStateNotify on modifier changes. Set* requests are accepted and ignored |
 | XPrint | ❌ Not Implemented | - | X Print Service (deprecated) |
 | XSELinux | ❌ Not Implemented | - | SELinux security labeling |
@@ -294,7 +295,7 @@ This document tracks the implementation status of X11 protocol features across d
 - [x] RENDER - Software compositing (alpha blending, gradients, transforms, trapezoids, glyphs)
 - [x] XFIXES - Cursor visibility, region operations (partial - stubs for all 32 opcodes); HideCursor/ShowCursor reach `Backend::set_cursor_visible` (X11: XFIXES upstream or invisible-cursor fallback; Windows: ShowCursor + null WM_SETCURSOR cursor; macOS: NSCursor.hide/unhide; Wayland: null wl_pointer cursor)
 - [x] XInput - XI2 for modern input handling (partial - devices, selections, events, grabs, raw events)
-- [x] RANDR - Screen configuration queries (partial - resources, outputs, CRTCs, gamma, providers)
+- [x] RANDR - Screen configuration (1.6: all requests, notifications on backend screen size changes)
 - [x] SYNC - Synchronization fences (partial - counters, alarms, fences, priority)
 
 **Medium Priority** (useful for specific use cases):
@@ -343,7 +344,9 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ ListFonts / ListFontsWithInfo (opcodes 49/50) - upstream replies passed through
   - ✅ QueryFont (opcode 47) - upstream reply passed through (per-character metrics, properties)
   - ✅ RaiseWindow / LowerWindow / SetWindowTitle
-  - ✅ Event polling and delivery (Expose, Configure, Key/Button/Motion, Focus, Map/Unmap, etc.)
+  - ✅ Event polling and delivery (Expose, Configure, Key/Button/Motion, Focus, Map/Unmap, etc.): upstream windows select every input event whatever the client selected (the server delivers core/XI2 events from the clients' selections); event and ConfigureNotify fields read at their protocol offsets
+  - ✅ Upstream replies/errors matched to their request by sequence number (asynchronous errors cannot desynchronize the connection); PutImage larger than the upstream maximum request length sent in bands of rows
+  - ✅ Upstream root resizes (RandR) reported as `BackendEvent::ScreenChanged`
   - ✅ Cursor support (CreateGlyphCursor, FreeCursor, ChangeWindowAttributes for DefineCursor)
 - **Limitations**:
   - Some advanced extensions not implemented
@@ -454,6 +457,25 @@ This document tracks the implementation status of X11 protocol features across d
     one of our windows has keyboard focus (compositor rule); not runtime-tested
 
 ---
+
+## Tested Applications
+
+Real applications run on the X11 backend (Xvfb `:71` upstream, server
+`-display 72 -backend x11`, clients on `:72`; screenshots of the upstream
+root inspected, input sent both upstream with `xdotool` on `:71` and
+through XTEST with `xdotool` on `:72`):
+
+| Application | Toolkit | Result |
+|-------------|---------|--------|
+| zenity 4 (`--info`, `--entry`) | GTK 4 / libadwaita | ✅ Renders, typing and clicks work, exit status/output correct. Needs `GSK_RENDERER=cairo`: without GLX, GTK 4 tries Vulkan and the NVIDIA Vulkan driver crashes (same segfault on Xvfb started with `-extension GLX`) |
+| gedit 49 | GTK 3 | ✅ Renders (client-side decorations), typing, popover menu, unsaved-changes dialog, quit |
+| mousepad | GTK 3 | ✅ Renders, typing, menus, unsaved-changes dialog, quit (`dbus-run-session`: it waits ~25 s for an unavailable portal service, unrelated to X) |
+| xedit, xmessage | Xaw | ✅ Render (fonts, borders), typing, buttons; Xaw command buttons are not rounded (SHAPE is not applied to backend windows) |
+| xev | Xlib | ✅ Key/button/motion/crossing/expose/property events from upstream input and XTEST |
+| xprop, xwininfo | Xlib | ✅ With `-security permissive` (the default window isolation hides other clients' windows, by design) |
+| xdotool | XTEST | ✅ mousemove/click/key/type, getmouselocation, getdisplaygeometry; search/getwindowname/windowmove/windowsize need `-security permissive` (isolation) |
+| xrandr | RANDR | ✅ Query, `--verbose`, `--listmonitors`, `--listproviders`, `--auto` |
+| glxgears | GLX | ✅ Fails cleanly: "couldn't get an RGB, Double-buffered visual" (no GLX extension), exit 1 |
 
 ## Testing Status
 
