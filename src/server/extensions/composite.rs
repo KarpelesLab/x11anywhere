@@ -1,39 +1,91 @@
-//! COMPOSITE extension (version 0.4), server-side redirection.
+//! COMPOSITE extension (version 0.4): off-screen rendering of redirected
+//! windows.
 //!
 //! Redirection is tracked per window (RedirectWindow) and per parent
 //! (RedirectSubwindows), Automatic or Manual, with the X.Org access rules:
 //! only one client may redirect a window manually, and unredirecting what
-//! was not redirected is BadValue. Redirected windows keep being shown by
-//! the backend (native windows are not moved off-screen): automatic
-//! redirection therefore looks exactly as specified, and manual
-//! redirection additionally keeps showing the window (a compositing
-//! manager painting into the overlay window paints over it).
+//! was not redirected is BadValue.
 //!
-//! NameWindowPixmap creates a real pixmap holding the window's contents
-//! (interior read back from the backend with `get_image`, border filled
-//! with the border pixel). The pixmap stays linked to the window while
-//! both exist, and is refreshed from the window whenever a core or RENDER
-//! request reads it, so a compositing manager always sees current
-//! contents. GetOverlayWindow returns a real InputOutput window: a mapped,
+//! Every viewable redirected window R owns a *backing pixmap*, a backend
+//! pixmap of R's outer size (border included). Everything drawn into R and
+//! into its inferiors (core drawing, PutImage/GetImage, CopyArea, ClearArea
+//! and backgrounds, borders, RENDER) is retargeted there by the drawable
+//! resolver of the server ([`target`]): the coordinates are offset to the
+//! window's position in the pixmap and the drawing is clipped to the
+//! window's visible part, computed by `backend::region` over the server's
+//! window tree rooted at R. A redirected window inside another one gets its
+//! own pixmap (the nearest redirected ancestor-or-self wins).
+//!
+//! Native windows of a redirected hierarchy are not shown
+//! (`Backend::set_window_redirected`): with Manual redirection, R and its
+//! inferiors are hidden and the compositing manager draws the contents
+//! (NameWindowPixmap returns the backing pixmap itself) wherever it wants.
+//! With Automatic redirection, R's native window stays visible (its
+//! inferiors are hidden) and after each request batch ([`flush`]) the
+//! server copies the dirty backing pixmap into it — or, for a window inside
+//! another redirected hierarchy, into the outer backing pixmap at the
+//! window's position.
+//!
+//! The pixmap is allocated when R becomes viewable and redirected (the
+//! hierarchy's backgrounds and borders are painted and, for a redirection
+//! request, Expose is sent), reallocated when R is resized (the old
+//! contents are kept following R's bit gravity) and released when R is
+//! unmapped or unredirected (the native windows are shown again and get
+//! Expose). Named pixmaps share the backing pixmap and keep it alive after
+//! it is released.
+//!
+//! GetOverlayWindow returns a real InputOutput window: a mapped,
 //! override-redirect, screen-sized child of the root without background,
 //! destroyed once every client released it.
 
 use super::wire::{err, error, r32, r8, Buf};
 use super::COMPOSITE_MAJOR;
+use crate::backend::region::{self, Area, ClipNode, ClipTree, Rect};
 use crate::backend::{BackendDrawable, BackendGC};
-use crate::protocol::{Window, WindowClass};
+use crate::protocol::{FillStyle, Rectangle, Window, WindowClass};
+use crate::server::dispatch::{encode_expose_event, event_mask};
 use crate::server::Server;
-use std::collections::{BTreeSet, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 const AUTOMATIC: u8 = 0;
 const MANUAL: u8 = 1;
+
+/// Off-screen storage of a redirected window
+#[derive(Debug)]
+struct Backing {
+    /// Backend pixmap (depth 24, outer size)
+    pixmap: usize,
+    width: u16,
+    height: u16,
+    border: u16,
+    manual: bool,
+    /// Drawn since the last automatic composite
+    dirty: Cell<bool>,
+}
+
+/// background-pixmap / background-pixel attribute of a window
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Background {
+    None,
+    ParentRelative,
+    Pixel(u32),
+    /// Tile from this pixmap (X id)
+    Pixmap(u32),
+}
 
 #[derive(Debug, Default)]
 pub struct CompositeState {
     /// (window, subwindows?) -> clients and their update mode
     redirects: HashMap<(u32, bool), Vec<(u32, u8)>>,
-    /// Named pixmap -> window whose contents it holds
-    named: HashMap<u32, u32>,
+    /// Named pixmap -> (window, backend pixmap shared with the backing)
+    named: HashMap<u32, (u32, usize)>,
+    /// Redirected viewable window -> its backing pixmap
+    backings: HashMap<u32, Backing>,
+    /// Windows whose native window was hidden because of a redirection
+    hidden: HashSet<u32>,
+    /// Background attribute of every window that set one
+    backgrounds: HashMap<u32, Background>,
     /// Overlay window and the clients holding it
     overlay: Option<u32>,
     overlay_clients: BTreeSet<u32>,
@@ -50,29 +102,946 @@ impl CompositeState {
         self.named.remove(&pixmap);
     }
 
-    pub fn retain_windows<F: Fn(u32) -> bool>(&mut self, alive: F) {
-        self.redirects.retain(|(w, _), _| alive(*w));
-        self.named.retain(|_, w| alive(*w));
-        if self.overlay.is_some_and(|o| !alive(o)) {
-            self.overlay = None;
-            self.overlay_clients.clear();
-        }
-    }
-
     /// Whether `pixmap` is a named window pixmap
     pub fn is_named(&self, pixmap: u32) -> bool {
         self.named.contains_key(&pixmap)
     }
+
+    /// The overlay window, if one exists
+    pub fn overlay(&self) -> Option<u32> {
+        self.overlay
+    }
+}
+
+/// Where drawing into a window of a redirected hierarchy lands
+#[derive(Debug, Clone)]
+pub(crate) struct Retarget {
+    /// Backing pixmap (backend id)
+    pub pixmap: usize,
+    /// Position of the window's interior origin in the pixmap
+    pub dx: i32,
+    pub dy: i32,
+    /// Visible part of the window, in pixmap coordinates
+    pub clip: Vec<Rect>,
+}
+
+/// The server's window tree below a redirected window, as seen by
+/// `backend::region` (ids are X window ids; `root` has no parent)
+struct Tree<'a> {
+    server: &'a Server,
+    root: u32,
+}
+
+impl ClipTree for Tree<'_> {
+    fn clip_node(&self, id: usize) -> Option<ClipNode> {
+        let w = Window::new(id as u32);
+        let info = self.server.window_info.get(&w)?;
+        let parent = (id as u32 != self.root).then(|| info.parent.id().get() as usize);
+        let stack = self
+            .server
+            .children
+            .get(&info.parent)
+            .and_then(|v| v.iter().position(|c| *c == w))
+            .unwrap_or(0) as i64;
+        Some(ClipNode {
+            parent,
+            x: info.x as i32,
+            y: info.y as i32,
+            width: info.width as i32,
+            height: info.height as i32,
+            border_width: info.border_width as i32,
+            mapped: info.mapped,
+            input_only: info.class == WindowClass::InputOnly,
+            stack,
+        })
+    }
+
+    fn clip_children(&self, id: usize) -> Vec<usize> {
+        self.server
+            .children
+            .get(&Window::new(id as u32))
+            .map(|v| v.iter().map(|c| c.id().get() as usize).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// Redirection mode of a window (Some(true) = Manual), by itself or by
+/// its parent; None when it is not redirected
+fn redirect_mode(server: &Server, window: u32) -> Option<bool> {
+    let st = &server.ext.composite;
+    if st.redirects.is_empty() {
+        return None;
+    }
+    let info = server.window_info.get(&Window::new(window))?;
+    // Never redirected: InputOnly windows and the overlay window
+    if info.class == WindowClass::InputOnly || st.overlay == Some(window) {
+        return None;
+    }
+    let parent = info.parent.id().get();
+    let mut mode = None;
+    for list in [
+        st.redirects.get(&(window, false)),
+        st.redirects.get(&(parent, true)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let manual = list.iter().any(|(_, u)| *u == MANUAL);
+        mode = Some(mode.unwrap_or(false) || manual);
+    }
+    mode
+}
+
+/// Whether the native window of `window` must be hidden: the window is
+/// redirected manually or one of its ancestors is redirected
+pub fn hidden(server: &Server, window: Window) -> bool {
+    if server.ext.composite.redirects.is_empty() {
+        return false;
+    }
+    let w = window.id().get();
+    if redirect_mode(server, w) == Some(true) {
+        return true;
+    }
+    let root = server.root_window();
+    let mut cur = window;
+    for _ in 0..4096 {
+        let Some(parent) = server.window_info.get(&cur).map(|i| i.parent) else {
+            return false;
+        };
+        if parent == root || parent == Window::NONE {
+            return false;
+        }
+        if redirect_mode(server, parent.id().get()).is_some() {
+            return true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Whether `window` owns a backing pixmap
+pub(crate) fn has_backing(server: &Server, window: Window) -> bool {
+    server
+        .ext
+        .composite
+        .backings
+        .contains_key(&window.id().get())
+}
+
+/// Nearest ancestor-or-self of `window` owning a backing pixmap
+fn backing_root(server: &Server, window: u32) -> Option<u32> {
+    let st = &server.ext.composite;
+    if st.backings.is_empty() {
+        return None;
+    }
+    let mut cur = Window::new(window);
+    for _ in 0..4096 {
+        if st.backings.contains_key(&cur.id().get()) {
+            return Some(cur.id().get());
+        }
+        cur = server.window_info.get(&cur)?.parent;
+    }
+    None
+}
+
+/// Where drawing into `window` lands, if it belongs to a redirected
+/// hierarchy: the backing pixmap, the offset of the window's interior and
+/// its visible part (`area` of the window). `write` marks the pixmap as
+/// drawn (automatic redirection copies it back).
+pub(crate) fn target(server: &Server, window: u32, area: Area, write: bool) -> Option<Retarget> {
+    let root = backing_root(server, window)?;
+    let t = target_in(server, root, window, area)?;
+    if write {
+        server.ext.composite.backings[&root].dirty.set(true);
+    }
+    Some(t)
+}
+
+/// `target` in the backing pixmap of `root` (an ancestor-or-self of
+/// `window` owning one)
+fn target_in(server: &Server, root: u32, window: u32, area: Area) -> Option<Retarget> {
+    let b = server.ext.composite.backings.get(&root)?;
+    let tree = Tree { server, root };
+    let (ox, oy) = region::interior_origin(&tree, window as usize)?;
+    let bw = b.border as i32;
+    let clip = region::visible_region(&tree, window as usize, area)
+        .into_iter()
+        .map(|r| r.translate(bw, bw))
+        .collect();
+    Some(Retarget {
+        pixmap: b.pixmap,
+        dx: ox + bw,
+        dy: oy + bw,
+        clip,
+    })
+}
+
+/// A region as core clip rectangles
+pub(crate) fn to_rectangles(region: &[Rect]) -> Vec<Rectangle> {
+    let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    let cu16 = |v: i32| v.clamp(0, u16::MAX as i32) as u16;
+    region
+        .iter()
+        .filter(|r| !r.is_empty())
+        .map(|r| Rectangle {
+            x: c16(r.x),
+            y: c16(r.y),
+            width: cu16(r.w),
+            height: cu16(r.h),
+        })
+        .collect()
+}
+
+/// How an area of a backing pixmap is painted
+#[derive(Debug, Clone, Copy)]
+enum Fill {
+    Pixel(u32),
+    /// Backend pixmap tiled with its origin at (x, y)
+    Tile(usize, i32, i32),
+}
+
+fn fill(server: &mut Server, pixmap: usize, rects: &[Rect], how: Fill) {
+    let rects = to_rectangles(rects);
+    if rects.is_empty() {
+        return;
+    }
+    let mut gc = BackendGC::default();
+    match how {
+        Fill::Pixel(p) => gc.foreground = p,
+        Fill::Tile(tile, x, y) => {
+            gc.fill_style = FillStyle::Tiled;
+            gc.tile = Some(tile);
+            gc.ts_x_origin = x as i16;
+            gc.ts_y_origin = y as i16;
+        }
+    }
+    if let Err(e) = server
+        .backend
+        .fill_rectangles(BackendDrawable::Pixmap(pixmap), &gc, &rects)
+    {
+        log::debug!("COMPOSITE: cannot paint a backing pixmap: {}", e);
+    }
+}
+
+/// The background of `window` as painted in a backing pixmap (None: the
+/// window has no background)
+fn background_fill(server: &Server, window: u32) -> Option<Fill> {
+    let mut cur = window;
+    for _ in 0..4096 {
+        let bg = server
+            .ext
+            .composite
+            .backgrounds
+            .get(&cur)
+            .copied()
+            .unwrap_or(Background::None);
+        match bg {
+            Background::None => return None,
+            Background::Pixel(p) => return Some(Fill::Pixel(p)),
+            Background::Pixmap(xid) => {
+                let tile = server.pixmaps.get(&xid).copied()?;
+                let t = target(server, cur, Area::IncludeInferiors, false)?;
+                return Some(Fill::Tile(tile, t.dx, t.dy));
+            }
+            Background::ParentRelative => {
+                cur = server.window_info.get(&Window::new(cur))?.parent.id().get();
+            }
+        }
+    }
+    None
+}
+
+/// Paint the background of `window` over its visible part (within
+/// `within`, in window coordinates, if given); returns the painted region
+/// in window coordinates
+fn paint_background(server: &mut Server, window: u32, within: Option<Rect>) -> Vec<Rect> {
+    let Some(t) = target(server, window, Area::ClipByChildren, true) else {
+        return Vec::new();
+    };
+    let clip = match within {
+        Some(r) => region::intersect(&t.clip, &r.translate(t.dx, t.dy)),
+        None => t.clip,
+    };
+    if let Some(how) = background_fill(server, window) {
+        fill(server, t.pixmap, &clip, how);
+    }
+    clip.into_iter()
+        .map(|r| r.translate(-t.dx, -t.dy))
+        .collect()
+}
+
+/// Paint the border of `window` (in the backing pixmap it belongs to)
+fn paint_border(server: &mut Server, window: u32) {
+    let Some(info) = server.window_info.get(&Window::new(window)) else {
+        return;
+    };
+    let (w, h, bw) = (
+        info.width as i32,
+        info.height as i32,
+        info.border_width as i32,
+    );
+    if bw == 0 || info.class == WindowClass::InputOnly {
+        return;
+    }
+    let how = info
+        .border_pixmap
+        .and_then(|p| server.pixmaps.get(&p))
+        .copied();
+    let pixel = info.border_pixel.unwrap_or(0);
+    let Some(t) = target(server, window, Area::Border, true) else {
+        return;
+    };
+    let rects = if server.ext.composite.backings.contains_key(&window) {
+        let outer = Rect::new(0, 0, w + 2 * bw, h + 2 * bw);
+        region::subtract(&[outer], &Rect::new(bw, bw, w, h))
+    } else {
+        t.clip
+    };
+    let how = match how {
+        Some(tile) => Fill::Tile(tile, t.dx, t.dy),
+        None => Fill::Pixel(pixel),
+    };
+    fill(server, t.pixmap, &rects, how);
+}
+
+/// `window` and its inferiors, parents first
+fn preorder(server: &Server, window: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut stack = vec![Window::new(window)];
+    while let Some(w) = stack.pop() {
+        out.push(w.id().get());
+        if let Some(children) = server.children.get(&w) {
+            stack.extend(children.iter().rev());
+        }
+        if out.len() > 1 << 20 {
+            break;
+        }
+    }
+    out
+}
+
+/// Paint the borders and backgrounds of `window` and its inferiors in the
+/// backing pixmaps they belong to
+fn paint_subtree(server: &mut Server, window: u32) {
+    for w in preorder(server, window) {
+        if backing_root(server, w).is_none() {
+            continue;
+        }
+        paint_border(server, w);
+        paint_background(server, w, None);
+    }
+}
+
+/// Send Expose for the visible part of every window in the subtree
+fn expose_subtree(server: &mut Server, window: u32) {
+    for w in preorder(server, window) {
+        if !server.is_viewable(Window::new(w)) {
+            continue;
+        }
+        let Some(info) = server.window_info.get(&Window::new(w)) else {
+            continue;
+        };
+        if info.class == WindowClass::InputOnly {
+            continue;
+        }
+        let ev = encode_expose_event(Window::new(w), 0, 0, info.width, info.height, 0);
+        server.deliver_to_selectors(Window::new(w), event_mask::EXPOSURE, ev);
+    }
+}
+
+/// An area of `window` (window coordinates) lost its contents in the
+/// backing pixmap: repaint the backgrounds of `window` and its inferiors
+/// there and send Expose to the inferiors (the caller exposes `window`)
+fn expose_area(server: &mut Server, window: u32, area: Rect) {
+    let Some(root) = backing_root(server, window) else {
+        return;
+    };
+    let Some(base) = target_in(server, root, window, Area::IncludeInferiors) else {
+        return;
+    };
+    let px_area = area.translate(base.dx, base.dy);
+    for w in preorder(server, window) {
+        if backing_root(server, w) != Some(root) {
+            continue;
+        }
+        let Some(t) = target_in(server, root, w, Area::ClipByChildren) else {
+            continue;
+        };
+        let local = px_area.translate(-t.dx, -t.dy);
+        let painted = paint_background(server, w, Some(local));
+        if w == window || painted.is_empty() {
+            continue;
+        }
+        let n = painted.len();
+        for (i, r) in painted.into_iter().enumerate() {
+            let ev = encode_expose_event(
+                Window::new(w),
+                r.x.max(0) as u16,
+                r.y.max(0) as u16,
+                r.w as u16,
+                r.h as u16,
+                (n - 1 - i) as u16,
+            );
+            server.deliver_to_selectors(Window::new(w), event_mask::EXPOSURE, ev);
+        }
+    }
+}
+
+/// ClearArea of a window in a redirected hierarchy: paint its background
+/// in the backing pixmap (width/height 0 extend to the window's edge).
+/// Returns false for windows drawn natively.
+pub(crate) fn clear_area(
+    server: &mut Server,
+    window: Window,
+    x: i16,
+    y: i16,
+    width: u16,
+    height: u16,
+) -> bool {
+    let w = window.id().get();
+    let Some(info) = server.window_info.get(&window) else {
+        return false;
+    };
+    if backing_root(server, w).is_none() {
+        return false;
+    }
+    let (x, y) = (x as i32, y as i32);
+    let width = match width {
+        0 => info.width as i32 - x,
+        n => n as i32,
+    };
+    let height = match height {
+        0 => info.height as i32 - y,
+        n => n as i32,
+    };
+    paint_background(server, w, Some(Rect::new(x, y, width, height)));
+    true
+}
+
+/// Free a backend pixmap that was a backing pixmap, unless named pixmaps
+/// or RENDER pictures still use it
+fn release_pixmap(server: &mut Server, pixmap: usize) {
+    if server
+        .ext
+        .composite
+        .named
+        .values()
+        .any(|(_, p)| *p == pixmap)
+    {
+        return;
+    }
+    if super::render::keep_pixmap(server, pixmap) {
+        return;
+    }
+    if let Err(e) = server.backend.free_pixmap(pixmap) {
+        log::debug!("COMPOSITE: cannot free a backing pixmap: {}", e);
+    }
+}
+
+/// A pixmap X id is being freed (FreePixmap or client cleanup): returns
+/// true when its backend pixmap must stay alive because it is the backing
+/// pixmap of a window or another named pixmap shares it
+pub(crate) fn keep_pixmap(server: &mut Server, pixmap: u32, backend: usize) -> bool {
+    let st = &mut server.ext.composite;
+    if st.named.remove(&pixmap).is_none() {
+        return false;
+    }
+    st.backings.values().any(|b| b.pixmap == backend)
+        || st.named.values().any(|(_, p)| *p == backend)
+}
+
+/// Allocate the backing pixmaps of redirected viewable windows and release
+/// those of windows that are no longer both; returns the windows that got
+/// a new backing pixmap (their hierarchy is painted, not exposed)
+fn sync_backings(server: &mut Server) -> Vec<u32> {
+    let st = &server.ext.composite;
+    if st.redirects.is_empty() && st.backings.is_empty() {
+        return Vec::new();
+    }
+    let mut wanted: BTreeSet<u32> = BTreeSet::new();
+    for &(w, sub) in st.redirects.keys() {
+        if sub {
+            if let Some(children) = server.children.get(&Window::new(w)) {
+                wanted.extend(children.iter().map(|c| c.id().get()));
+            }
+        } else {
+            wanted.insert(w);
+        }
+    }
+    let wanted: Vec<(u32, bool)> = wanted
+        .into_iter()
+        .filter(|&w| server.is_viewable(Window::new(w)))
+        .filter_map(|w| redirect_mode(server, w).map(|m| (w, m)))
+        .collect();
+    let keep: HashSet<u32> = wanted.iter().map(|(w, _)| *w).collect();
+    let gone: Vec<u32> = server
+        .ext
+        .composite
+        .backings
+        .keys()
+        .copied()
+        .filter(|w| !keep.contains(w))
+        .collect();
+    for w in gone {
+        if let Some(b) = server.ext.composite.backings.remove(&w) {
+            release_pixmap(server, b.pixmap);
+        }
+    }
+    let mut created = Vec::new();
+    for (w, manual) in wanted {
+        if let Some(b) = server.ext.composite.backings.get_mut(&w) {
+            b.manual = manual;
+            continue;
+        }
+        let Some(info) = server.window_info.get(&Window::new(w)) else {
+            continue;
+        };
+        let bw = info.border_width;
+        let (ow, oh) = (info.width + 2 * bw, info.height + 2 * bw);
+        let pixmap = match server.backend.create_pixmap(ow.max(1), oh.max(1), 24) {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("COMPOSITE: cannot allocate a backing pixmap: {}", e);
+                continue;
+            }
+        };
+        server.ext.composite.backings.insert(
+            w,
+            Backing {
+                pixmap,
+                width: ow,
+                height: oh,
+                border: bw,
+                manual,
+                dirty: Cell::new(true),
+            },
+        );
+        created.push(w);
+    }
+    // Outer hierarchies first, so inner ones are painted last
+    created.sort_by_key(|&w| depth(server, w));
+    for &w in &created {
+        paint_subtree(server, w);
+    }
+    created
+}
+
+fn depth(server: &Server, window: u32) -> usize {
+    let mut d = 0;
+    let mut cur = Window::new(window);
+    while let Some(info) = server.window_info.get(&cur) {
+        if d > 4096 || info.parent == Window::NONE {
+            break;
+        }
+        d += 1;
+        cur = info.parent;
+    }
+    d
+}
+
+/// Hide or show the native windows of `window`'s mapped hierarchy as the
+/// redirections now require
+fn update_native(server: &mut Server, window: u32) {
+    for w in preorder(server, window) {
+        let mapped = server
+            .window_info
+            .get(&Window::new(w))
+            .is_some_and(|i| i.mapped);
+        let Some(&native) = server.windows.get(&Window::new(w)) else {
+            continue;
+        };
+        let hide = mapped && hidden(server, Window::new(w));
+        let was = server.ext.composite.hidden.contains(&w);
+        if hide == was {
+            continue;
+        }
+        if hide {
+            server.ext.composite.hidden.insert(w);
+        } else {
+            server.ext.composite.hidden.remove(&w);
+            if !mapped {
+                continue;
+            }
+        }
+        if let Err(e) = server.backend.set_window_redirected(native, hide) {
+            log::debug!("COMPOSITE: set_window_redirected failed: {}", e);
+        }
+    }
+}
+
+/// MapWindow: whether the native window must stay hidden (the caller then
+/// does not map it natively)
+pub fn map_hidden(server: &mut Server, window: Window) -> bool {
+    let hide = hidden(server, window);
+    if hide {
+        server.ext.composite.hidden.insert(window.id().get());
+    }
+    hide
+}
+
+/// A window was mapped (before its Expose events are sent): allocate the
+/// backing pixmaps of newly viewable redirected windows, hide the native
+/// windows of redirected hierarchies and paint what became visible
+pub fn window_mapped(server: &mut Server, window: Window) {
+    let st = &server.ext.composite;
+    if st.redirects.is_empty() && st.backings.is_empty() {
+        return;
+    }
+    let w = window.id().get();
+    sync_backings(server);
+    update_native(server, w);
+    if server.is_viewable(window) && backing_root(server, w).is_some() {
+        paint_subtree(server, w);
+    }
+}
+
+/// A window was unmapped; `rect` is its former outer rectangle in its
+/// parent's coordinates (x, y, width, height)
+pub fn window_unmapped(server: &mut Server, parent: Window, rect: (i32, i32, i32, i32)) {
+    let st = &server.ext.composite;
+    if st.redirects.is_empty() && st.backings.is_empty() {
+        return;
+    }
+    sync_backings(server);
+    let p = parent.id().get();
+    if server.is_viewable(parent) && backing_root(server, p).is_some() {
+        expose_area(server, p, Rect::new(rect.0, rect.1, rect.2, rect.3));
+    }
+}
+
+/// Offset of the old interior in the new one for a resize from
+/// (ow, oh) to (nw, nh) with bit gravity `gravity` (None: Forget)
+fn gravity_offset(gravity: u8, ow: i32, oh: i32, nw: i32, nh: i32) -> Option<(i32, i32)> {
+    let (dw, dh) = (nw - ow, nh - oh);
+    let x = match gravity {
+        0 => return None,
+        1 | 4 | 7 | 10 => 0,
+        2 | 5 | 8 => dw / 2,
+        _ => dw,
+    };
+    let y = match gravity {
+        1..=3 | 10 => 0,
+        4..=6 => dh / 2,
+        _ => dh,
+    };
+    Some((x, y))
+}
+
+/// A window was configured (`old` = its state before): reallocate its
+/// backing pixmap if it has one and was resized, and repaint/expose what
+/// moved inside a redirected hierarchy
+pub fn window_configured(
+    server: &mut Server,
+    window: Window,
+    old: &crate::server::WindowInfo,
+    restacked: bool,
+) {
+    let st = &server.ext.composite;
+    if st.backings.is_empty() {
+        return;
+    }
+    let w = window.id().get();
+    let Some(new) = server.window_info.get(&window).cloned() else {
+        return;
+    };
+    let moved = new.x != old.x || new.y != old.y;
+    let resized =
+        new.width != old.width || new.height != old.height || new.border_width != old.border_width;
+    if !(moved || resized || restacked) {
+        return;
+    }
+    let own = server.ext.composite.backings.contains_key(&w);
+    if own && resized {
+        resize_backing(server, w, old, &new);
+    }
+    if own {
+        if let Some(b) = server.ext.composite.backings.get(&w) {
+            b.dirty.set(true);
+        }
+    }
+    let parent = new.parent.id().get();
+    if !server.is_viewable(window) || backing_root(server, parent).is_none() {
+        return;
+    }
+    // Inside a redirected hierarchy: the old area is exposed, the window
+    // is painted at its new place
+    let bw2 = 2 * old.border_width as i32;
+    let old_rect = Rect::new(
+        old.x as i32,
+        old.y as i32,
+        old.width as i32 + bw2,
+        old.height as i32 + bw2,
+    );
+    expose_area(server, parent, old_rect);
+    if !own {
+        paint_subtree(server, w);
+        expose_subtree(server, w);
+    }
+}
+
+fn resize_backing(
+    server: &mut Server,
+    window: u32,
+    old: &crate::server::WindowInfo,
+    new: &crate::server::WindowInfo,
+) {
+    let bw = new.border_width;
+    let (ow, oh) = (new.width + 2 * bw, new.height + 2 * bw);
+    let pixmap = match server.backend.create_pixmap(ow.max(1), oh.max(1), 24) {
+        Ok(p) => p,
+        Err(e) => {
+            log::warn!("COMPOSITE: cannot reallocate a backing pixmap: {}", e);
+            return;
+        }
+    };
+    let Some(b) = server.ext.composite.backings.get_mut(&window) else {
+        return;
+    };
+    let old_pixmap = std::mem::replace(&mut b.pixmap, pixmap);
+    let old_bw = std::mem::replace(&mut b.border, bw) as i32;
+    b.width = ow;
+    b.height = oh;
+    paint_subtree(server, window);
+    let (nw, nh) = (new.width as i32, new.height as i32);
+    let static_offset = (
+        (old.x as i32 + old_bw) - (new.x as i32 + bw as i32),
+        (old.y as i32 + old_bw) - (new.y as i32 + bw as i32),
+    );
+    let offset =
+        gravity_offset(new.bit_gravity, old.width as i32, old.height as i32, nw, nh).map(|o| {
+            if new.bit_gravity == 10 {
+                static_offset
+            } else {
+                o
+            }
+        });
+    match offset {
+        Some((x, y)) => {
+            let gc = BackendGC {
+                clip_rectangles: Some(to_rectangles(&[Rect::new(bw as i32, bw as i32, nw, nh)])),
+                ..Default::default()
+            };
+            let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            if let Err(e) = server.backend.copy_area(
+                BackendDrawable::Pixmap(old_pixmap),
+                BackendDrawable::Pixmap(pixmap),
+                &gc,
+                old_bw as i16,
+                old_bw as i16,
+                old.width,
+                old.height,
+                c16(bw as i32 + x),
+                c16(bw as i32 + y),
+            ) {
+                log::debug!("COMPOSITE: cannot keep the contents on resize: {}", e);
+            }
+        }
+        None => {
+            // Forget: the window itself is exposed by ConfigureWindow
+            let children: Vec<u32> = server
+                .children
+                .get(&Window::new(window))
+                .map(|v| v.iter().map(|c| c.id().get()).collect())
+                .unwrap_or_default();
+            for c in children {
+                expose_subtree(server, c);
+            }
+        }
+    }
+    release_pixmap(server, old_pixmap);
+}
+
+/// After each request batch: copy the drawn backing pixmaps of
+/// automatically redirected windows back (into the native window, or into
+/// the enclosing backing pixmap), innermost first
+pub fn flush(server: &mut Server) {
+    if server.ext.composite.backings.is_empty() {
+        return;
+    }
+    let mut copied = false;
+    for _ in 0..64 {
+        let mut dirty: Vec<u32> = server
+            .ext
+            .composite
+            .backings
+            .iter()
+            .filter(|(_, b)| !b.manual && b.dirty.get())
+            .map(|(w, _)| *w)
+            .collect();
+        if dirty.is_empty() {
+            break;
+        }
+        dirty.sort_by_key(|&w| std::cmp::Reverse(depth(server, w)));
+        for w in dirty {
+            composite_back(server, w);
+            copied = true;
+        }
+    }
+    if copied {
+        let _ = server.backend.flush();
+    }
+}
+
+/// Copy the backing pixmap of automatically redirected `window` back
+fn composite_back(server: &mut Server, window: u32) {
+    let Some(b) = server.ext.composite.backings.get(&window) else {
+        return;
+    };
+    b.dirty.set(false);
+    let (pixmap, ow, oh, bw) = (b.pixmap, b.width, b.height, b.border as i32);
+    let Some(info) = server.window_info.get(&Window::new(window)) else {
+        return;
+    };
+    let (w, h, parent) = (info.width, info.height, info.parent.id().get());
+    let src = BackendDrawable::Pixmap(pixmap);
+    let result = match backing_root(server, parent) {
+        Some(outer) => {
+            let Some(inner) = target_in(server, outer, window, Area::IncludeInferiors) else {
+                return;
+            };
+            let border = target_in(server, outer, window, Area::Border)
+                .map(|t| t.clip)
+                .unwrap_or_default();
+            let mut clip = inner.clip;
+            clip.extend(border);
+            if clip.is_empty() {
+                return;
+            }
+            let gc = BackendGC {
+                clip_rectangles: Some(to_rectangles(&clip)),
+                ..Default::default()
+            };
+            let dst = server.ext.composite.backings[&outer].pixmap;
+            server.ext.composite.backings[&outer].dirty.set(true);
+            server.backend.copy_area(
+                src,
+                BackendDrawable::Pixmap(dst),
+                &gc,
+                0,
+                0,
+                ow,
+                oh,
+                (inner.dx - bw) as i16,
+                (inner.dy - bw) as i16,
+            )
+        }
+        None => {
+            let Some(&native) = server.windows.get(&Window::new(window)) else {
+                return;
+            };
+            server.backend.copy_area(
+                src,
+                BackendDrawable::Window(native),
+                &BackendGC::default(),
+                bw as i16,
+                bw as i16,
+                w,
+                h,
+                0,
+                0,
+            )
+        }
+    };
+    if let Err(e) = result {
+        log::debug!("COMPOSITE: automatic composite failed: {}", e);
+    }
+}
+
+/// CreateWindow / ChangeWindowAttributes: track the background attribute
+/// and repaint a changed border inside a redirected hierarchy. `values`
+/// is the value list of `mask`.
+pub fn window_attributes(server: &mut Server, window: u32, mask: u32, values: &[u8]) {
+    let value = |bit: u32| -> Option<u32> {
+        if mask & (1 << bit) == 0 {
+            return None;
+        }
+        let idx = (mask & ((1 << bit) - 1)).count_ones() as usize;
+        Some(r32(values, idx * 4))
+    };
+    if !server.window_info.contains_key(&Window::new(window)) {
+        return;
+    }
+    let st = &mut server.ext.composite;
+    if let Some(p) = value(1) {
+        st.backgrounds.insert(window, Background::Pixel(p));
+    } else if let Some(p) = value(0) {
+        let bg = match p {
+            0 => Background::None,
+            1 => Background::ParentRelative,
+            p => Background::Pixmap(p),
+        };
+        st.backgrounds.insert(window, bg);
+    }
+    if mask & 0xc != 0 && backing_root(server, window).is_some() {
+        paint_border(server, window);
+    }
+}
+
+/// Drop the state of destroyed windows
+pub fn retain_windows(server: &mut Server) {
+    let root = server.root_window().id().get();
+    let alive: HashSet<u32> = server.window_info.keys().map(|w| w.id().get()).collect();
+    let ok = |w: &u32| *w == root || alive.contains(w);
+    let st = &mut server.ext.composite;
+    st.redirects.retain(|(w, _), _| ok(w));
+    st.hidden.retain(ok);
+    st.backgrounds.retain(|w, _| ok(w));
+    for (w, _) in st.named.values_mut() {
+        if !ok(w) {
+            *w = 0;
+        }
+    }
+    if st.overlay.is_some_and(|o| !ok(&o)) {
+        st.overlay = None;
+        st.overlay_clients.clear();
+    }
+    sync_backings(server);
 }
 
 /// Release the redirections and the overlay hold of a disconnected client
 pub fn client_gone(server: &mut Server, client: u32) {
     let st = &mut server.ext.composite;
-    for v in st.redirects.values_mut() {
+    let mut touched = Vec::new();
+    for (key, v) in st.redirects.iter_mut() {
+        let before = v.len();
         v.retain(|(c, _)| *c != client);
+        if v.len() != before {
+            touched.push(*key);
+        }
     }
     st.redirects.retain(|_, v| !v.is_empty());
+    redirection_changed(server, &touched);
     release_overlay(server, client);
+}
+
+/// The redirections of these (window, subwindows?) changed: update the
+/// backing pixmaps and native windows, and expose what changed
+fn redirection_changed(server: &mut Server, keys: &[(u32, bool)]) {
+    if keys.is_empty() {
+        return;
+    }
+    let mut affected = Vec::new();
+    for &(w, sub) in keys {
+        if sub {
+            if let Some(children) = server.children.get(&Window::new(w)) {
+                affected.extend(children.iter().map(|c| c.id().get()));
+            }
+        } else {
+            affected.push(w);
+        }
+    }
+    let before: HashMap<u32, bool> = affected
+        .iter()
+        .map(|&w| (w, server.ext.composite.backings.contains_key(&w)))
+        .collect();
+    sync_backings(server);
+    for &w in &affected {
+        update_native(server, w);
+        let now = server.ext.composite.backings.contains_key(&w);
+        if before.get(&w) != Some(&now) {
+            expose_subtree(server, w);
+        }
+    }
 }
 
 fn release_overlay(server: &mut Server, client: u32) {
@@ -84,76 +1053,6 @@ fn release_overlay(server: &mut Server, client: u32) {
         if let Err(e) = server.destroy_window(Window::new(overlay)) {
             log::warn!("COMPOSITE: failed to destroy the overlay window: {}", e);
         }
-    }
-}
-
-/// Copy the window's current contents (border included) into its named
-/// pixmap
-pub fn refresh(server: &mut Server, pixmap: u32) {
-    let Some(&window) = server.ext.composite.named.get(&pixmap) else {
-        return;
-    };
-    let (Some(info), Some(&native), Some(&dst)) = (
-        server.window_info.get(&Window::new(window)),
-        server.windows.get(&Window::new(window)),
-        server.pixmaps.get(&pixmap),
-    ) else {
-        return;
-    };
-    let (w, h, bw) = (info.width, info.height, info.border_width);
-    let border = info.border_pixel.unwrap_or(0);
-    let (pw, ph) = (w as usize + 2 * bw as usize, h as usize + 2 * bw as usize);
-    let image = server
-        .backend
-        .get_image(BackendDrawable::Window(native), 0, 0, w, h, !0, 2);
-    let mut out = vec![0u8; pw * ph * 4];
-    for px in out.as_chunks_mut::<4>().0 {
-        *px = (border & 0xff_ffff).to_le_bytes();
-    }
-    match image {
-        Ok((_, _, data)) if data.len() >= w as usize * h as usize * 4 => {
-            let stride = data.len() / h.max(1) as usize;
-            for y in 0..h as usize {
-                let src = &data[y * stride..y * stride + w as usize * 4];
-                let o = ((y + bw as usize) * pw + bw as usize) * 4;
-                out[o..o + w as usize * 4].copy_from_slice(src);
-            }
-        }
-        Ok(_) => {}
-        Err(e) => log::debug!("COMPOSITE: cannot read window 0x{:x}: {}", window, e),
-    }
-    let gc = BackendGC::default();
-    if let Err(e) = server.backend.put_image(
-        BackendDrawable::Pixmap(dst),
-        &gc,
-        pw as u16,
-        ph as u16,
-        0,
-        0,
-        24,
-        2,
-        &out,
-    ) {
-        log::debug!("COMPOSITE: cannot write pixmap 0x{:x}: {}", pixmap, e);
-    }
-}
-
-/// Before a core request: refresh the named pixmaps it references
-pub fn before_core_request(server: &mut Server, data: &[u8]) {
-    if server.ext.composite.named.is_empty() {
-        return;
-    }
-    let mut ids: Vec<u32> = data
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|w| u32::from_le_bytes(*w))
-        .filter(|id| server.ext.composite.is_named(*id))
-        .collect();
-    ids.sort_unstable();
-    ids.dedup();
-    for id in ids {
-        refresh(server, id);
     }
 }
 
@@ -249,34 +1148,36 @@ pub fn handle(
                     server.ext.composite.redirects.remove(&(window, sub));
                 }
                 if !removed {
-                    out.extend(bad(err::BAD_VALUE, window));
+                    return out.extend(bad(err::BAD_VALUE, window));
                 }
             }
+            redirection_changed(server, &[(window, sub)]);
         }
         6 => {
             // NameWindowPixmap: window, pixmap
             let (window, pixmap) = (r32(data, 0), r32(data, 4));
-            let Some(info) = server.window_info.get(&Window::new(window)) else {
+            if !server.window_info.contains_key(&Window::new(window)) {
                 return out.extend(bad(err::BAD_WINDOW, window));
-            };
-            let parent = info.parent.id().get();
-            let (w, h, bw) = (info.width, info.height, info.border_width);
-            if !server.is_viewable(Window::new(window))
-                || !server.ext.composite.redirected(window, Some(parent))
-            {
-                return out.extend(bad(err::BAD_MATCH, window));
             }
+            sync_backings(server);
+            let Some(b) = server.ext.composite.backings.get(&window) else {
+                return out.extend(bad(err::BAD_MATCH, window));
+            };
+            let (backend, w, h) = (b.pixmap, b.width, b.height);
             if pixmap == 0 || server.pixmaps.contains_key(&pixmap) {
                 return out.extend(bad(err::BAD_ID_CHOICE, pixmap));
             }
-            let (pw, ph) = (w + 2 * bw, h + 2 * bw);
-            if let Err(e) = server.create_pixmap(pixmap, pw.max(1), ph.max(1), 24) {
-                log::warn!("COMPOSITE: NameWindowPixmap failed: {}", e);
-                return out.extend(bad(err::BAD_ALLOC, pixmap));
-            }
+            server.pixmaps.insert(pixmap, backend);
+            server.pixmap_info.insert(
+                pixmap,
+                crate::server::PixmapInfo {
+                    width: w,
+                    height: h,
+                    depth: 24,
+                },
+            );
             server.track_pixmap(client, pixmap);
-            server.ext.composite.named.insert(pixmap, window);
-            refresh(server, pixmap);
+            server.ext.composite.named.insert(pixmap, (window, backend));
         }
         7 => {
             // GetOverlayWindow
@@ -299,4 +1200,236 @@ pub fn handle(
         }
         _ => out.extend(bad(err::BAD_REQUEST, 0)),
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::null::NullBackend;
+    use crate::protocol::{Drawable, GContext, Pixmap, VisualID};
+    use crate::server::dispatch::{WindowAttributes, WindowChanges};
+    use std::sync::{Arc, Mutex};
+
+    type Mapped = Arc<Mutex<HashSet<usize>>>;
+
+    fn server() -> (Server, Mapped) {
+        let backend = NullBackend::new().with_pixel_store();
+        let mapped = backend.mapped_windows();
+        let mut s = Server::new(Box::new(backend)).unwrap();
+        s.register_client();
+        (s, mapped)
+    }
+
+    /// Create and map a window with a background pixel, selecting Exposure
+    #[allow(clippy::too_many_arguments)]
+    fn window(s: &mut Server, id: u32, parent: u32, x: i16, y: i16, w: u16, h: u16, bw: u16) {
+        let attrs = WindowAttributes {
+            border_pixel: Some(0xff_0000),
+            ..Default::default()
+        };
+        s.create_window(
+            1,
+            Window::new(id),
+            Window::new(parent),
+            x,
+            y,
+            w,
+            h,
+            bw,
+            WindowClass::InputOutput,
+            VisualID::new(0x21),
+            &attrs,
+        )
+        .unwrap();
+        window_attributes(s, id, 2, &(0x10_0000 + id).to_le_bytes());
+        s.set_client_event_mask(Window::new(id), 1, event_mask::EXPOSURE);
+        s.map_window(Window::new(id), 1).unwrap();
+        s.take_client_events(1);
+    }
+
+    fn request(s: &mut Server, minor: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        handle(s, 1, minor, 1, data, &mut out);
+        out
+    }
+
+    fn redirect(s: &mut Server, minor: u8, window: u32, update: u8) {
+        let mut d = window.to_le_bytes().to_vec();
+        d.extend([update, 0, 0, 0]);
+        assert!(request(s, minor, &d).is_empty());
+    }
+
+    fn native(s: &Server, w: u32) -> usize {
+        s.windows[&Window::new(w)].0
+    }
+
+    /// One pixel of a drawable (through the server, so redirected)
+    fn pixel(s: &mut Server, d: Drawable, x: i16, y: i16) -> u32 {
+        let data = s.get_image(d, x, y, 1, 1, !0, 2).unwrap().2;
+        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+    }
+
+    fn win(w: u32) -> Drawable {
+        Drawable::Window(Window::new(w))
+    }
+
+    /// One pixel of a native window, read from the backend directly
+    fn native_pixel(s: &mut Server, w: u32, x: i16, y: i16) -> u32 {
+        let bw = s.windows[&Window::new(w)];
+        let data = s
+            .backend
+            .get_image(BackendDrawable::Window(bw), x, y, 1, 1, !0, 2)
+            .unwrap()
+            .2;
+        u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+    }
+
+    fn fill(s: &mut Server, w: u32, color: u32, rect: (i16, i16, u16, u16)) {
+        let gc = GContext::new(0x50_0000);
+        s.create_gc(gc, win(w), &[(1 << 2, color)]).unwrap();
+        let r = Rectangle {
+            x: rect.0,
+            y: rect.1,
+            width: rect.2,
+            height: rect.3,
+        };
+        s.fill_rectangles(win(w), gc, &[r]).unwrap();
+        s.free_gc(gc);
+    }
+
+    fn exposed(s: &mut Server, w: u32) -> bool {
+        s.take_client_events(1)
+            .iter()
+            .any(|e| e[0] == 12 && r32(e, 4) == w)
+    }
+
+    #[test]
+    fn manual_redirect_renders_off_screen() {
+        let (mut s, mapped) = server();
+        window(&mut s, 0x200, ROOT, 10, 10, 6, 4, 1);
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
+        redirect(&mut s, 2, ROOT, MANUAL);
+        // The native window is hidden, the backing pixmap holds the
+        // background and border; the client is asked to redraw
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x200)));
+        assert!(has_backing(&s, Window::new(0x200)));
+        assert!(exposed(&mut s, 0x200));
+        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x10_0200);
+        // Drawing lands in the pixmap, not in the native window
+        fill(&mut s, 0x200, 0x12_3456, (1, 1, 2, 1));
+        assert_eq!(pixel(&mut s, win(0x200), 2, 1), 0x12_3456);
+        assert_eq!(native_pixel(&mut s, 0x200, 2, 1), 0);
+        // NameWindowPixmap: the backing pixmap itself, border included
+        let mut d = 0x200u32.to_le_bytes().to_vec();
+        d.extend(0x40_0001u32.to_le_bytes());
+        assert!(request(&mut s, 6, &d).is_empty());
+        let p = Drawable::Pixmap(Pixmap::new(0x40_0001));
+        assert_eq!(s.drawable_geometry(p), Some((8, 6, 24)));
+        assert_eq!(pixel(&mut s, p, 0, 0), 0xff_0000);
+        assert_eq!(pixel(&mut s, p, 1, 1), 0x10_0200);
+        assert_eq!(pixel(&mut s, p, 3, 2), 0x12_3456);
+        fill(&mut s, 0x200, 0x65_4321, (0, 0, 1, 1));
+        assert_eq!(pixel(&mut s, p, 1, 1), 0x65_4321);
+        // A new window under the redirected root stays hidden when mapped
+        window(&mut s, 0x300, ROOT, 0, 0, 2, 2, 0);
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x300)));
+        assert!(has_backing(&s, Window::new(0x300)));
+        // Freeing the name while the window is redirected keeps the pixmap
+        s.free_pixmap(0x40_0001).unwrap();
+        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x65_4321);
+    }
+
+    #[test]
+    fn automatic_redirect_copies_back_and_clips_children() {
+        let (mut s, mapped) = server();
+        window(&mut s, 0x200, ROOT, 10, 10, 6, 4, 0);
+        window(&mut s, 0x201, 0x200, 2, 1, 2, 2, 1);
+        redirect(&mut s, 1, 0x200, AUTOMATIC);
+        // The window stays shown natively, its child is drawn off-screen
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        // Drawing into the parent (ClipByChildren) skips the child
+        fill(&mut s, 0x200, 0x11_1111, (0, 0, 6, 4));
+        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x11_1111);
+        assert_eq!(pixel(&mut s, win(0x200), 2, 1), 0xff_0000); // child border
+        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0201); // child bg
+        fill(&mut s, 0x201, 0x22_2222, (0, 0, 9, 9));
+        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x22_2222);
+        assert_eq!(pixel(&mut s, win(0x201), 0, 0), 0x22_2222);
+        assert_eq!(pixel(&mut s, win(0x200), 1, 3), 0x11_1111);
+        // Copied into the native window after the request batch
+        assert_eq!(native_pixel(&mut s, 0x200, 0, 0), 0);
+        flush(&mut s);
+        assert_eq!(native_pixel(&mut s, 0x200, 0, 0), 0x11_1111);
+        assert_eq!(native_pixel(&mut s, 0x200, 3, 2), 0x22_2222);
+        // Unmapping the child exposes the parent's background
+        s.unmap_window(Window::new(0x201)).unwrap();
+        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0200);
+    }
+
+    #[test]
+    fn unredirect_restores_native_rendering() {
+        let (mut s, mapped) = server();
+        window(&mut s, 0x200, ROOT, 10, 10, 4, 4, 0);
+        window(&mut s, 0x201, 0x200, 0, 0, 2, 2, 0);
+        redirect(&mut s, 2, ROOT, MANUAL);
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        s.take_client_events(1);
+        redirect(&mut s, 4, ROOT, MANUAL);
+        assert!(!has_backing(&s, Window::new(0x200)));
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        let ev = s.take_client_events(1);
+        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x200));
+        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x201));
+        // Drawing goes to the native window again
+        let px = 0x33_3333u32.to_le_bytes();
+        let gc = GContext::new(0x50_0001);
+        s.create_gc(gc, win(0x200), &[]).unwrap();
+        s.put_image(win(0x200), gc, 1, 1, 3, 3, 24, 2, &px).unwrap();
+        assert_eq!(native_pixel(&mut s, 0x200, 3, 3), 0x33_3333);
+        // NameWindowPixmap of an unredirected window: BadMatch
+        let mut d = 0x200u32.to_le_bytes().to_vec();
+        d.extend(0x40_0002u32.to_le_bytes());
+        assert_eq!(request(&mut s, 6, &d)[1], err::BAD_MATCH);
+    }
+
+    #[test]
+    fn resize_keeps_contents_by_bit_gravity() {
+        let (mut s, _) = server();
+        window(&mut s, 0x200, ROOT, 10, 10, 4, 3, 0);
+        redirect(&mut s, 1, 0x200, MANUAL);
+        fill(&mut s, 0x200, 0x44_4444, (0, 0, 1, 1));
+        fill(&mut s, 0x200, 0x55_5555, (3, 2, 1, 1));
+        // NorthWest gravity
+        s.window_info
+            .get_mut(&Window::new(0x200))
+            .unwrap()
+            .bit_gravity = 1;
+        let grow = WindowChanges {
+            width: Some(6),
+            height: Some(5),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x200), &grow, 1).unwrap();
+        assert_eq!(s.ext.composite.backings[&0x200].width, 6);
+        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x44_4444);
+        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x200), 5, 4), 0x10_0200);
+        // SouthEast gravity: the contents follow the bottom-right corner
+        s.window_info
+            .get_mut(&Window::new(0x200))
+            .unwrap()
+            .bit_gravity = 9;
+        let shrink = WindowChanges {
+            width: Some(4),
+            height: Some(3),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x200), &shrink, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x200), 1, 0), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0200);
+    }
+
+    const ROOT: u32 = crate::server::dispatch::ROOT_WINDOW_ID;
 }

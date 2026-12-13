@@ -11,7 +11,7 @@ use std::io::Write;
 
 use std::sync::{Arc, Mutex};
 
-mod composite;
+pub(crate) mod composite;
 mod damage;
 #[cfg(unix)]
 pub(crate) mod fdpass;
@@ -109,10 +109,12 @@ pub fn client_gone(server: &mut Server, client: u32) {
     composite::client_gone(server, client);
 }
 
-/// Periodic work (called whenever backend events are polled): SYNC system
-/// counters advance
+/// Periodic work (called whenever backend events are polled, i.e. after
+/// every request batch): SYNC system counters advance, COMPOSITE copies
+/// automatically redirected windows back
 pub fn tick(server: &mut Server) {
     sync::tick(server);
+    composite::flush(server);
 }
 
 impl Server {
@@ -313,7 +315,6 @@ pub fn before_core_request(
 ) {
     let mut guard = server.lock().unwrap();
     shm::before_core_request(&mut guard, header[0], data);
-    composite::before_core_request(&mut guard, data);
 }
 
 impl Server {
@@ -374,6 +375,9 @@ pub fn observe_core_request(
                 }
                 xfixes::window_cursor_set(server, window, cursor);
             }
+            if let Some(values) = data.get(mask_off + 4..) {
+                composite::window_attributes(server, window, mask, values);
+            }
         }
         // Map/Unmap/Configure, pointer grabs, cursors: the cursor shown at
         // the pointer may have changed
@@ -387,7 +391,7 @@ pub fn observe_core_request(
             server.ext.shape.retain_windows(ok);
             server.ext.xi.retain_windows(ok);
             server.ext.randr.retain_windows(ok);
-            server.ext.composite.retain_windows(ok);
+            composite::retain_windows(server);
             server.ext.window_cursors.retain(|w, _| ok(*w));
             let pixmaps: std::collections::HashSet<u32> =
                 server.pixmap_info.keys().copied().collect();
@@ -2610,27 +2614,18 @@ mod tests {
         assert!(redirect(2, 2, &root, 0).is_empty());
         assert_eq!(redirect(4, 2, &root, 1)[1], 2);
         assert_eq!(redirect(1, 1, &root, 0)[1], 8); // the root itself
-                                                    // Window contents (drawn through PutImage) end up in the pixmap
-        let px: Vec<u8> = (0..12u32)
-            .flat_map(|i| (0x10_0000 + i).to_le_bytes())
-            .collect();
-        {
+                                                    // Window contents drawn through PutImage land in the backing pixmap
+        let put = |s: &Srv, base: u32| {
+            let px: Vec<u8> = (0..12u32).flat_map(|i| (base + i).to_le_bytes()).collect();
             let mut g = s.lock().unwrap();
-            let native = g.windows[&Window::new(0x200)];
-            g.backend
-                .put_image(
-                    crate::backend::BackendDrawable::Window(native),
-                    &Default::default(),
-                    4,
-                    3,
-                    0,
-                    0,
-                    24,
-                    2,
-                    &px,
-                )
-                .unwrap();
-        }
+            let gc = crate::protocol::GContext::new(0x40_0020);
+            let d = crate::protocol::Drawable::Window(Window::new(0x200));
+            g.create_gc(gc, d, &[]).unwrap();
+            g.put_image(d, gc, 4, 3, 0, 0, 24, 2, &px).unwrap();
+            g.free_gc(gc);
+            px
+        };
+        let px = put(&s, 0x10_0000);
         assert!(name(0x40_0010).is_empty());
         assert_eq!(name(0x40_0010)[1], 14); // id in use
         let read = |s: &Srv| {
@@ -2639,30 +2634,8 @@ mod tests {
             g.get_image(p, 0, 0, 4, 3, !0, 2).unwrap().2
         };
         assert_eq!(read(&s), px);
-        // Drawing after naming: a core request reading the pixmap refreshes it
-        let px2: Vec<u8> = (0..12u32)
-            .flat_map(|i| (0x20_0000 + i).to_le_bytes())
-            .collect();
-        {
-            let mut g = s.lock().unwrap();
-            let native = g.windows[&Window::new(0x200)];
-            g.backend
-                .put_image(
-                    crate::backend::BackendDrawable::Window(native),
-                    &Default::default(),
-                    4,
-                    3,
-                    0,
-                    0,
-                    24,
-                    2,
-                    &px2,
-                )
-                .unwrap();
-        }
-        // CopyArea(src = pixmap, dst = window, gc)
-        let copy = le(&[&0x40_0010u32.to_le_bytes(), &w, &[0; 4], &[0; 12]]);
-        before_core_request(&s, 1, &[62, 0, 0, 0], &copy);
+        // The named pixmap is the backing pixmap: later drawing shows at once
+        let px2 = put(&s, 0x20_0000);
         assert_eq!(read(&s), px2);
         // Overlay window: a real, mapped, screen-sized InputOutput window
         let o = req(&s, COMPOSITE_MAJOR, 7, 1, &root);

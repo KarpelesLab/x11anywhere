@@ -15,6 +15,7 @@ mod keyboard;
 pub mod listener;
 pub mod text;
 
+use crate::backend::region::{Area, Rect};
 use crate::backend::{
     Backend, BackendCursor, BackendGC, BackendWindow, CursorColor, StandardCursor,
 };
@@ -177,6 +178,68 @@ fn fallback_font_metrics() -> FontMetrics {
     }
     .properties(12, 4);
     m
+}
+
+/// `v + d`, saturated to the i16 range
+fn shift(v: i16, d: i32) -> i16 {
+    (v as i32 + d).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+/// Where a drawing request lands (see `Server::draw_target`)
+struct DrawTarget {
+    drawable: crate::backend::BackendDrawable,
+    /// Offset added to the request coordinates
+    dx: i32,
+    dy: i32,
+    /// GC to draw with instead of the request's (redirected windows)
+    gc: Option<BackendGC>,
+}
+
+impl DrawTarget {
+    fn x(&self, x: i16) -> i16 {
+        shift(x, self.dx)
+    }
+
+    fn y(&self, y: i16) -> i16 {
+        shift(y, self.dy)
+    }
+
+    fn points<'a>(&self, points: &'a [Point]) -> std::borrow::Cow<'a, [Point]> {
+        if self.dx == 0 && self.dy == 0 {
+            return std::borrow::Cow::Borrowed(points);
+        }
+        points
+            .iter()
+            .map(|p| Point::new(self.x(p.x), self.y(p.y)))
+            .collect()
+    }
+
+    fn rectangles<'a>(&self, rects: &'a [Rectangle]) -> std::borrow::Cow<'a, [Rectangle]> {
+        if self.dx == 0 && self.dy == 0 {
+            return std::borrow::Cow::Borrowed(rects);
+        }
+        rects
+            .iter()
+            .map(|r| Rectangle {
+                x: self.x(r.x),
+                y: self.y(r.y),
+                ..*r
+            })
+            .collect()
+    }
+
+    fn arcs<'a>(&self, arcs: &'a [Arc]) -> std::borrow::Cow<'a, [Arc]> {
+        if self.dx == 0 && self.dy == 0 {
+            return std::borrow::Cow::Borrowed(arcs);
+        }
+        arcs.iter()
+            .map(|a| Arc {
+                x: self.x(a.x),
+                y: self.y(a.y),
+                ..*a
+            })
+            .collect()
+    }
 }
 
 /// The main X11 server
@@ -1095,10 +1158,15 @@ impl Server {
             return Ok(());
         }
         let (w, h) = ((cx1 - cx0) as u16, (cy1 - cy0) as u16);
-        if let Some(&backend_window) = self.windows.get(&window) {
-            self.backend
-                .clear_area(backend_window, cx0 as i16, cy0 as i16, w, h)?;
-            self.backend.flush()?;
+        // Redirected windows are cleared in their backing pixmap
+        let redirected =
+            extensions::composite::clear_area(self, window, cx0 as i16, cy0 as i16, w, h);
+        if !redirected {
+            if let Some(&backend_window) = self.windows.get(&window) {
+                self.backend
+                    .clear_area(backend_window, cx0 as i16, cy0 as i16, w, h)?;
+                self.backend.flush()?;
+            }
         }
         if exposures && self.is_viewable(window) {
             let event = dispatch::encode_expose_event(window, cx0 as u16, cy0 as u16, w, h, 0);
@@ -1389,6 +1457,150 @@ impl Server {
         Ok(())
     }
 
+    /// Where drawing into `drawable` with `gc` lands. Windows of a
+    /// COMPOSITE-redirected hierarchy are drawn into their backing pixmap:
+    /// the request coordinates are then offset and a GC clipped to the
+    /// window's visible part of the pixmap is returned. None: the drawing
+    /// is clipped away entirely.
+    fn draw_target(
+        &mut self,
+        drawable: Drawable,
+        gc: GContext,
+    ) -> Result<Option<DrawTarget>, Box<dyn Error + Send + Sync>> {
+        let Some(base) = self.gcs.get(&gc) else {
+            return Err("Invalid GC".into());
+        };
+        if let Drawable::Window(w) = drawable {
+            let area = if base.subwindow_mode == 1 {
+                Area::IncludeInferiors
+            } else {
+                Area::ClipByChildren
+            };
+            if let Some(t) = extensions::composite::target(self, w.id().get(), area, true) {
+                let base = base.clone();
+                return Ok(self.redirect_gc(&base, &t).map(|g| DrawTarget {
+                    drawable: crate::backend::BackendDrawable::Pixmap(t.pixmap),
+                    dx: t.dx,
+                    dy: t.dy,
+                    gc: Some(g),
+                }));
+            }
+        }
+        Ok(Some(DrawTarget {
+            drawable: self.get_backend_drawable(drawable)?,
+            dx: 0,
+            dy: 0,
+            gc: None,
+        }))
+    }
+
+    /// Where reading from `drawable` (GetImage, copy sources) happens: the
+    /// backend drawable and the offset to add to the coordinates
+    fn read_target(
+        &self,
+        drawable: Drawable,
+    ) -> Result<(crate::backend::BackendDrawable, i32, i32), Box<dyn Error + Send + Sync>> {
+        if let Drawable::Window(w) = drawable {
+            let area = Area::IncludeInferiors;
+            if let Some(t) = extensions::composite::target(self, w.id().get(), area, false) {
+                return Ok((
+                    crate::backend::BackendDrawable::Pixmap(t.pixmap),
+                    t.dx,
+                    t.dy,
+                ));
+            }
+        }
+        Ok((self.get_backend_drawable(drawable)?, 0, 0))
+    }
+
+    /// `gc` for drawing into a backing pixmap at `t`: clip (rectangles or
+    /// mask) intersected with the window's visible part, tile/stipple and
+    /// clip origins offset. None: nothing remains visible.
+    fn redirect_gc(
+        &mut self,
+        gc: &BackendGC,
+        t: &extensions::composite::Retarget,
+    ) -> Option<BackendGC> {
+        let (cx, cy) = (
+            gc.clip_x_origin as i32 + t.dx,
+            gc.clip_y_origin as i32 + t.dy,
+        );
+        let own: Option<Vec<Rect>> = match (gc.clip_mask, &gc.clip_rectangles) {
+            (Some(mask), _) => self
+                .mask_region(mask)
+                .map(|r| r.into_iter().map(|r| r.translate(cx, cy)).collect()),
+            (None, Some(rects)) => Some(
+                rects
+                    .iter()
+                    .map(|r| {
+                        Rect::new(
+                            r.x as i32 + cx,
+                            r.y as i32 + cy,
+                            r.width as i32,
+                            r.height as i32,
+                        )
+                    })
+                    .collect(),
+            ),
+            (None, None) => None,
+        };
+        let clip = match own {
+            Some(own) => crate::backend::region::intersect_regions(&own, &t.clip),
+            None => t.clip.clone(),
+        };
+        if clip.is_empty() {
+            return None;
+        }
+        let mut g = gc.clone();
+        g.clip_mask = None;
+        g.clip_rectangles = Some(extensions::composite::to_rectangles(&clip));
+        g.clip_x_origin = 0;
+        g.clip_y_origin = 0;
+        g.ts_x_origin = shift(g.ts_x_origin, t.dx);
+        g.ts_y_origin = shift(g.ts_y_origin, t.dy);
+        Some(g)
+    }
+
+    /// The set pixels of a clip-mask bitmap (backend pixmap) as rectangles
+    /// (None if the bitmap is unknown or cannot be read)
+    fn mask_region(&mut self, mask: usize) -> Option<Vec<Rect>> {
+        let (w, h) = self
+            .pixmaps
+            .iter()
+            .find(|(_, b)| **b == mask)
+            .and_then(|(x, _)| self.pixmap_info.get(x))
+            .map(|i| (i.width, i.height))?;
+        let (depth, _, data) = self
+            .backend
+            .get_image(
+                crate::backend::BackendDrawable::Pixmap(mask),
+                0,
+                0,
+                w,
+                h,
+                !0,
+                2,
+            )
+            .ok()?;
+        let pixels = crate::backend::ximage::decode_image(w, h, depth, 2, &data, 1, 0)?;
+        let mut out = Vec::new();
+        for (y, row) in pixels.chunks(w.max(1) as usize).enumerate() {
+            let mut x = 0;
+            while x < row.len() {
+                if row[x] == 0 {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < row.len() && row[x] != 0 {
+                    x += 1;
+                }
+                out.push(Rect::new(start as i32, y as i32, (x - start) as i32, 1));
+            }
+        }
+        Some(out)
+    }
+
     /// Fill rectangles
     pub fn fill_rectangles(
         &mut self,
@@ -1396,80 +1608,14 @@ impl Server {
         gc: GContext,
         rectangles: &[Rectangle],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        log::debug!(
-            "fill_rectangles: drawable={:?}, gc={:?}, {} rectangles, windows={}, gcs={}",
-            drawable,
-            gc,
-            rectangles.len(),
-            self.windows.len(),
-            self.gcs.len()
-        );
-
-        // Get backend GC
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => {
-                log::debug!(
-                    "fill_rectangles: using foreground=0x{:08x} (R={}, G={}, B={})",
-                    gc.foreground,
-                    (gc.foreground >> 16) & 0xff,
-                    (gc.foreground >> 8) & 0xff,
-                    gc.foreground & 0xff
-                );
-                gc
-            }
-            None => {
-                log::error!("fill_rectangles: Invalid GC {:?}", gc);
-                return Err("Invalid GC".into());
-            }
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        // Get backend drawable
-        let backend_drawable = match drawable {
-            Drawable::Window(w) => match self.windows.get(&w) {
-                Some(backend_window) => {
-                    log::debug!("fill_rectangles: found backend window {:?}", backend_window);
-                    crate::backend::BackendDrawable::Window(*backend_window)
-                }
-                None => {
-                    log::error!(
-                        "fill_rectangles: Invalid window {:?}, known windows: {:?}",
-                        w,
-                        self.windows.keys().collect::<Vec<_>>()
-                    );
-                    return Err("Invalid window".into());
-                }
-            },
-            Drawable::Pixmap(p) => {
-                let pixmap_id = p.id().get();
-                match self.pixmaps.get(&pixmap_id) {
-                    Some(&backend_id) => {
-                        log::debug!(
-                            "fill_rectangles: mapped pixmap 0x{:x} -> backend {}",
-                            pixmap_id,
-                            backend_id
-                        );
-                        crate::backend::BackendDrawable::Pixmap(backend_id)
-                    }
-                    None => {
-                        log::error!(
-                            "fill_rectangles: Pixmap 0x{:x} not found in pixmaps, available: {:?}",
-                            pixmap_id,
-                            self.pixmaps.keys().collect::<Vec<_>>()
-                        );
-                        return Err(format!("Pixmap 0x{:x} not found", pixmap_id).into());
-                    }
-                }
-            }
-        };
-
-        log::debug!("fill_rectangles: calling backend.fill_rectangles");
-
-        // Draw all rectangles
+        let rectangles = t.rectangles(rectangles);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend
-            .fill_rectangles(backend_drawable, backend_gc, rectangles)?;
+            .fill_rectangles(t.drawable, backend_gc, &rectangles)?;
         self.backend.flush()?;
-
-        log::debug!("fill_rectangles: completed successfully");
         Ok(())
     }
 
@@ -1480,15 +1626,12 @@ impl Server {
         gc: GContext,
         points: &[Point],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend
-            .draw_points(backend_drawable, backend_gc, points)?;
+        let points = t.points(points);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
+        self.backend.draw_points(t.drawable, backend_gc, &points)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1500,15 +1643,12 @@ impl Server {
         gc: GContext,
         points: &[Point],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend
-            .draw_lines(backend_drawable, backend_gc, points)?;
+        let points = t.points(points);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
+        self.backend.draw_lines(t.drawable, backend_gc, &points)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1520,15 +1660,16 @@ impl Server {
         gc: GContext,
         segments: &[(i16, i16, i16, i16)],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
+        let segments: Vec<(i16, i16, i16, i16)> = segments
+            .iter()
+            .map(|&(x1, y1, x2, y2)| (t.x(x1), t.y(y1), t.x(x2), t.y(y2)))
+            .collect();
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend
-            .draw_segments(backend_drawable, backend_gc, segments)?;
+            .draw_segments(t.drawable, backend_gc, &segments)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1540,15 +1681,13 @@ impl Server {
         gc: GContext,
         rectangles: &[Rectangle],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
+        let rectangles = t.rectangles(rectangles);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend
-            .draw_rectangles(backend_drawable, backend_gc, rectangles)?;
+            .draw_rectangles(t.drawable, backend_gc, &rectangles)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1560,14 +1699,12 @@ impl Server {
         gc: GContext,
         arcs: &[Arc],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend.draw_arcs(backend_drawable, backend_gc, arcs)?;
+        let arcs = t.arcs(arcs);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
+        self.backend.draw_arcs(t.drawable, backend_gc, &arcs)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1579,14 +1716,12 @@ impl Server {
         gc: GContext,
         arcs: &[Arc],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend.fill_arcs(backend_drawable, backend_gc, arcs)?;
+        let arcs = t.arcs(arcs);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
+        self.backend.fill_arcs(t.drawable, backend_gc, &arcs)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1598,15 +1733,12 @@ impl Server {
         gc: GContext,
         points: &[Point],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend
-            .fill_polygon(backend_drawable, backend_gc, points)?;
+        let points = t.points(points);
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
+        self.backend.fill_polygon(t.drawable, backend_gc, &points)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1625,20 +1757,17 @@ impl Server {
         format: u8,
         data: &[u8],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend.put_image(
-            backend_drawable,
+            t.drawable,
             backend_gc,
             width,
             height,
-            dst_x,
-            dst_y,
+            t.x(dst_x),
+            t.y(dst_y),
             depth,
             format,
             data,
@@ -1661,24 +1790,24 @@ impl Server {
         width: u16,
         height: u16,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        if !self.gcs.contains_key(&gc) {
+            return Err("Invalid GC".into());
+        }
+        let (backend_src, sdx, sdy) = self.read_target(src_drawable)?;
+        let Some(t) = self.draw_target(dst_drawable, gc)? else {
+            return Ok(());
         };
-
-        let backend_src = self.get_backend_drawable(src_drawable)?;
-        let backend_dst = self.get_backend_drawable(dst_drawable)?;
-
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend.copy_area(
             backend_src,
-            backend_dst,
+            t.drawable,
             backend_gc,
-            src_x,
-            src_y,
+            shift(src_x, sdx),
+            shift(src_y, sdy),
             width,
             height,
-            dst_x,
-            dst_y,
+            t.x(dst_x),
+            t.y(dst_y),
         )?;
         self.backend.flush()?;
         Ok(())
@@ -1700,22 +1829,24 @@ impl Server {
         height: u16,
         plane: u32,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc,
-            None => return Err("Invalid GC".into()),
+        if !self.gcs.contains_key(&gc) {
+            return Err("Invalid GC".into());
+        }
+        let (backend_src, sdx, sdy) = self.read_target(src_drawable)?;
+        let Some(t) = self.draw_target(dst_drawable, gc)? else {
+            return Ok(());
         };
-        let backend_src = self.get_backend_drawable(src_drawable)?;
-        let backend_dst = self.get_backend_drawable(dst_drawable)?;
+        let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
         self.backend.copy_plane(
             backend_src,
-            backend_dst,
+            t.drawable,
             backend_gc,
-            src_x,
-            src_y,
+            shift(src_x, sdx),
+            shift(src_y, sdy),
             width,
             height,
-            dst_x,
-            dst_y,
+            t.x(dst_x),
+            t.y(dst_y),
             plane,
         )?;
         self.backend.flush()?;
@@ -1754,7 +1885,8 @@ impl Server {
         let (mut ox, mut oy) = (0i32, 0i32);
         let mut cur = w;
         for _ in 0..4096 {
-            if cur == self.root_window {
+            // COMPOSITE backing pixmaps hold the whole redirected window
+            if cur == self.root_window || extensions::composite::has_backing(self, cur) {
                 break;
             }
             let Some(ci) = self.window_info.get(&cur) else {
@@ -1786,10 +1918,16 @@ impl Server {
         plane_mask: u32,
         format: u8,
     ) -> Result<(u8, u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
-        let backend_drawable = self.get_backend_drawable(drawable)?;
-
-        self.backend
-            .get_image(backend_drawable, x, y, width, height, plane_mask, format)
+        let (backend_drawable, dx, dy) = self.read_target(drawable)?;
+        self.backend.get_image(
+            backend_drawable,
+            shift(x, dx),
+            shift(y, dy),
+            width,
+            height,
+            plane_mask,
+            format,
+        )
     }
 
     /// ImageText8/16: fill the text box with the GC background, then draw
@@ -1803,16 +1941,15 @@ impl Server {
         y: i16,
         codes: &[u16],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
-        let mut backend_gc = match self.gcs.get(&gc) {
-            Some(gc) => gc.clone(),
-            None => return Err("Invalid GC".into()),
+        let Some(t) = self.draw_target(drawable, gc)? else {
+            return Ok(());
         };
+        let mut backend_gc = t.gc.clone().unwrap_or_else(|| self.gcs[&gc].clone());
         backend_gc.function = GCFunction::Copy;
         backend_gc.fill_style = FillStyle::Solid;
-        let backend_drawable = self.get_backend_drawable(drawable)?;
         let text = text::codes_to_string(codes);
         self.backend
-            .draw_text(backend_drawable, &backend_gc, x, y, &text)?;
+            .draw_text(t.drawable, &backend_gc, t.x(x), t.y(y), &text)?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1835,7 +1972,20 @@ impl Server {
         if !self.gcs.contains_key(&gc) {
             return Err("Invalid GC".into());
         }
-        let backend_drawable = self.get_backend_drawable(drawable)?;
+        let Some(mut t) = self.draw_target(drawable, gc)? else {
+            // Clipped away: font shifts still apply to the GC
+            for item in items {
+                if let text::TextItem::Font(font) = item {
+                    if self.fonts.get(*font).is_none() {
+                        return Ok(Some(*font));
+                    }
+                    if let Some(g) = self.gcs.get_mut(&gc) {
+                        g.font = Some(*font);
+                    }
+                }
+            }
+            return Ok(None);
+        };
         let mut pen = x as i32;
         let mut bad_font = None;
         for item in items {
@@ -1846,6 +1996,9 @@ impl Server {
                         break;
                     }
                     if let Some(g) = self.gcs.get_mut(&gc) {
+                        g.font = Some(*font);
+                    }
+                    if let Some(g) = t.gc.as_mut() {
                         g.font = Some(*font);
                     }
                 }
@@ -1859,9 +2012,9 @@ impl Server {
                         break; // the rest is off any drawable
                     };
                     let text = text::codes_to_string(chars);
-                    let backend_gc = &self.gcs[&gc];
+                    let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
                     self.backend
-                        .draw_poly_text(backend_drawable, backend_gc, px, y, &text)?;
+                        .draw_poly_text(t.drawable, backend_gc, t.x(px), t.y(y), &text)?;
                     pen += metrics.text_width(chars);
                 }
             }
@@ -2163,6 +2316,10 @@ impl Server {
     pub fn free_pixmap(&mut self, pixmap_id: u32) -> Result<(), Box<dyn Error + Send + Sync>> {
         if let Some(backend_id) = self.pixmaps.remove(&pixmap_id) {
             self.pixmap_info.remove(&pixmap_id);
+            // COMPOSITE backing pixmaps outlive their names
+            if extensions::composite::keep_pixmap(self, pixmap_id, backend_id) {
+                return Ok(());
+            }
             // RENDER pictures keep their pixmap alive
             if extensions::render::keep_pixmap(self, backend_id) {
                 return Ok(());

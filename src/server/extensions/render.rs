@@ -496,7 +496,21 @@ fn backend_drawable(server: &Server, target: &Target) -> Option<BackendDrawable>
 
 /// Read `area` of a drawable through the backend.
 fn backend_read(server: &mut Server, target: &Target, format: Format, area: Rect) -> Option<Image> {
-    let drawable = backend_drawable(server, target)?;
+    // COMPOSITE: redirected windows are read from their backing pixmap
+    let redirected = match target {
+        Target::Window(w) => super::composite::target(
+            server,
+            *w,
+            crate::backend::region::Area::IncludeInferiors,
+            false,
+        ),
+        Target::Pixmap { .. } => None,
+    };
+    let (drawable, ox, oy) = match redirected {
+        Some(t) => (BackendDrawable::Pixmap(t.pixmap), t.dx, t.dy),
+        None => (backend_drawable(server, target)?, 0, 0),
+    };
+    let area = Rect::new(area.x1 + ox, area.y1 + oy, area.width(), area.height());
     let (w, h) = (area.width(), area.height());
     let mut img = Image::new(w, h);
     if w <= 0 || h <= 0 {
@@ -619,7 +633,30 @@ fn put_pixels(
     if img.width <= 0 || img.height <= 0 {
         return;
     }
-    let gc = BackendGC::default();
+    let mut gc = BackendGC::default();
+    // COMPOSITE: windows of redirected hierarchies are drawn into their
+    // backing pixmap, clipped to their visible part
+    let (mut drawable, mut x, mut y) = (drawable, x, y);
+    let window = match drawable {
+        BackendDrawable::Window(bw) => server.backend_to_x11.get(&bw).copied(),
+        BackendDrawable::Pixmap(_) => None,
+    };
+    if let Some(t) = window.and_then(|w| {
+        super::composite::target(
+            server,
+            w.id().get(),
+            crate::backend::region::Area::IncludeInferiors,
+            true,
+        )
+    }) {
+        if t.clip.is_empty() {
+            return;
+        }
+        gc.clip_rectangles = Some(super::composite::to_rectangles(&t.clip));
+        drawable = BackendDrawable::Pixmap(t.pixmap);
+        x += t.dx;
+        y += t.dy;
+    }
     let stride = encode_rows(format, img, 0, 0).0.max(1);
     let max_rows = ((200_000 / stride) as i32).max(1);
     let mut row = 0;
@@ -796,10 +833,6 @@ fn prepare(server: &mut Server, id: u32, need: Rect) -> Result<Prepared, (u8, u3
 fn sync_in(server: &mut Server, drawable: u32) {
     if server.ext.shm.is_shared_pixmap(drawable) {
         super::shm::sync_in(server, drawable);
-    }
-    // COMPOSITE named window pixmaps hold the window's current contents
-    if server.ext.composite.is_named(drawable) {
-        super::composite::refresh(server, drawable);
     }
 }
 

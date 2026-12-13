@@ -1454,11 +1454,15 @@ impl Server {
         }
 
         if let Some(&backend_window) = self.windows.get(&window) {
-            self.backend.map_window(backend_window)?;
+            // COMPOSITE: redirected windows are rendered off-screen
+            if !super::extensions::composite::map_hidden(self, window) {
+                self.backend.map_window(backend_window)?;
+            }
         }
         if let Some(info) = self.window_info.get_mut(&window) {
             info.mapped = true;
         }
+        super::extensions::composite::window_mapped(self, window);
         super::extensions::window_shape_reapply(self, window);
         self.notify_structure(window, |ev| {
             encode_map_notify(ev, window, override_redirect)
@@ -1509,6 +1513,7 @@ impl Server {
             None => return Ok(()),
         };
         self.notify_structure(window, |ev| encode_unmap_notify(ev, window, false));
+        super::extensions::composite::window_unmapped(self, parent, (x, y, w, h));
 
         if was_viewable {
             // Expose the region of the parent that the window covered
@@ -1946,6 +1951,13 @@ impl Server {
         if let Some(mode) = changes.stack_mode {
             self.restack(window, changes.sibling, mode);
         }
+
+        super::extensions::composite::window_configured(
+            self,
+            window,
+            &info,
+            changes.stack_mode.is_some(),
+        );
 
         let above = self.sibling_below(window);
         self.notify_structure(window, |ev| {
