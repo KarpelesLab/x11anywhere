@@ -1098,6 +1098,15 @@ impl Backend for X11Backend {
     fn init(&mut self) -> BackendResult<()> {
         self.connect_to_display()?;
         self.perform_handshake()?;
+        // StructureNotify on the upstream root: its ConfigureNotify reports
+        // screen size changes (RandR) as BackendEvent::ScreenChanged
+        let root = self.root_id()?;
+        let mut req = vec![2, 0];
+        req.extend_from_slice(&4u16.to_le_bytes());
+        req.extend_from_slice(&root.to_le_bytes());
+        req.extend_from_slice(&0x800u32.to_le_bytes()); // CWEventMask
+        req.extend_from_slice(&0x20000u32.to_le_bytes()); // StructureNotify
+        self.send_request(&req)?;
         // Open a default font for text rendering
         // This may fail on systems without the "fixed" font, but we continue anyway
         if let Err(e) = self.open_default_font() {
@@ -2262,6 +2271,7 @@ impl Backend for X11Backend {
         }
 
         let clipboard_events = self.clip_filter_events(&mut raw_events);
+        let screen_events = self.root_resizes(&raw_events);
 
         // Now parse the events (no longer holding mutable borrow)
         let mut events: Vec<BackendEvent> = raw_events
@@ -2269,6 +2279,7 @@ impl Backend for X11Backend {
             .filter_map(|buf| self.parse_x11_event(buf))
             .collect();
         events.extend(clipboard_events);
+        events.extend(screen_events);
 
         Ok(events)
     }
@@ -3404,6 +3415,50 @@ impl X11Backend {
         }
     }
 
+    /// ConfigureNotify events of the upstream root: update the screen size
+    /// reported by `get_screen_info` (millimetres scaled to keep the DPI)
+    /// and report the change
+    fn root_resizes(&mut self, raw_events: &[[u8; 32]]) -> Vec<BackendEvent> {
+        let mut events = Vec::new();
+        let Some(setup) = self.setup_info.as_mut() else {
+            return events;
+        };
+        let screen = &mut setup.roots[0];
+        let root = screen.root.id().get();
+        for ev in raw_events {
+            if ev[0] & 0x7f != 22 || u32::from_le_bytes([ev[8], ev[9], ev[10], ev[11]]) != root {
+                continue;
+            }
+            let width = u16::from_le_bytes([ev[20], ev[21]]);
+            let height = u16::from_le_bytes([ev[22], ev[23]]);
+            if width == 0 || height == 0 {
+                continue;
+            }
+            if (width, height) == (screen.width_in_pixels, screen.height_in_pixels) {
+                continue;
+            }
+            let scale = |mm: u16, new: u16, old: u16| {
+                (mm as u32 * new as u32 / (old as u32).max(1)).min(u16::MAX as u32) as u16
+            };
+            screen.width_in_millimeters =
+                scale(screen.width_in_millimeters, width, screen.width_in_pixels);
+            screen.height_in_millimeters = scale(
+                screen.height_in_millimeters,
+                height,
+                screen.height_in_pixels,
+            );
+            screen.width_in_pixels = width;
+            screen.height_in_pixels = height;
+            events.push(BackendEvent::ScreenChanged {
+                width,
+                height,
+                width_mm: screen.width_in_millimeters,
+                height_mm: screen.height_in_millimeters,
+            });
+        }
+        events
+    }
+
     /// Look up our BackendWindow ID from a server window ID
     fn server_wid_to_backend(&self, server_wid: u32) -> Option<BackendWindow> {
         let window_map = self.window_map.lock().unwrap();
@@ -3809,6 +3864,65 @@ mod gc_tests {
         );
         // Small images are sent whole
         assert_eq!(put_image_bands(2, 24, 2, &[0; 16], 100).len(), 1);
+    }
+
+    #[test]
+    fn upstream_root_resize_is_reported() {
+        let mut backend = X11Backend::new(":0");
+        backend.setup_info = Some(SetupSuccess {
+            protocol_major_version: 11,
+            protocol_minor_version: 0,
+            release_number: 0,
+            resource_id_base: 0,
+            resource_id_mask: 0,
+            motion_buffer_size: 0,
+            maximum_request_length: 65535,
+            image_byte_order: ByteOrder::LSBFirst,
+            bitmap_format_bit_order: ByteOrder::LSBFirst,
+            bitmap_format_scanline_unit: 32,
+            bitmap_format_scanline_pad: 32,
+            min_keycode: 8,
+            max_keycode: 255,
+            vendor: String::new(),
+            pixmap_formats: Vec::new(),
+            roots: vec![Screen {
+                root: Window::new(0x3a7),
+                default_colormap: Colormap::new(0x20),
+                white_pixel: 0xffffff,
+                black_pixel: 0,
+                current_input_masks: 0,
+                width_in_pixels: 1280,
+                height_in_pixels: 800,
+                width_in_millimeters: 320,
+                height_in_millimeters: 200,
+                min_installed_maps: 1,
+                max_installed_maps: 1,
+                root_visual: VisualID::new(0x21),
+                backing_stores: 0,
+                save_unders: false,
+                root_depth: 24,
+                allowed_depths: Vec::new(),
+            }],
+        });
+        let mut ev = [0u8; 32];
+        ev[0] = 22;
+        ev[4..8].copy_from_slice(&0x3a7u32.to_le_bytes());
+        ev[8..12].copy_from_slice(&0x3a7u32.to_le_bytes());
+        ev[20..22].copy_from_slice(&640u16.to_le_bytes());
+        ev[22..24].copy_from_slice(&400u16.to_le_bytes());
+        match backend.root_resizes(&[ev]).as_slice() {
+            [BackendEvent::ScreenChanged {
+                width: 640,
+                height: 400,
+                width_mm: 160,
+                height_mm: 100,
+            }] => {}
+            other => panic!("{other:?}"),
+        }
+        let si = backend.get_screen_info().unwrap();
+        assert_eq!((si.width, si.height, si.width_mm), (640, 400, 160));
+        // Same size again: nothing to report
+        assert!(backend.root_resizes(&[ev]).is_empty());
     }
 
     #[test]
