@@ -9,6 +9,7 @@
 pub mod encoder;
 pub mod errors;
 pub mod events;
+pub mod limits;
 pub mod parser;
 pub mod requests;
 pub mod setup;

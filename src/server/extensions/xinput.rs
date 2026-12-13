@@ -830,7 +830,27 @@ pub fn handle(
             b.zeros(13).u8(r8(data, 16));
             out.extend(b.finish_reply());
         }
-        4 | 6 | 8 | 14..=19 | 21 | 23 | 25 | 31 | 35 | 37 | 38 => {}
+        4 | 6 | 8 | 14..=19 | 21 | 23 | 25 | 31 | 37 | 38 => {}
+        // XI 1.x requests with a reply, on devices without the matching
+        // classes: SetDeviceMode, Set{DeviceModifier,DeviceButton}Mapping,
+        // SetDeviceValuators and ChangeDeviceControl succeed (status 0);
+        // the queries report empty lists
+        5 | 27 | 29 | 33 | 35 => out.extend(Buf::reply(minor, seq).finish_reply()),
+        9 | 10 | 22 | 24 | 26 | 28 => out.extend(Buf::reply(minor, seq).finish_reply()),
+        11 | 12 => {
+            // ChangeKeyboardDevice / ChangePointerDevice: the core devices
+            // cannot be replaced
+            out.extend(bad_device(r8(data, 0) as u32))
+        }
+        20 => {
+            // GetDeviceFocus: the core focus
+            let (focus, revert) = server.get_input_focus();
+            let mut b = Buf::reply(20, seq);
+            b.u32(focus.id().get()).u32(0).u8(revert);
+            out.extend(b.finish_reply());
+        }
+        // GetDeviceControl: no device controls
+        34 => out.extend(bad(err::BAD_VALUE, r16(data, 0) as u32)),
         40 => {
             // XIQueryPointer: window, deviceid
             let (window, dev) = (r32(data, 0), r16(data, 4));

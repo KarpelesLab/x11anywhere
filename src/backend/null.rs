@@ -17,6 +17,9 @@ pub struct NullBackend {
     layout: Option<KeyboardLayout>,
     /// Simulated native clipboard (None = clipboard not supported)
     clipboard: Option<NullClipboard>,
+    /// Screen size (width, height) reported by `get_screen_info`, shared
+    /// so tests can simulate a screen size change
+    screen_size: std::sync::Arc<std::sync::Mutex<(u16, u16)>>,
 }
 
 /// State of the simulated native clipboard of the null backend
@@ -87,7 +90,13 @@ impl NullBackend {
             log: None,
             layout: None,
             clipboard: None,
+            screen_size: std::sync::Arc::new(std::sync::Mutex::new((1920, 1080))),
         }
+    }
+
+    /// Handle to the simulated screen size (width, height)
+    pub fn screen_size(&self) -> std::sync::Arc<std::sync::Mutex<(u16, u16)>> {
+        std::sync::Arc::clone(&self.screen_size)
     }
 
     /// Simulate a native clipboard (CLIPBOARD and PRIMARY) through `clipboard`
@@ -121,11 +130,13 @@ impl Backend for NullBackend {
     }
 
     fn get_screen_info(&self) -> BackendResult<ScreenInfo> {
+        let (width, height) = *self.screen_size.lock().unwrap();
         Ok(ScreenInfo {
-            width: 1920,
-            height: 1080,
-            width_mm: 508,
-            height_mm: 285,
+            width,
+            height,
+            // 96 dpi
+            width_mm: (width as u32 * 254 / 960) as u16,
+            height_mm: (height as u32 * 254 / 960) as u16,
             root_visual: VisualID::new(0x21),
             root_depth: 24,
             white_pixel: 0xFFFFFF,

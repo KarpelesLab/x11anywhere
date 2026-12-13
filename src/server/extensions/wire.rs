@@ -9,11 +9,13 @@ pub mod err {
     pub const BAD_VALUE: u8 = 2;
     pub const BAD_WINDOW: u8 = 3;
     pub const BAD_PIXMAP: u8 = 4;
+    pub const BAD_ATOM: u8 = 5;
     pub const BAD_MATCH: u8 = 8;
     pub const BAD_DRAWABLE: u8 = 9;
     pub const BAD_ACCESS: u8 = 10;
     pub const BAD_ALLOC: u8 = 11;
     pub const BAD_ID_CHOICE: u8 = 14;
+    pub const BAD_NAME: u8 = 15;
     pub const BAD_LENGTH: u8 = 16;
     pub const BAD_IMPLEMENTATION: u8 = 17;
 }

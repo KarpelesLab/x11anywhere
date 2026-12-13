@@ -395,6 +395,7 @@ impl Server {
 
         // Register common extensions
         server.init_extensions();
+        extensions::init(&mut server);
 
         Ok(server)
     }

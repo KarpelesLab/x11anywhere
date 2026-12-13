@@ -15,6 +15,7 @@ mod damage;
 #[cfg(unix)]
 pub(crate) mod fdpass;
 mod input;
+mod randr;
 mod region;
 pub(crate) mod render;
 mod shape;
@@ -48,6 +49,8 @@ pub const XFIXES_MAJOR: u8 = 138;
 pub const XFIXES_ERROR_BASE: u8 = 140;
 pub const RENDER_MAJOR: u8 = 139;
 pub const RANDR_MAJOR: u8 = 140;
+pub const RANDR_EVENT_BASE: u8 = 89;
+pub const RANDR_ERROR_BASE: u8 = 147;
 pub const COMPOSITE_MAJOR: u8 = 142;
 pub const DAMAGE_MAJOR: u8 = 143;
 pub const DAMAGE_EVENT_BASE: u8 = 91;
@@ -63,6 +66,7 @@ pub struct ExtState {
     xi: xinput::XiState,
     xtest: xtest::XTestState,
     shm: shm::ShmState,
+    randr: randr::RandrState,
     /// Window -> cursor set with CreateWindow/ChangeWindowAttributes
     window_cursors: HashMap<u32, u32>,
 }
@@ -78,6 +82,7 @@ impl ExtState {
         self.xi.client_gone(client);
         self.xtest.client_gone(client);
         self.shm.client_gone(client);
+        self.randr.client_gone(client);
     }
 
     /// True while a client holds an XFIXES HideCursor. Backends can use this
@@ -112,6 +117,17 @@ impl Server {
     pub(crate) fn keyboard_changed(&mut self) {
         self.ext.xkb.keymap = Some(xkb::Keymap::from_layout(&self.keyboard));
     }
+}
+
+/// Extension state that depends on the backend (called once the server
+/// is set up)
+pub fn init(server: &mut Server) {
+    randr::init(server);
+}
+
+/// The backend's screen changed size (root window already resized)
+pub fn screen_changed(server: &mut Server) {
+    randr::screen_changed(server);
 }
 
 /// Queue an event (32-byte or XGE GenericEvent) for one client. Events for
@@ -289,6 +305,7 @@ pub fn observe_core_request(
             let ok = |w: u32| w == root || alive.contains(&w);
             server.ext.shape.retain_windows(ok);
             server.ext.xi.retain_windows(ok);
+            server.ext.randr.retain_windows(ok);
             server.ext.window_cursors.retain(|w, _| ok(*w));
             let pixmaps: std::collections::HashSet<u32> =
                 server.pixmap_info.keys().copied().collect();
@@ -560,6 +577,10 @@ pub fn handle_extension_request<S: Write>(
         out
     };
     let (minor, seq, client) = (minor_opcode, sequence, client_id);
+    if let Some(e) = request_check(major_opcode, minor_opcode, sequence, data.len()) {
+        stream.write_all(&e)?;
+        return Ok(());
+    }
     let out = match major_opcode {
         SHAPE_MAJOR => run(&mut |s, o| shape::handle(s, client, minor, seq, data, o)),
         SHM_MAJOR => run(&mut |s, o| shm::handle(s, client, minor, seq, data, o)),
@@ -584,15 +605,61 @@ pub fn handle_extension_request<S: Write>(
         BIG_REQUESTS_MAJOR => return handle_big_requests(stream, minor_opcode, sequence, data),
         SYNC_MAJOR => return handle_sync_request(stream, minor_opcode, sequence, data),
         RENDER_MAJOR => run(&mut |s, o| render::handle(s, client, minor, seq, data, o)),
-        RANDR_MAJOR => return handle_randr_request(stream, minor_opcode, sequence, data),
+        RANDR_MAJOR => run(&mut |s, o| randr::handle(s, client, minor, seq, data, o)),
+        COMPOSITE_MAJOR if minor == 5 => run(&mut |s, o| {
+            // CreateRegionFromBorderClip: region, window
+            xfixes::create_region_from_window(s, client, minor, COMPOSITE_MAJOR, seq, data, o)
+        }),
         COMPOSITE_MAJOR => return handle_composite_request(stream, minor_opcode, sequence, data),
-        _ => {
-            log::debug!("Unknown extension major opcode: {}", major_opcode);
-            return Ok(());
-        }
+        _ => wire::error(wire::err::BAD_REQUEST, seq, 0, minor as u16, major_opcode),
     };
     stream.write_all(&out)?;
     Ok(())
+}
+
+/// Validate an extension request before dispatching it: `BadRequest` for
+/// majors that are not an extension and for minor opcodes the extension
+/// does not have, `BadLength` for requests shorter than their fixed part.
+/// RENDER validates its own requests.
+fn request_check(major: u8, minor: u8, seq: u16, len: usize) -> Option<Vec<u8>> {
+    use crate::protocol::limits::{ext_request_min_len, Ext};
+    let ext = match major {
+        SHAPE_MAJOR => Ext::Shape,
+        SHM_MAJOR => Ext::Shm,
+        XI_MAJOR => Ext::XInput,
+        XTEST_MAJOR => Ext::XTest,
+        BIG_REQUESTS_MAJOR => Ext::BigRequests,
+        SYNC_MAJOR => Ext::Sync,
+        XKB_MAJOR => Ext::Xkb,
+        XFIXES_MAJOR => Ext::XFixes,
+        RANDR_MAJOR => Ext::RandR,
+        COMPOSITE_MAJOR => Ext::Composite,
+        DAMAGE_MAJOR => Ext::Damage,
+        RENDER_MAJOR => return None,
+        _ => {
+            log::debug!("Request for unknown major opcode {}", major);
+            return Some(wire::error(
+                wire::err::BAD_REQUEST,
+                seq,
+                0,
+                minor as u16,
+                major,
+            ));
+        }
+    };
+    let code = match ext_request_min_len(ext, minor) {
+        None => wire::err::BAD_REQUEST,
+        Some(min) if len < min => wire::err::BAD_LENGTH,
+        Some(_) => return None,
+    };
+    log::debug!(
+        "Rejecting request major={} minor={} length={} (error {})",
+        major,
+        minor,
+        len,
+        code
+    );
+    Some(wire::error(code, seq, 0, minor as u16, major))
 }
 
 /// Handle BIG-REQUESTS extension
@@ -611,6 +678,14 @@ fn handle_big_requests<S: Write>(
         }
         _ => {
             log::debug!("BIG-REQUESTS: Unhandled minor opcode {}", minor_opcode);
+            let e = wire::error(
+                wire::err::BAD_REQUEST,
+                sequence,
+                0,
+                minor_opcode as u16,
+                BIG_REQUESTS_MAJOR,
+            );
+            stream.write_all(&e)?;
         }
     }
     Ok(())
@@ -809,6 +884,14 @@ fn handle_sync_request<S: Write>(
         }
         _ => {
             log::debug!("SYNC: Unhandled minor opcode {}", minor_opcode);
+            let e = wire::error(
+                wire::err::BAD_REQUEST,
+                sequence,
+                0,
+                minor_opcode as u16,
+                SYNC_MAJOR,
+            );
+            stream.write_all(&e)?;
         }
     }
     Ok(())
@@ -996,211 +1079,26 @@ fn handle_xfixes_request<S: Write>(
             }
             // No reply
         }
+        33 => {
+            // XFixesSetClientDisconnectMode: clients are always terminated
+            log::debug!("XFIXES: SetClientDisconnectMode {}", wire::r32(data, 0));
+        }
+        34 => {
+            // XFixesGetClientDisconnectMode: Default
+            let mut b = wire::Buf::reply(0, sequence);
+            b.u32(0);
+            stream.write_all(&b.finish_reply())?;
+        }
         _ => {
             log::debug!("XFIXES: Unhandled minor opcode {}", minor_opcode);
-        }
-    }
-    Ok(())
-}
-
-/// Handle RANDR extension requests
-fn handle_randr_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // RRQueryVersion
-            log::debug!("RANDR: QueryVersion");
-            let reply = encode_randr_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        2 => {
-            // RRSelectInput
-            if data.len() >= 6 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let enable = u16::from_le_bytes([data[4], data[5]]);
-                log::debug!(
-                    "RANDR: SelectInput window=0x{:x} enable=0x{:x}",
-                    window,
-                    enable
-                );
-            }
-            // No reply
-        }
-        4 => {
-            // RRGetScreenSizeRange
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetScreenSizeRange window=0x{:x}", window);
-                let reply = encode_randr_get_screen_size_range_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        5 => {
-            // RRSetScreenSize
-            if data.len() >= 12 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let width = u16::from_le_bytes([data[4], data[5]]);
-                let height = u16::from_le_bytes([data[6], data[7]]);
-                let mm_width = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "RANDR: SetScreenSize window=0x{:x} {}x{} ({}mm)",
-                    window,
-                    width,
-                    height,
-                    mm_width
-                );
-            }
-            // No reply
-        }
-        6 => {
-            // RRGetScreenResources
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetScreenResources window=0x{:x}", window);
-                let reply = encode_randr_get_screen_resources_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        7 => {
-            // RRGetOutputInfo
-            if data.len() >= 8 {
-                let output = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let config_timestamp = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "RANDR: GetOutputInfo output=0x{:x} config_timestamp={}",
-                    output,
-                    config_timestamp
-                );
-                let reply = encode_randr_get_output_info_reply(sequence, output);
-                stream.write_all(&reply)?;
-            }
-        }
-        8 => {
-            // RRListOutputProperties
-            if data.len() >= 4 {
-                let output = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: ListOutputProperties output=0x{:x}", output);
-                let reply = encode_randr_list_output_properties_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        9 => {
-            // RRQueryOutputProperty
-            if data.len() >= 8 {
-                let output = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let property = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "RANDR: QueryOutputProperty output=0x{:x} property={}",
-                    output,
-                    property
-                );
-                let reply = encode_randr_query_output_property_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        13 => {
-            // RRGetOutputProperty
-            if data.len() >= 24 {
-                let output = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let property = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "RANDR: GetOutputProperty output=0x{:x} property={}",
-                    output,
-                    property
-                );
-                // Return empty property (type=None)
-                let reply = encode_randr_get_output_property_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        18 => {
-            // RRGetCrtcInfo
-            if data.len() >= 8 {
-                let crtc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let config_timestamp = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "RANDR: GetCrtcInfo crtc=0x{:x} config_timestamp={}",
-                    crtc,
-                    config_timestamp
-                );
-                let reply = encode_randr_get_crtc_info_reply(sequence, crtc);
-                stream.write_all(&reply)?;
-            }
-        }
-        20 => {
-            // RRGetCrtcGammaSize
-            if data.len() >= 4 {
-                let crtc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetCrtcGammaSize crtc=0x{:x}", crtc);
-                let reply = encode_randr_get_crtc_gamma_size_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        21 => {
-            // RRGetCrtcGamma
-            if data.len() >= 4 {
-                let crtc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetCrtcGamma crtc=0x{:x}", crtc);
-                let reply = encode_randr_get_crtc_gamma_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        22 => {
-            // RRSetCrtcGamma
-            if data.len() >= 6 {
-                let crtc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let size = u16::from_le_bytes([data[4], data[5]]);
-                log::debug!("RANDR: SetCrtcGamma crtc=0x{:x} size={}", crtc, size);
-            }
-            // No reply
-        }
-        23 => {
-            // RRGetScreenResourcesCurrent (same as GetScreenResources but faster)
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetScreenResourcesCurrent window=0x{:x}", window);
-                let reply = encode_randr_get_screen_resources_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        29 => {
-            // RRGetOutputPrimary
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetOutputPrimary window=0x{:x}", window);
-                let reply = encode_randr_get_output_primary_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        30 => {
-            // RRGetProviders
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("RANDR: GetProviders window=0x{:x}", window);
-                let reply = encode_randr_get_providers_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        31 => {
-            // RRGetProviderInfo
-            if data.len() >= 8 {
-                let provider = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let config_timestamp = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "RANDR: GetProviderInfo provider=0x{:x} config_timestamp={}",
-                    provider,
-                    config_timestamp
-                );
-                let reply = encode_randr_get_provider_info_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        _ => {
-            log::debug!("RANDR: Unhandled minor opcode {}", minor_opcode);
+            let e = wire::error(
+                wire::err::BAD_REQUEST,
+                sequence,
+                0,
+                minor_opcode as u16,
+                XFIXES_MAJOR,
+            );
+            stream.write_all(&e)?;
         }
     }
     Ok(())
@@ -1305,6 +1203,14 @@ fn handle_composite_request<S: Write>(
         }
         _ => {
             log::debug!("COMPOSITE: Unhandled minor opcode {}", minor_opcode);
+            let e = wire::error(
+                wire::err::BAD_REQUEST,
+                sequence,
+                0,
+                minor_opcode as u16,
+                COMPOSITE_MAJOR,
+            );
+            stream.write_all(&e)?;
         }
     }
     Ok(())
@@ -1433,367 +1339,6 @@ fn encode_xfixes_query_version_reply(sequence: u16) -> Vec<u8> {
     buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
     buffer[8..12].copy_from_slice(&write_u32_le(5)); // major version
     buffer[12..16].copy_from_slice(&write_u32_le(0)); // minor version
-    buffer
-}
-
-fn encode_randr_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(1)); // major version
-    buffer[12..16].copy_from_slice(&write_u32_le(5)); // minor version
-    buffer
-}
-
-fn encode_randr_get_screen_size_range_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(320)); // min_width
-    buffer[10..12].copy_from_slice(&write_u16_le(200)); // min_height
-    buffer[12..14].copy_from_slice(&write_u16_le(8192)); // max_width
-    buffer[14..16].copy_from_slice(&write_u16_le(8192)); // max_height
-    buffer
-}
-
-/// Encode RANDR GetScreenResources reply
-/// Returns a single CRTC, single output, and a common mode (1920x1080@60)
-fn encode_randr_get_screen_resources_reply(sequence: u16) -> Vec<u8> {
-    let timestamp: u32 = 1;
-    let config_timestamp: u32 = 1;
-
-    // We'll report 1 CRTC, 1 output, 1 mode
-    let crtc_id: u32 = 0x50; // CRTC ID
-    let output_id: u32 = 0x60; // Output ID
-
-    // Mode info: 1920x1080@60Hz
-    let mode_id: u32 = 0x70;
-    let mode_width: u16 = 1920;
-    let mode_height: u16 = 1080;
-    let mode_dot_clock: u32 = 148500000; // 148.5 MHz
-    let mode_hsync_start: u16 = 2008;
-    let mode_hsync_end: u16 = 2052;
-    let mode_htotal: u16 = 2200;
-    let mode_hskew: u16 = 0;
-    let mode_vsync_start: u16 = 1084;
-    let mode_vsync_end: u16 = 1089;
-    let mode_vtotal: u16 = 1125;
-    let mode_name_len: u16 = 12; // "1920x1080_60"
-    let mode_flags: u32 = 0; // No special flags
-
-    // Mode name: "1920x1080_60" (12 bytes, pad to 12)
-    let mode_name = b"1920x1080_60";
-
-    // Calculate sizes
-    let num_crtcs: u16 = 1;
-    let num_outputs: u16 = 1;
-    let num_modes: u16 = 1;
-    let names_len: u16 = 12; // mode name length
-
-    // ModeInfo is 32 bytes
-    // Extra data: CRTCs (4 bytes each) + Outputs (4 bytes each) + ModeInfos (32 bytes each) + names
-    let crtcs_bytes = 4 * num_crtcs as usize;
-    let outputs_bytes = 4 * num_outputs as usize;
-    let modes_bytes = 32 * num_modes as usize;
-    let names_bytes = (names_len as usize).div_ceil(4) * 4; // pad to 4
-    let extra_len = crtcs_bytes + outputs_bytes + modes_bytes + names_bytes;
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(timestamp));
-    buffer[12..16].copy_from_slice(&write_u32_le(config_timestamp));
-    buffer[16..18].copy_from_slice(&write_u16_le(num_crtcs));
-    buffer[18..20].copy_from_slice(&write_u16_le(num_outputs));
-    buffer[20..22].copy_from_slice(&write_u16_le(num_modes));
-    buffer[22..24].copy_from_slice(&write_u16_le(names_len));
-    // buffer[24..32] unused
-
-    // Append CRTCs
-    buffer.extend(write_u32_le(crtc_id));
-
-    // Append Outputs
-    buffer.extend(write_u32_le(output_id));
-
-    // Append ModeInfo (32 bytes)
-    buffer.extend(write_u32_le(mode_id));
-    buffer.extend(write_u16_le(mode_width));
-    buffer.extend(write_u16_le(mode_height));
-    buffer.extend(write_u32_le(mode_dot_clock));
-    buffer.extend(write_u16_le(mode_hsync_start));
-    buffer.extend(write_u16_le(mode_hsync_end));
-    buffer.extend(write_u16_le(mode_htotal));
-    buffer.extend(write_u16_le(mode_hskew));
-    buffer.extend(write_u16_le(mode_vsync_start));
-    buffer.extend(write_u16_le(mode_vsync_end));
-    buffer.extend(write_u16_le(mode_vtotal));
-    buffer.extend(write_u16_le(mode_name_len));
-    buffer.extend(write_u32_le(mode_flags));
-
-    // Append mode names (padded)
-    buffer.extend_from_slice(mode_name);
-
-    buffer
-}
-
-/// Encode RANDR GetOutputInfo reply
-fn encode_randr_get_output_info_reply(sequence: u16, _output: u32) -> Vec<u8> {
-    let timestamp: u32 = 1;
-    let crtc_id: u32 = 0x50; // Current CRTC
-    let mm_width: u32 = 527; // ~21 inch at 1920px
-    let mm_height: u32 = 296;
-    let connection: u8 = 0; // Connected
-    let subpixel_order: u8 = 0; // Unknown
-    let num_crtcs: u16 = 1;
-    let num_modes: u16 = 1;
-    let num_preferred: u16 = 1;
-    let num_clones: u16 = 0;
-    let name = b"default";
-    let name_len: u16 = name.len() as u16;
-
-    // Extra data: CRTCs + Modes + Clones + Name
-    let crtcs_bytes = 4 * num_crtcs as usize;
-    let modes_bytes = 4 * num_modes as usize;
-    let clones_bytes = 4 * num_clones as usize;
-    let name_bytes = (name_len as usize).div_ceil(4) * 4;
-    // Extra data: num_clones (2) + name_len (2) + CRTCs + Modes + Clones + Name
-    let extra_len = 4 + crtcs_bytes + modes_bytes + clones_bytes + name_bytes;
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = 0; // status
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(timestamp));
-    buffer[12..16].copy_from_slice(&write_u32_le(crtc_id));
-    buffer[16..20].copy_from_slice(&write_u32_le(mm_width));
-    buffer[20..24].copy_from_slice(&write_u32_le(mm_height));
-    buffer[24] = connection;
-    buffer[25] = subpixel_order;
-    buffer[26..28].copy_from_slice(&write_u16_le(num_crtcs));
-    buffer[28..30].copy_from_slice(&write_u16_le(num_modes));
-    buffer[30..32].copy_from_slice(&write_u16_le(num_preferred));
-
-    // Extra data: num_clones (2) + name_len (2) + CRTCs + Modes + Clones + Name
-    buffer.extend(write_u16_le(num_clones));
-    buffer.extend(write_u16_le(name_len));
-
-    // CRTCs
-    buffer.extend(write_u32_le(0x50)); // CRTC ID
-
-    // Modes
-    buffer.extend(write_u32_le(0x70)); // Mode ID
-
-    // Clones (none)
-
-    // Name (padded)
-    buffer.extend_from_slice(name);
-    // Pad to 4-byte boundary
-    while !buffer.len().is_multiple_of(4) {
-        buffer.push(0);
-    }
-
-    buffer
-}
-
-/// Encode RANDR ListOutputProperties reply (empty list)
-fn encode_randr_list_output_properties_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(0)); // num_atoms
-    buffer
-}
-
-/// Encode RANDR QueryOutputProperty reply
-fn encode_randr_query_output_property_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8] = 0; // pending
-    buffer[9] = 0; // range
-    buffer[10] = 0; // immutable
-                    // buffer[11..32] unused
-    buffer
-}
-
-/// Encode RANDR GetOutputProperty reply (empty/not found)
-fn encode_randr_get_output_property_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = 0; // format
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(0)); // type (None)
-    buffer[12..16].copy_from_slice(&write_u32_le(0)); // bytes_after
-    buffer[16..20].copy_from_slice(&write_u32_le(0)); // num_items
-    buffer
-}
-
-/// Encode RANDR GetCrtcInfo reply
-fn encode_randr_get_crtc_info_reply(sequence: u16, _crtc: u32) -> Vec<u8> {
-    let timestamp: u32 = 1;
-    let x: i16 = 0;
-    let y: i16 = 0;
-    let width: u16 = 1920;
-    let height: u16 = 1080;
-    let mode_id: u32 = 0x70;
-    let rotation: u16 = 1; // RR_Rotate_0
-    let rotations: u16 = 1; // Only RR_Rotate_0 supported
-    let num_outputs: u16 = 1;
-    let num_possible_outputs: u16 = 1;
-
-    let extra_len = 4 * (num_outputs as usize + num_possible_outputs as usize);
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = 0; // status: Success
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(timestamp));
-    buffer[12..14].copy_from_slice(&(x as u16).to_le_bytes());
-    buffer[14..16].copy_from_slice(&(y as u16).to_le_bytes());
-    buffer[16..18].copy_from_slice(&write_u16_le(width));
-    buffer[18..20].copy_from_slice(&write_u16_le(height));
-    buffer[20..24].copy_from_slice(&write_u32_le(mode_id));
-    buffer[24..26].copy_from_slice(&write_u16_le(rotation));
-    buffer[26..28].copy_from_slice(&write_u16_le(rotations));
-    buffer[28..30].copy_from_slice(&write_u16_le(num_outputs));
-    buffer[30..32].copy_from_slice(&write_u16_le(num_possible_outputs));
-
-    // Outputs
-    buffer.extend(write_u32_le(0x60)); // Output ID
-
-    // Possible outputs
-    buffer.extend(write_u32_le(0x60)); // Output ID
-
-    buffer
-}
-
-/// Encode RANDR GetCrtcGammaSize reply
-fn encode_randr_get_crtc_gamma_size_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(256)); // size (256 entries)
-    buffer
-}
-
-/// Encode RANDR GetCrtcGamma reply (linear gamma)
-fn encode_randr_get_crtc_gamma_reply(sequence: u16) -> Vec<u8> {
-    let size: u16 = 256;
-    // Each channel is 256 u16 values = 512 bytes
-    // Total extra: 3 * 512 = 1536 bytes = 384 words
-    let extra_len = 3 * 256 * 2;
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..10].copy_from_slice(&write_u16_le(size));
-
-    // Generate linear gamma ramp (identity)
-    for i in 0..256u16 {
-        let val = (i << 8) | i; // Scale 0-255 to 0-65535
-        buffer.extend(write_u16_le(val)); // Red
-    }
-    for i in 0..256u16 {
-        let val = (i << 8) | i;
-        buffer.extend(write_u16_le(val)); // Green
-    }
-    for i in 0..256u16 {
-        let val = (i << 8) | i;
-        buffer.extend(write_u16_le(val)); // Blue
-    }
-
-    buffer
-}
-
-/// Encode RANDR GetOutputPrimary reply
-fn encode_randr_get_output_primary_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(0x60)); // primary output
-    buffer
-}
-
-/// Encode RANDR GetProviders reply
-fn encode_randr_get_providers_reply(sequence: u16) -> Vec<u8> {
-    let timestamp: u32 = 1;
-    let num_providers: u16 = 1;
-    let provider_id: u32 = 0x80;
-
-    let extra_len = 4 * num_providers as usize;
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(timestamp));
-    buffer[12..14].copy_from_slice(&write_u16_le(num_providers));
-
-    // Provider IDs
-    buffer.extend(write_u32_le(provider_id));
-
-    buffer
-}
-
-/// Encode RANDR GetProviderInfo reply
-fn encode_randr_get_provider_info_reply(sequence: u16) -> Vec<u8> {
-    let timestamp: u32 = 1;
-    let capabilities: u32 = 0x0F; // Source Output, Sink Output, Source Offload, Sink Offload
-    let num_crtcs: u16 = 1;
-    let num_outputs: u16 = 1;
-    let num_associated_providers: u16 = 0;
-    let name = b"X11Anywhere";
-    let name_len: u16 = name.len() as u16;
-
-    let crtcs_bytes = 4 * num_crtcs as usize;
-    let outputs_bytes = 4 * num_outputs as usize;
-    let providers_bytes = 4 * num_associated_providers as usize;
-    let name_bytes = (name_len as usize).div_ceil(4) * 4;
-    let extra_len = crtcs_bytes + outputs_bytes + providers_bytes + name_bytes;
-    let reply_length = extra_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[1] = 0; // status
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(timestamp));
-    buffer[12..16].copy_from_slice(&write_u32_le(capabilities));
-    buffer[16..18].copy_from_slice(&write_u16_le(num_crtcs));
-    buffer[18..20].copy_from_slice(&write_u16_le(num_outputs));
-    buffer[20..22].copy_from_slice(&write_u16_le(num_associated_providers));
-    buffer[22..24].copy_from_slice(&write_u16_le(name_len));
-
-    // CRTCs
-    buffer.extend(write_u32_le(0x50));
-
-    // Outputs
-    buffer.extend(write_u32_le(0x60));
-
-    // Associated providers (none)
-
-    // Name (padded)
-    buffer.extend_from_slice(name);
-    while !buffer.len().is_multiple_of(4) {
-        buffer.push(0);
-    }
-
     buffer
 }
 
@@ -3166,5 +2711,495 @@ mod tests {
         // The last hider disconnects: the cursor comes back
         s.lock().unwrap().disconnect_client(2);
         assert_eq!(log.lock().unwrap().last().unwrap(), "cursor_visible true");
+    }
+
+    /// (major, extension) of every extension validated by the dispatcher
+    fn validated_extensions() -> Vec<(u8, crate::protocol::limits::Ext)> {
+        use crate::protocol::limits::Ext;
+        vec![
+            (SHAPE_MAJOR, Ext::Shape),
+            (SHM_MAJOR, Ext::Shm),
+            (XI_MAJOR, Ext::XInput),
+            (XTEST_MAJOR, Ext::XTest),
+            (BIG_REQUESTS_MAJOR, Ext::BigRequests),
+            (SYNC_MAJOR, Ext::Sync),
+            (XKB_MAJOR, Ext::Xkb),
+            (XFIXES_MAJOR, Ext::XFixes),
+            (RANDR_MAJOR, Ext::RandR),
+            (COMPOSITE_MAJOR, Ext::Composite),
+            (DAMAGE_MAJOR, Ext::Damage),
+        ]
+    }
+
+    /// Assert `out` is exactly one X error with `code` for major/minor
+    fn assert_error(out: &[u8], code: u8, major: u8, minor: u8) {
+        assert_eq!(out.len(), 32, "major {major} minor {minor}: {out:?}");
+        assert_eq!(
+            (out[0], out[1], r16(out, 8), out[10]),
+            (0, code, minor as u16, major),
+            "major {major} minor {minor}"
+        );
+        assert_eq!(r16(out, 2), 7, "sequence");
+    }
+
+    #[test]
+    fn unknown_minor_opcodes_get_bad_request() {
+        use crate::protocol::limits::ext_request_min_len;
+        let s = server();
+        for (major, ext) in validated_extensions() {
+            for minor in 0..=255u8 {
+                if ext_request_min_len(ext, minor).is_none() {
+                    let out = req(&s, major, minor, 1, &[0; 64]);
+                    assert_error(&out, 1, major, minor);
+                }
+            }
+        }
+        // RENDER (0.11) has requests 0..=36
+        for minor in 37..=255u8 {
+            let out = req(&s, RENDER_MAJOR, minor, 1, &[0; 64]);
+            assert_error(&out, 1, RENDER_MAJOR, minor);
+        }
+    }
+
+    #[test]
+    fn unknown_major_opcodes_get_bad_request() {
+        let s = server();
+        let registered: Vec<u8> = s
+            .lock()
+            .unwrap()
+            .extensions
+            .values()
+            .map(|e| e.major_opcode)
+            .collect();
+        for major in 128..=255u8 {
+            if !registered.contains(&major) {
+                let out = req(&s, major, 3, 1, &[]);
+                assert_error(&out, 1, major, 3);
+            }
+        }
+    }
+
+    #[test]
+    fn short_requests_get_bad_length() {
+        use crate::protocol::limits::ext_request_min_len;
+        let s = server();
+        for (major, ext) in validated_extensions() {
+            for minor in 0..=255u8 {
+                match ext_request_min_len(ext, minor) {
+                    Some(min) if min > 0 => {
+                        let out = req(&s, major, minor, 1, &vec![0; min - 4]);
+                        assert_error(&out, 16, major, minor);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Minor opcodes of requests that have a reply
+    fn reply_minors(major: u8) -> &'static [u8] {
+        match major {
+            SHAPE_MAJOR => &[0, 5, 7, 8],
+            SHM_MAJOR => &[0, 4, 7],
+            XI_MAJOR => &[
+                1, 2, 3, 5, 7, 9, 10, 11, 12, 13, 20, 22, 24, 26, 27, 28, 29, 30, 33, 34, 35, 36,
+                39, 40, 45, 47, 48, 50, 51, 54, 56, 59, 60,
+            ],
+            XTEST_MAJOR => &[0, 1],
+            BIG_REQUESTS_MAJOR => &[0],
+            SYNC_MAJOR => &[0, 1, 5, 10, 13, 18],
+            XKB_MAJOR => &[0, 4, 6, 8, 10, 12, 13, 15, 17, 21, 22, 23, 24, 101],
+            XFIXES_MAJOR => &[0, 4, 19, 24, 25, 34],
+            RANDR_MAJOR => &[
+                0, 2, 5, 6, 8, 9, 10, 11, 15, 16, 20, 21, 22, 23, 25, 27, 28, 29, 31, 32, 33, 36,
+                37, 41, 42, 45,
+            ],
+            COMPOSITE_MAJOR => &[0, 7],
+            _ => &[0],
+        }
+    }
+
+    /// Every implemented request with a reply answers (reply or error),
+    /// whatever its arguments, and no handler panics on minimal requests.
+    #[test]
+    fn requests_with_replies_always_answer() {
+        use crate::protocol::limits::ext_request_min_len;
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        for (major, ext) in validated_extensions() {
+            for minor in 0..=255u8 {
+                let Some(min) = ext_request_min_len(ext, minor) else {
+                    continue;
+                };
+                // SHM Attach would attach SysV segment 0
+                if major == SHM_MAJOR && minor == 1 {
+                    continue;
+                }
+                for body in [vec![0u8; min], vec![0xff; min]] {
+                    let out = req(&s, major, minor, 1, &body);
+                    if reply_minors(major).contains(&minor) {
+                        assert!(!out.is_empty(), "no answer: major {major} minor {minor}");
+                    }
+                    if !out.is_empty() && out[0] == 1 {
+                        let len = 32 + 4 * r32(&out, 4) as usize;
+                        assert!(out.len() >= len, "reply length major {major} minor {minor}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn randr(s: &Srv, minor: u8, data: &[u8]) -> Vec<u8> {
+        req(s, RANDR_MAJOR, minor, 1, data)
+    }
+
+    #[test]
+    fn randr_version_and_screen_resources() {
+        let s = server();
+        let root = ROOT.to_le_bytes();
+        let r = randr(&s, 0, &le(&[&1u32.to_le_bytes(), &6u32.to_le_bytes()]));
+        assert_eq!((r[0], r32(&r, 8), r32(&r, 12)), (1, 1, 6));
+        let r = randr(&s, 0, &le(&[&1u32.to_le_bytes(), &2u32.to_le_bytes()]));
+        assert_eq!(r32(&r, 12), 2);
+
+        // GetScreenResourcesCurrent (the request zenity waits for) and
+        // GetScreenResources: one CRTC, one output, the current mode
+        for minor in [8, 25] {
+            let r = randr(&s, minor, &root);
+            assert_eq!(r[0], 1);
+            assert_eq!(r.len(), 32 + 4 * r32(&r, 4) as usize);
+            assert_eq!((r16(&r, 16), r16(&r, 18), r16(&r, 20)), (1, 1, 1));
+            assert_eq!(r32(&r, 32), randr::CRTC);
+            assert_eq!(r32(&r, 36), randr::OUTPUT);
+            assert_eq!(r32(&r, 40), randr::MODE);
+            assert_eq!((r16(&r, 44), r16(&r, 46)), (1920, 1080));
+            let names = r16(&r, 22) as usize;
+            assert_eq!(&r[72..72 + names], b"1920x1080");
+        }
+        // Bad window
+        let e = randr(&s, 25, &0x999u32.to_le_bytes());
+        assert_eq!((e[0], e[1]), (0, 3));
+
+        // GetOutputInfo / GetCrtcInfo match the screen
+        let r = randr(&s, 9, &le(&[&randr::OUTPUT.to_le_bytes(), &[0; 4]]));
+        assert_eq!((r[0], r[1], r32(&r, 12)), (1, 0, randr::CRTC));
+        assert_eq!((r32(&r, 16), r32(&r, 20), r[24]), (508, 285, 0));
+        assert_eq!(&r[44..51], b"default");
+        let e = randr(&s, 9, &[0; 8]);
+        assert_eq!((e[0], e[1]), (0, RANDR_ERROR_BASE));
+        let r = randr(&s, 20, &le(&[&randr::CRTC.to_le_bytes(), &[0; 4]]));
+        assert_eq!(
+            (r16(&r, 16), r16(&r, 18), r32(&r, 20)),
+            (1920, 1080, randr::MODE)
+        );
+        assert_eq!(r32(&r, 32), randr::OUTPUT);
+        let e = randr(&s, 20, &[0; 8]);
+        assert_eq!(e[1], RANDR_ERROR_BASE + 1);
+
+        // Size range, primary, providers, monitors
+        let r = randr(&s, 6, &root);
+        assert_eq!(
+            (r16(&r, 8), r16(&r, 10), r16(&r, 12), r16(&r, 14)),
+            (1920, 1080, 1920, 1080)
+        );
+        let r = randr(&s, 31, &root);
+        assert_eq!(r32(&r, 8), randr::OUTPUT);
+        let r = randr(&s, 32, &root);
+        assert_eq!((r16(&r, 12), r32(&r, 32)), (1, randr::PROVIDER));
+        let r = randr(&s, 33, &le(&[&randr::PROVIDER.to_le_bytes(), &[0; 4]]));
+        assert_eq!((r[0], r32(&r, 12), r16(&r, 22)), (1, 0, 11));
+        let r = randr(&s, 42, &le(&[&root, &[1, 0, 0, 0]]));
+        assert_eq!((r32(&r, 12), r32(&r, 16)), (1, 1));
+        assert_eq!((r[36], r[37], r16(&r, 38)), (1, 1, 1));
+        assert_eq!(
+            (r16(&r, 44), r16(&r, 46), r32(&r, 56)),
+            (1920, 1080, randr::OUTPUT)
+        );
+
+        // 1.0 GetScreenInfo: one size, 60 Hz
+        let r = randr(&s, 5, &root);
+        assert_eq!((r16(&r, 20), r16(&r, 26), r16(&r, 28)), (1, 60, 2));
+        assert_eq!((r16(&r, 32), r16(&r, 34)), (1920, 1080));
+        assert_eq!((r16(&r, 40), r16(&r, 42)), (1, 60));
+    }
+
+    #[test]
+    fn randr_configuration_requests() {
+        let s = server();
+        let root = ROOT.to_le_bytes();
+        let crtc = randr::CRTC.to_le_bytes();
+        // SetCrtcConfig to the current configuration succeeds; another
+        // position fails; a stale config time is reported
+        let cfg = |x: i16, ts: u32| {
+            le(&[
+                &crtc,
+                &[0; 4],
+                &ts.to_le_bytes(),
+                &x.to_le_bytes(),
+                &0i16.to_le_bytes(),
+                &randr::MODE.to_le_bytes(),
+                &1u16.to_le_bytes(),
+                &[0; 2],
+                &randr::OUTPUT.to_le_bytes(),
+            ])
+        };
+        assert_eq!(randr(&s, 21, &cfg(0, 0))[1], 0);
+        assert_eq!(randr(&s, 21, &cfg(10, 0))[1], 3);
+        assert_eq!(randr(&s, 21, &cfg(0, 5))[1], 1);
+        // SetScreenSize: only the current size
+        let size = |w: u16| le(&[&root, &w.to_le_bytes(), &1080u16.to_le_bytes(), &[0; 8]]);
+        assert!(randr(&s, 7, &size(1920)).is_empty());
+        assert_eq!(randr(&s, 7, &size(800))[1], 2);
+        // Panning: disabled, the full CRTC, or Failed
+        let pan = |w: u16| {
+            le(&[
+                &crtc,
+                &[0; 4],
+                &[0; 4],
+                &w.to_le_bytes(),
+                &1080u16.to_le_bytes(),
+                &[0; 16],
+            ])
+        };
+        assert_eq!(randr(&s, 29, &pan(1920))[1], 0);
+        assert_eq!(r16(&randr(&s, 28, &crtc), 16), 1920);
+        assert_eq!(randr(&s, 29, &pan(4000))[1], 3);
+        // Transform round trip
+        let one = 0x10000u32.to_le_bytes();
+        let mut t = crtc.to_vec();
+        for v in [
+            &one, &[0; 4], &[0; 4], &[0; 4], &one, &[0; 4], &[0; 4], &[0; 4], &one,
+        ] {
+            t.extend_from_slice(v);
+        }
+        t.extend(le(&[&4u16.to_le_bytes(), &[0; 2], b"best"]));
+        assert!(randr(&s, 26, &t).is_empty());
+        let r = randr(&s, 27, &crtc);
+        assert_eq!((r[44], r16(&r, 88), &r[96..100]), (1, 4, &b"best"[..]));
+        // Gamma
+        assert_eq!(r16(&randr(&s, 22, &crtc), 8), 256);
+        let r = randr(&s, 23, &crtc);
+        assert_eq!((r.len(), r16(&r, 32 + 2 * 255)), (32 + 1536, 0xffff));
+        // Modes: create, add to the output, delete
+        let mut m = root.to_vec();
+        m.extend(le(&[
+            &[0; 4],
+            &800u16.to_le_bytes(),
+            &600u16.to_le_bytes(),
+            &[0; 16],
+        ]));
+        m.extend(le(&[
+            &[0; 2],
+            &7u16.to_le_bytes(),
+            &[0; 4],
+            b"800x600",
+            &[0],
+        ]));
+        let r = randr(&s, 16, &m);
+        let mode = r32(&r, 8);
+        assert_ne!(mode, 0);
+        let om = le(&[&randr::OUTPUT.to_le_bytes(), &mode.to_le_bytes()]);
+        assert!(randr(&s, 18, &om).is_empty());
+        let r = randr(&s, 9, &le(&[&randr::OUTPUT.to_le_bytes(), &[0; 4]]));
+        assert_eq!((r16(&r, 28), r32(&r, 44)), (2, mode));
+        // In use by the output
+        assert_eq!(randr(&s, 17, &mode.to_le_bytes())[1], 10);
+        // Setting the CRTC to it fails (the backend sets the size)
+        let mut c = cfg(0, 0);
+        c[16..20].copy_from_slice(&mode.to_le_bytes());
+        assert_eq!(randr(&s, 21, &c)[1], 3);
+        assert!(randr(&s, 19, &om).is_empty());
+        assert!(randr(&s, 17, &mode.to_le_bytes()).is_empty());
+        assert_eq!(randr(&s, 17, &mode.to_le_bytes())[1], RANDR_ERROR_BASE + 2);
+        // Leases are not supported
+        assert_eq!(randr(&s, 45, &le(&[&root, &[0; 8]]))[1], 8);
+        assert_eq!(randr(&s, 46, &[0; 8])[1], RANDR_ERROR_BASE + 4);
+        // Offload not supported
+        let p = le(&[
+            &randr::PROVIDER.to_le_bytes(),
+            &randr::PROVIDER.to_le_bytes(),
+            &[0; 4],
+        ]);
+        assert_eq!(randr(&s, 34, &p)[1], 2);
+    }
+
+    #[test]
+    fn randr_output_properties_and_monitors() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        let w = 0x200u32.to_le_bytes();
+        let out = randr::OUTPUT.to_le_bytes();
+        // Select OutputProperty notifications
+        assert!(randr(&s, 4, &le(&[&w, &8u16.to_le_bytes(), &[0; 2]])).is_empty());
+        // No properties (no EDID)
+        assert_eq!(r16(&randr(&s, 10, &out), 8), 0);
+        let prop = atom(&mut s.lock().unwrap(), "Backlight").to_le_bytes();
+        assert_eq!(randr(&s, 11, &le(&[&out, &prop]))[1], 15);
+        let r = randr(&s, 15, &le(&[&out, &prop, &[0; 16]]));
+        assert_eq!((r[0], r[1], r32(&r, 8)), (1, 0, 0));
+        // Configure as a range, then change within / outside it
+        let cfg = le(&[
+            &out,
+            &prop,
+            &[0, 1, 0, 0],
+            &0i32.to_le_bytes(),
+            &100i32.to_le_bytes(),
+        ]);
+        assert!(randr(&s, 12, &cfg).is_empty());
+        let change = |v: i32| {
+            le(&[
+                &out,
+                &prop,
+                &19u32.to_le_bytes(),
+                &[32, 0, 0, 0],
+                &1u32.to_le_bytes(),
+                &v.to_le_bytes(),
+            ])
+        };
+        assert!(randr(&s, 13, &change(50)).is_empty());
+        assert_eq!(randr(&s, 13, &change(500))[1], 2);
+        let ev = events_for(&s, 1);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(
+            (ev[0][0], ev[0][1], r32(&ev[0], 4)),
+            (RANDR_EVENT_BASE + 1, 2, 0x200)
+        );
+        assert_eq!((r32(&ev[0], 12), ev[0][20]), (u32::from_le_bytes(prop), 0));
+        let r = randr(
+            &s,
+            15,
+            &le(&[&out, &prop, &[0; 4], &[0; 4], &1u32.to_le_bytes(), &[0; 4]]),
+        );
+        assert_eq!(
+            (r[1], r32(&r, 8), r32(&r, 16), r32(&r, 32)),
+            (32, 19, 1, 50)
+        );
+        let r = randr(&s, 11, &le(&[&out, &prop]));
+        assert_eq!((r[9], r32(&r, 4), r32(&r, 36)), (1, 2, 100));
+        assert_eq!(r32(&randr(&s, 10, &out), 32), u32::from_le_bytes(prop));
+        assert!(randr(&s, 14, &le(&[&out, &prop])).is_empty());
+        assert_eq!(events_for(&s, 1)[0][20], 1);
+        assert_eq!(r16(&randr(&s, 10, &out), 8), 0);
+
+        // A user monitor covering the output replaces the automatic one
+        let name = atom(&mut s.lock().unwrap(), "LEFT").to_le_bytes();
+        let mon = le(&[
+            &w,
+            &name,
+            &[1, 0],
+            &1u16.to_le_bytes(),
+            &[0; 4],
+            &960u16.to_le_bytes(),
+            &1080u16.to_le_bytes(),
+            &[0; 8],
+            &out,
+        ]);
+        assert!(randr(&s, 43, &mon).is_empty());
+        let r = randr(&s, 42, &le(&[&w, &[1, 0, 0, 0]]));
+        assert_eq!(
+            (r32(&r, 12), r32(&r, 32), r[37], r16(&r, 44)),
+            (1, u32::from_le_bytes(name), 0, 960)
+        );
+        assert!(randr(&s, 44, &le(&[&w, &name])).is_empty());
+        assert_eq!(randr(&s, 44, &le(&[&w, &name]))[1], 2);
+        assert_eq!(r[36], 1);
+        // Unknown atom
+        let mut bad = mon.clone();
+        bad[4..8].copy_from_slice(&0xfffffu32.to_le_bytes());
+        assert_eq!(randr(&s, 43, &bad)[1], 5);
+    }
+
+    #[test]
+    fn randr_screen_change_notifications() {
+        let backend = NullBackend::new();
+        let size = backend.screen_size();
+        let mut srv = Server::new(Box::new(backend)).unwrap();
+        srv.register_client();
+        srv.register_client();
+        let s = Arc::new(Mutex::new(srv));
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        let w = 0x200u32.to_le_bytes();
+        // Client 1: screen + CRTC + output changes; client 2 nothing
+        assert!(randr(&s, 4, &le(&[&w, &7u16.to_le_bytes(), &[0; 2]])).is_empty());
+        // Client 1 also selects StructureNotify on the root
+        s.lock()
+            .unwrap()
+            .set_client_event_mask(Window::new(ROOT), 1, 0x20000);
+
+        *size.lock().unwrap() = (1280, 800);
+        s.lock()
+            .unwrap()
+            .process_backend_event(BackendEvent::ScreenChanged {
+                width: 1280,
+                height: 800,
+                width_mm: 338,
+                height_mm: 211,
+            });
+        let ev = events_for(&s, 1);
+        let kinds: Vec<(u8, u8)> = ev.iter().map(|e| (e[0], e[1])).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (22, 0),
+                (RANDR_EVENT_BASE, 1),
+                (RANDR_EVENT_BASE + 1, 0),
+                (RANDR_EVENT_BASE + 1, 1)
+            ]
+        );
+        // ConfigureNotify of the root
+        assert_eq!(
+            (r32(&ev[0], 4), r16(&ev[0], 20), r16(&ev[0], 22)),
+            (ROOT, 1280, 800)
+        );
+        // RRScreenChangeNotify
+        let sc = &ev[1];
+        assert_eq!((r32(sc, 12), r32(sc, 16)), (ROOT, 0x200));
+        assert_eq!((r16(sc, 24), r16(sc, 26), r16(sc, 28)), (1280, 800, 338));
+        // CrtcChange
+        assert_eq!(
+            (r32(&ev[2], 12), r16(&ev[2], 28), r16(&ev[2], 30)),
+            (randr::CRTC, 1280, 800)
+        );
+        // OutputChange
+        assert_eq!(r32(&ev[3], 16), randr::OUTPUT);
+        assert!(events_for(&s, 2).is_empty());
+        // The new configuration is reported, with a new config time
+        let r = randr(&s, 25, &ROOT.to_le_bytes());
+        assert_eq!((r16(&r, 44), r16(&r, 46)), (1280, 800));
+        assert_eq!(r32(&r, 12), r32(sc, 8));
+        let g = s
+            .lock()
+            .unwrap()
+            .get_window_info(Window::new(ROOT))
+            .unwrap()
+            .width;
+        assert_eq!(g, 1280);
+        // No change: no events
+        s.lock()
+            .unwrap()
+            .process_backend_event(BackendEvent::ScreenChanged {
+                width: 1280,
+                height: 800,
+                width_mm: 338,
+                height_mm: 211,
+            });
+        assert!(events_for(&s, 1).is_empty());
+        // Deselect; a destroyed window loses its selection
+        assert!(randr(&s, 4, &le(&[&w, &0u16.to_le_bytes(), &[0; 2]])).is_empty());
+        assert!(s.lock().unwrap().ext.randr.selections.is_empty());
+    }
+
+    #[test]
+    fn composite_border_clip_region() {
+        let s = server();
+        window(&s, 0x200, ROOT, 5, 5, 30, 20, 0);
+        let data = le(&[&0x300u32.to_le_bytes(), &0x200u32.to_le_bytes()]);
+        assert!(req(&s, COMPOSITE_MAJOR, 5, 1, &data).is_empty());
+        let r = req(&s, XFIXES_MAJOR, 19, 1, &0x300u32.to_le_bytes());
+        assert_eq!((r16(&r, 12), r16(&r, 14)), (30, 20));
+        assert_eq!(req(&s, COMPOSITE_MAJOR, 5, 1, &data)[1], 14);
+        // XFIXES 6 client disconnect mode
+        let r = req(&s, XFIXES_MAJOR, 34, 1, &[]);
+        assert_eq!((r[0], r32(&r, 8)), (1, 0));
     }
 }

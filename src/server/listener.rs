@@ -323,6 +323,16 @@ fn handle_client<S: TimeoutStream>(
             }
         }
 
+        // Core requests: unknown opcodes get BadRequest, requests shorter
+        // than their fixed part get BadLength (extension requests are
+        // checked by the extension dispatcher)
+        if let Some(code) = core_request_check(opcode, request_data.len()) {
+            if send_x_error(&mut stream, code, sequence_number, 0, opcode).is_err() {
+                break;
+            }
+            continue;
+        }
+
         // Security policy pre-check (e.g. GetImage on other clients' windows)
         let denied = server
             .lock()
@@ -611,6 +621,13 @@ fn handle_client<S: TimeoutStream>(
                 }
                 _ => {
                     log::debug!("Unhandled opcode: {}", opcode);
+                    send_x_error(
+                        &mut stream,
+                        error_code::BAD_REQUEST,
+                        sequence_number,
+                        0,
+                        opcode,
+                    )?;
                 }
             }
             super::extensions::observe_core_request(&server, client_id, &header, &request_data);
@@ -692,6 +709,19 @@ fn create_setup_response(server: &Server, client_id: u32) -> SetupResponse {
             }],
         }],
     })
+}
+
+/// Length / opcode validation of a core request (opcode < 128): the error
+/// code to send instead of handling it, if any
+fn core_request_check(opcode: u8, body_len: usize) -> Option<u8> {
+    if opcode >= 128 {
+        return None;
+    }
+    match crate::protocol::limits::core_request_min_len(opcode) {
+        None => Some(error_code::BAD_REQUEST),
+        Some(min) if body_len < min => Some(error_code::BAD_LENGTH),
+        Some(_) => None,
+    }
 }
 
 /// Sequence number of the current request (the dispatcher stores it in
@@ -5329,6 +5359,36 @@ mod core_request_tests {
     fn test_server() -> Arc<Mutex<Server>> {
         let backend = Box::new(crate::backend::null::NullBackend::new());
         Arc::new(Mutex::new(Server::new(backend).unwrap()))
+    }
+
+    /// Unknown opcodes get BadRequest and truncated core requests get
+    /// BadLength (instead of being dropped or crashing the handler)
+    #[test]
+    fn malformed_core_requests_get_errors() {
+        let server = test_server();
+        let mut c = TestClient::connect(&server);
+        for opcode in 0..=128u8 {
+            let expected = match crate::protocol::limits::core_request_min_len(opcode) {
+                None => error_code::BAD_REQUEST,
+                Some(0) => continue,
+                Some(_) => error_code::BAD_LENGTH,
+            };
+            c.request(opcode, 0, &[]);
+            let errors = c.sync();
+            assert_eq!(errors.len(), 1, "opcode {opcode}");
+            let e = errors[0];
+            assert_eq!(
+                (e[0], e[1], e[10]),
+                (0, expected, opcode),
+                "opcode {opcode}"
+            );
+        }
+        // A request one word short of its fixed part
+        c.request(1, 0, &[0; 24]);
+        assert_eq!(c.sync()[0][1], error_code::BAD_LENGTH);
+        // The connection is still usable
+        c.create_window(c.resource_base | 1, 0);
+        assert!(c.sync().is_empty());
     }
 
     #[test]

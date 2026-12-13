@@ -98,11 +98,13 @@ pub mod event_code {
 
 /// Core error codes used by this module
 pub mod error_code {
+    pub const BAD_REQUEST: u8 = 1;
     pub const BAD_VALUE: u8 = 2;
     pub const BAD_WINDOW: u8 = 3;
     pub const BAD_MATCH: u8 = 8;
     pub const BAD_ACCESS: u8 = 10;
     pub const BAD_ALLOC: u8 = 11;
+    pub const BAD_LENGTH: u8 = 16;
 }
 
 /// Reply status of GrabPointer / GrabKeyboard
@@ -4096,7 +4098,31 @@ impl Server {
             BackendEvent::ClipboardRequest { selection } => {
                 self.clipboard_native_request(selection);
             }
+            BackendEvent::ScreenChanged { width, height, .. } => {
+                self.screen_size_changed(width, height);
+            }
         }
+    }
+
+    /// The backend's screen changed size: resize the root window (with
+    /// ConfigureNotify to its StructureNotify selectors) and send the
+    /// RANDR notifications. `get_screen_info` already reports the new size.
+    fn screen_size_changed(&mut self, width: u16, height: u16) {
+        let root = self.root_window;
+        let resized = match self.window_info.get_mut(&root) {
+            Some(info) if info.width != width || info.height != height => {
+                info.width = width;
+                info.height = height;
+                true
+            }
+            _ => false,
+        };
+        if resized {
+            self.notify_structure(root, |ev| {
+                encode_configure_notify(ev, root, Window::NONE, 0, 0, width, height, 0, false)
+            });
+        }
+        super::extensions::screen_changed(self);
     }
 }
 

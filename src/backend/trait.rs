@@ -848,6 +848,14 @@ pub enum BackendEvent {
     /// A native application asks for the data of a selection the backend
     /// offered lazily (`clipboard_offer`); answered by `clipboard_provide`
     ClipboardRequest { selection: ClipboardSelection },
+    /// The screen (root window) changed size. Backends report this after
+    /// `get_screen_info` returns the new values.
+    ScreenChanged {
+        width: u16,
+        height: u16,
+        width_mm: u16,
+        height_mm: u16,
+    },
 }
 
 /// The main backend trait

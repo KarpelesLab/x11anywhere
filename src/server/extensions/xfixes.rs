@@ -52,6 +52,29 @@ pub fn encode_fetch_region(r: &Region, seq: u16) -> Vec<u8> {
     b.finish_reply()
 }
 
+/// COMPOSITE CreateRegionFromBorderClip (region, window): the window's
+/// bounding region (windows are not clipped by their siblings here), in
+/// window coordinates.
+pub fn create_region_from_window(
+    server: &mut Server,
+    client: u32,
+    minor: u8,
+    major: u8,
+    seq: u16,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    let (id, window) = (r32(data, 0), r32(data, 4));
+    if window_geometry(server, window).is_none() {
+        return out.extend(error(err::BAD_WINDOW, seq, window, minor as u16, major));
+    }
+    if server.ext.xfixes.regions.contains_key(&id) {
+        return out.extend(error(err::BAD_ID_CHOICE, seq, id, minor as u16, major));
+    }
+    let r = shape::effective_region(server, window, shape::KIND_BOUNDING);
+    server.ext.xfixes.regions.insert(id, (client, r));
+}
+
 /// Handle XFIXES region and cursor-visibility requests. Returns false when
 /// the opcode is not one of those handled here.
 pub fn handle(
