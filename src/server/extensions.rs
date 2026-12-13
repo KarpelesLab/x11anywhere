@@ -5,7 +5,7 @@
 use super::dispatch::{ActiveGrab, DeviceInput, InputOrigin, Xi2GrabMask};
 use super::Server;
 use crate::backend::BackendEvent;
-use crate::protocol::Window;
+use crate::protocol::{Atom, Window};
 use std::collections::HashMap;
 use std::io::Write;
 
@@ -184,6 +184,14 @@ pub(crate) fn xi2_selected(server: &Server, window: Window, client: u32, xi_type
 /// helpers below), so that they freeze and replay with the core events.
 pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
     xinput::on_backend_event(server, event);
+    if matches!(
+        event,
+        BackendEvent::MotionNotify { .. }
+            | BackendEvent::EnterNotify { .. }
+            | BackendEvent::LeaveNotify { .. }
+    ) {
+        xfixes::cursor_changed(server);
+    }
 }
 
 /// Core state (modifiers | buttons) for an XTEST event processed now
@@ -203,6 +211,34 @@ pub(crate) fn before_device_event(server: &mut Server, ev: &DeviceInput) {
 /// updates the XKB state (StateNotify / IndicatorStateNotify).
 pub(crate) fn after_device_event(server: &mut Server, ev: &DeviceInput, origin: InputOrigin) {
     input::update_xkb(server, ev, origin);
+    if origin == InputOrigin::Xtest {
+        xfixes::cursor_changed(server);
+    }
+}
+
+/// Called by the core input path before a pointer event is processed:
+/// XFIXES pointer barriers constrain its position. Returns the window to
+/// look for the pointer window from.
+pub(crate) fn constrain_pointer(server: &mut Server, base: Window, ev: &mut DeviceInput) -> Window {
+    xfixes::constrain_pointer(server, base, &mut ev.root_x, &mut ev.root_y)
+}
+
+/// SetSelectionOwner changed the owner of `selection` (XFIXES
+/// SetSelectionOwnerNotify)
+pub(crate) fn selection_owner_changed(server: &mut Server, selection: Atom) {
+    xfixes::selection_event(server, selection.0, xfixes::SUBTYPE_SET_OWNER);
+}
+
+/// A window is being destroyed (before the selections it owns are
+/// released): XFIXES SelectionWindowDestroyNotify, per-window XFIXES state
+pub(crate) fn window_destroyed(server: &mut Server, window: Window) {
+    xfixes::window_destroyed(server, window.id().get());
+}
+
+/// A client's selections are about to be released on disconnect (XFIXES
+/// SelectionClientCloseNotify)
+pub(crate) fn client_selections_released(server: &mut Server, client: u32) {
+    xfixes::client_selections_released(server, client);
 }
 
 /// Ungrabbed XI2 delivery of a device event, propagating from `source`
@@ -269,7 +305,10 @@ pub fn observe_core_request(
     data: &[u8],
 ) {
     let opcode = header[0];
-    if !matches!(opcode, 1 | 2 | 4 | 5 | 54 | 61..=77 | 100) {
+    if !matches!(
+        opcode,
+        1 | 2 | 4 | 5 | 8 | 10 | 12 | 26 | 27 | 30 | 54 | 61..=77 | 93..=95 | 100
+    ) {
         return;
     }
     let mut guard = server.lock().unwrap();
@@ -295,8 +334,12 @@ pub fn observe_core_request(
                 } else {
                     server.ext.window_cursors.insert(window, cursor);
                 }
+                xfixes::window_cursor_set(server, window, cursor);
             }
         }
+        // Map/Unmap/Configure, pointer grabs, cursors: the cursor shown at
+        // the pointer may have changed
+        8 | 10 | 12 | 26 | 27 | 30 | 93..=95 => xfixes::observe_core_request(server, opcode, data),
         4 | 5 => {
             // DestroyWindow / DestroySubwindows: drop state of dead windows
             let alive: std::collections::HashSet<u32> =
@@ -313,6 +356,7 @@ pub fn observe_core_request(
                 .ext
                 .damage
                 .retain_drawables(|d| ok(d) || pixmaps.contains(&d));
+            xfixes::cursor_changed(server);
         }
         54 => {
             let pixmap = r32(0);
@@ -591,17 +635,10 @@ pub fn handle_extension_request<S: Write>(
             xkb::handle(s, client, &keymap, minor, seq, data, o)
         }),
         DAMAGE_MAJOR => run(&mut |s, o| damage::handle(s, client, minor, seq, data, o)),
-        XFIXES_MAJOR => {
-            let mut handled = false;
-            let out = run(&mut |s, o| {
-                handled = xfixes::handle(s, client, minor, seq, data, o);
-                s.sync_cursor_visibility();
-            });
-            if !handled {
-                return handle_xfixes_request(stream, minor_opcode, sequence, data);
-            }
-            out
-        }
+        XFIXES_MAJOR => run(&mut |s, o| {
+            xfixes::handle(s, client, minor, seq, data, o);
+            s.sync_cursor_visibility();
+        }),
         BIG_REQUESTS_MAJOR => return handle_big_requests(stream, minor_opcode, sequence, data),
         SYNC_MAJOR => return handle_sync_request(stream, minor_opcode, sequence, data),
         RENDER_MAJOR => run(&mut |s, o| render::handle(s, client, minor, seq, data, o)),
@@ -897,213 +934,6 @@ fn handle_sync_request<S: Write>(
     Ok(())
 }
 
-/// Handle XFIXES extension requests
-fn handle_xfixes_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // XFixesQueryVersion
-            log::debug!("XFIXES: QueryVersion");
-            let reply = encode_xfixes_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        1 => {
-            // XFixesChangeSaveSet
-            if data.len() >= 8 {
-                let mode = data[0];
-                let target = data[1];
-                let map = data[2];
-                let window = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: ChangeSaveSet mode={} target={} map={} window=0x{:x}",
-                    mode,
-                    target,
-                    map,
-                    window
-                );
-            }
-            // No reply
-        }
-        2 => {
-            // XFixesSelectSelectionInput
-            if data.len() >= 12 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let selection = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let event_mask = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: SelectSelectionInput window=0x{:x} selection={} event_mask=0x{:x}",
-                    window,
-                    selection,
-                    event_mask
-                );
-            }
-            // No reply - enables SelectionNotify events
-        }
-        3 => {
-            // XFixesSelectCursorInput
-            if data.len() >= 8 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let event_mask = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "XFIXES: SelectCursorInput window=0x{:x} event_mask=0x{:x}",
-                    window,
-                    event_mask
-                );
-            }
-            // No reply - enables CursorNotify events
-        }
-        4 => {
-            // XFixesGetCursorImage
-            log::debug!("XFIXES: GetCursorImage");
-            // Return a minimal cursor image (1x1 transparent)
-            let reply = encode_xfixes_get_cursor_image_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        20 => {
-            // XFixesSetGCClipRegion
-            if data.len() >= 12 {
-                let gc = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let x_origin = i16::from_le_bytes([data[4], data[5]]);
-                let y_origin = i16::from_le_bytes([data[6], data[7]]);
-                let region = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: SetGCClipRegion gc=0x{:x} origin=({},{}) region=0x{:x}",
-                    gc,
-                    x_origin,
-                    y_origin,
-                    region
-                );
-            }
-            // No reply
-        }
-        22 => {
-            // XFixesSetPictureClipRegion
-            if data.len() >= 12 {
-                let picture = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let x_origin = i16::from_le_bytes([data[4], data[5]]);
-                let y_origin = i16::from_le_bytes([data[6], data[7]]);
-                let region = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "XFIXES: SetPictureClipRegion picture=0x{:x} origin=({},{}) region=0x{:x}",
-                    picture,
-                    x_origin,
-                    y_origin,
-                    region
-                );
-            }
-            // No reply
-        }
-        23 => {
-            // XFixesSetCursorName
-            if data.len() >= 6 {
-                let cursor = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let name_len = u16::from_le_bytes([data[4], data[5]]) as usize;
-                let name = if data.len() >= 8 + name_len {
-                    String::from_utf8_lossy(&data[8..8 + name_len]).to_string()
-                } else {
-                    String::new()
-                };
-                log::debug!("XFIXES: SetCursorName cursor=0x{:x} name={}", cursor, name);
-            }
-            // No reply
-        }
-        24 => {
-            // XFixesGetCursorName
-            if data.len() >= 4 {
-                let cursor = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: GetCursorName cursor=0x{:x}", cursor);
-                // Return empty name
-                let reply = encode_xfixes_get_cursor_name_reply(sequence, 0, "");
-                stream.write_all(&reply)?;
-            }
-        }
-        25 => {
-            // XFixesGetCursorImageAndName
-            log::debug!("XFIXES: GetCursorImageAndName");
-            // Return minimal cursor info with empty name
-            let reply = encode_xfixes_get_cursor_image_and_name_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        26 => {
-            // XFixesChangeCursor
-            if data.len() >= 8 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let dst = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!("XFIXES: ChangeCursor src=0x{:x} dst=0x{:x}", src, dst);
-            }
-            // No reply
-        }
-        27 => {
-            // XFixesChangeCursorByName
-            if data.len() >= 6 {
-                let src = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let name_len = u16::from_le_bytes([data[4], data[5]]) as usize;
-                let name = if data.len() >= 8 + name_len {
-                    String::from_utf8_lossy(&data[8..8 + name_len]).to_string()
-                } else {
-                    String::new()
-                };
-                log::debug!("XFIXES: ChangeCursorByName src=0x{:x} name={}", src, name);
-            }
-            // No reply
-        }
-        31 => {
-            // XFixesCreatePointerBarrier (version 5.0+)
-            if data.len() >= 28 {
-                let barrier = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let window = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let x1 = i16::from_le_bytes([data[8], data[9]]);
-                let y1 = i16::from_le_bytes([data[10], data[11]]);
-                let x2 = i16::from_le_bytes([data[12], data[13]]);
-                let y2 = i16::from_le_bytes([data[14], data[15]]);
-                let directions = u32::from_le_bytes([data[16], data[17], data[18], data[19]]);
-                log::debug!(
-                    "XFIXES: CreatePointerBarrier barrier=0x{:x} window=0x{:x} ({},{}) to ({},{}) directions=0x{:x}",
-                    barrier,
-                    window,
-                    x1, y1, x2, y2,
-                    directions
-                );
-            }
-            // No reply
-        }
-        32 => {
-            // XFixesDeletePointerBarrier (version 5.0+)
-            if data.len() >= 4 {
-                let barrier = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("XFIXES: DeletePointerBarrier barrier=0x{:x}", barrier);
-            }
-            // No reply
-        }
-        33 => {
-            // XFixesSetClientDisconnectMode: clients are always terminated
-            log::debug!("XFIXES: SetClientDisconnectMode {}", wire::r32(data, 0));
-        }
-        34 => {
-            // XFixesGetClientDisconnectMode: Default
-            let mut b = wire::Buf::reply(0, sequence);
-            b.u32(0);
-            stream.write_all(&b.finish_reply())?;
-        }
-        _ => {
-            log::debug!("XFIXES: Unhandled minor opcode {}", minor_opcode);
-            let e = wire::error(
-                wire::err::BAD_REQUEST,
-                sequence,
-                0,
-                minor_opcode as u16,
-                XFIXES_MAJOR,
-            );
-            stream.write_all(&e)?;
-        }
-    }
-    Ok(())
-}
-
 /// Handle COMPOSITE extension requests
 fn handle_composite_request<S: Write>(
     stream: &mut S,
@@ -1332,16 +1162,6 @@ fn encode_sync_query_fence_reply(sequence: u16) -> Vec<u8> {
     buffer
 }
 
-fn encode_xfixes_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(5)); // major version
-    buffer[12..16].copy_from_slice(&write_u32_le(0)); // minor version
-    buffer
-}
-
 fn encode_composite_query_version_reply(sequence: u16) -> Vec<u8> {
     let mut buffer = vec![0u8; 32];
     buffer[0] = 1; // Reply
@@ -1361,98 +1181,13 @@ fn encode_composite_get_overlay_window_reply(sequence: u16, overlay_window: u32)
     buffer
 }
 
-/// Encode GetCursorImage reply
-/// Returns a minimal 1x1 transparent cursor
-fn encode_xfixes_get_cursor_image_reply(sequence: u16) -> Vec<u8> {
-    // Cursor image is 1x1 pixel (transparent)
-    let width: u16 = 1;
-    let height: u16 = 1;
-    let cursor_serial: u32 = 1;
-
-    // Image data is 1 ARGB pixel (4 bytes = 1 word)
-    let image_data_len: u32 = 1; // in 4-byte units
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(image_data_len)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(0)); // x hotspot
-    buffer[10..12].copy_from_slice(&write_u16_le(0)); // y hotspot
-    buffer[12..14].copy_from_slice(&write_u16_le(width));
-    buffer[14..16].copy_from_slice(&write_u16_le(height));
-    buffer[16..20].copy_from_slice(&write_u32_le(0)); // xhot (fixed-point, unused)
-    buffer[20..24].copy_from_slice(&write_u32_le(0)); // yhot (fixed-point, unused)
-    buffer[24..28].copy_from_slice(&write_u32_le(cursor_serial));
-    // buffer[28..32] unused
-
-    // Append 1 transparent ARGB pixel (4 bytes)
-    buffer.extend([0u8; 4]);
-
-    buffer
-}
-
-/// Encode GetCursorName reply
-fn encode_xfixes_get_cursor_name_reply(sequence: u16, atom: u32, name: &str) -> Vec<u8> {
-    let name_bytes = name.as_bytes();
-    let name_len = name_bytes.len() as u16;
-    // Pad name to 4-byte boundary
-    let padded_len = (name_len as usize + 3) & !3;
-    let extra_words = padded_len / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(extra_words as u32)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(atom)); // atom
-    buffer[12..14].copy_from_slice(&write_u16_le(name_len)); // name length
-                                                             // buffer[14..32] unused
-
-    // Append name (padded)
-    buffer.extend(name_bytes);
-    buffer.resize(32 + padded_len, 0);
-
-    buffer
-}
-
-/// Encode GetCursorImageAndName reply
-/// Returns a minimal 1x1 transparent cursor with empty name
-fn encode_xfixes_get_cursor_image_and_name_reply(sequence: u16) -> Vec<u8> {
-    let width: u16 = 1;
-    let height: u16 = 1;
-    let cursor_serial: u32 = 1;
-    let name_len: u16 = 0;
-
-    // Image data is 1 ARGB pixel (4 bytes = 1 word)
-    // No name data (name_len = 0)
-    let image_data_len: u32 = 1;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(image_data_len)); // length
-    buffer[8..10].copy_from_slice(&write_u16_le(0)); // x hotspot
-    buffer[10..12].copy_from_slice(&write_u16_le(0)); // y hotspot
-    buffer[12..14].copy_from_slice(&write_u16_le(width));
-    buffer[14..16].copy_from_slice(&write_u16_le(height));
-    buffer[16..20].copy_from_slice(&write_u32_le(0)); // xhot
-    buffer[20..24].copy_from_slice(&write_u32_le(0)); // yhot
-    buffer[24..28].copy_from_slice(&write_u32_le(cursor_serial));
-    buffer[28..30].copy_from_slice(&write_u16_le(0)); // cursor-atom (None)
-    buffer[30..32].copy_from_slice(&write_u16_le(name_len));
-
-    // Append 1 transparent ARGB pixel (4 bytes)
-    buffer.extend([0u8; 4]);
-
-    buffer
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::null::NullBackend;
     use crate::protocol::{VisualID, WindowClass};
     use crate::server::dispatch::InputDevice;
-    use wire::{r16, r32};
+    use wire::{r16, r32, ri16};
 
     type Srv = Arc<Mutex<Server>>;
 
@@ -2693,6 +2428,249 @@ mod tests {
         assert_eq!((r[0], r16(&r, 8), r.len()), (1, 0, 32));
         let r = req(&s, XI_MAJOR, 59, 1, &[0; 20]);
         assert_eq!((r[0], r32(&r, 8), r32(&r, 16), r.len()), (1, 0, 0, 32));
+    }
+
+    #[test]
+    fn xfixes_selection_notify() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        window(&s, 0x300, ROOT, 0, 0, 10, 10, 0);
+        let sel =
+            |w: u32, mask: u32| le(&[&w.to_le_bytes(), &1u32.to_le_bytes(), &mask.to_le_bytes()]);
+        // Client 2 watches PRIMARY (all subtypes) on the root window
+        assert!(req(&s, XFIXES_MAJOR, 2, 2, &sel(ROOT, 7)).is_empty());
+        assert_eq!(req(&s, XFIXES_MAJOR, 2, 2, &sel(ROOT, 8))[1], 2); // BadValue
+        assert_eq!(req(&s, XFIXES_MAJOR, 2, 2, &sel(0x999, 1))[1], 3); // BadWindow
+        let take = |s: &Srv| {
+            events_for(s, 2)
+                .into_iter()
+                .map(|e| (e[0], e[1], r32(&e, 4), r32(&e, 8), r32(&e, 12)))
+                .collect::<Vec<_>>()
+        };
+        {
+            let mut g = s.lock().unwrap();
+            g.set_selection_owner(1, Window::new(0x200), Atom::PRIMARY, 0)
+                .unwrap();
+            // Another selection: not reported
+            g.set_selection_owner(1, Window::new(0x200), Atom::SECONDARY, 0)
+                .unwrap();
+        }
+        assert_eq!(take(&s), vec![(87, 0, ROOT, 0x200, 1)]);
+        // The owner window is destroyed
+        s.lock()
+            .unwrap()
+            .destroy_window(Window::new(0x200))
+            .unwrap();
+        assert_eq!(take(&s), vec![(87, 1, ROOT, 0, 1)]);
+        // The owner client disconnects
+        s.lock()
+            .unwrap()
+            .set_selection_owner(1, Window::new(0x300), Atom::PRIMARY, 0)
+            .unwrap();
+        assert_eq!(take(&s)[0].1, 0);
+        s.lock().unwrap().disconnect_client(1);
+        assert_eq!(take(&s), vec![(87, 2, ROOT, 0, 1)]);
+        // Mask 0 removes the selection
+        assert!(req(&s, XFIXES_MAJOR, 2, 2, &sel(ROOT, 0)).is_empty());
+        s.lock()
+            .unwrap()
+            .set_selection_owner(2, Window::NONE, Atom::PRIMARY, 0)
+            .unwrap();
+        assert!(take(&s).is_empty());
+    }
+
+    #[test]
+    fn xfixes_cursor_names_images_and_notify() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 50, 50, 0);
+        // CreateGlyphCursor 0x700 (xterm) red on green, seen by the hook
+        let glyph = le(&[
+            &0x700u32.to_le_bytes(),
+            &[0; 8],
+            &152u16.to_le_bytes(),
+            &153u16.to_le_bytes(),
+            &[0xff, 0xff, 0, 0, 0, 0],
+            &[0, 0, 0xff, 0xff, 0, 0],
+        ]);
+        {
+            let mut g = s.lock().unwrap();
+            let c = crate::backend::CursorColor::BLACK;
+            g.create_glyph_cursor(0x700, crate::backend::StandardCursor::Xterm, c, c)
+                .unwrap();
+            g.create_glyph_cursor(0x701, crate::backend::StandardCursor::LeftPtr, c, c)
+                .unwrap();
+        }
+        observe_core_request(&s, 1, &[94, 0, 1, 0], &glyph);
+        // Client 2 selects CursorNotify; the default cursor is shown
+        let csel = le(&[&ROOT.to_le_bytes(), &1u32.to_le_bytes()]);
+        assert!(req(&s, XFIXES_MAJOR, 3, 2, &csel).is_empty());
+        let img = req(&s, XFIXES_MAJOR, 4, 1, &[]);
+        let default_serial = r32(&img, 20);
+        assert_eq!(r32(&img, 4), r16(&img, 12) as u32 * r16(&img, 14) as u32);
+        // Pointer into 0x200, which gets cursor 0x700
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 10, 10));
+        assert!(events_for(&s, 2).is_empty());
+        let cwa = le(&[
+            &0x200u32.to_le_bytes(),
+            &0x4000u32.to_le_bytes(),
+            &0x700u32.to_le_bytes(),
+        ]);
+        observe_core_request(&s, 1, &[2, 0, 1, 0], &cwa);
+        let ev = events_for(&s, 2);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0][0], r32(&ev[0], 4), r32(&ev[0], 16)), (88, ROOT, 0));
+        let serial = r32(&ev[0], 8);
+        assert_ne!(serial, default_serial);
+        // The image is the I-beam in the glyph's colours
+        let img = req(&s, XFIXES_MAJOR, 4, 1, &[]);
+        assert_eq!((ri16(&img, 8), ri16(&img, 10)), (10, 10));
+        assert_eq!((r16(&img, 12), r16(&img, 14)), (7, 16));
+        assert_eq!(
+            (r16(&img, 16), r16(&img, 18), r32(&img, 20)),
+            (3, 8, serial)
+        );
+        assert_eq!(r32(&img, 32 + 4 * (7 + 1)), 0xffff0000); // row 1, x 1
+        assert_eq!(r32(&img, 32), 0xff00ff00);
+        // Names
+        let name = |c: u32, n: &[u8]| {
+            let mut v = le(&[
+                &c.to_le_bytes(),
+                &(n.len() as u16).to_le_bytes(),
+                &[0, 0],
+                n,
+            ]);
+            v.resize(wire::pad4(v.len()), 0);
+            v
+        };
+        assert!(req(&s, XFIXES_MAJOR, 23, 1, &name(0x700, b"text")).is_empty());
+        assert!(req(&s, XFIXES_MAJOR, 23, 1, &name(0x701, b"left_ptr")).is_empty());
+        let r = req(&s, XFIXES_MAJOR, 24, 1, &0x700u32.to_le_bytes());
+        let text = s.lock().unwrap().intern_atom("text", true).unwrap().0;
+        assert_eq!(
+            (r32(&r, 8), r16(&r, 12), &r[32..36]),
+            (text, 4, &b"text"[..])
+        );
+        assert_eq!(req(&s, XFIXES_MAJOR, 24, 1, &0x799u32.to_le_bytes())[1], 6); // BadCursor
+        let r = req(&s, XFIXES_MAJOR, 25, 1, &[]);
+        assert_eq!((r32(&r, 24), r16(&r, 28)), (text, 4));
+        assert_eq!(&r[32 + 7 * 16 * 4..][..4], b"text");
+        // ChangeCursorByName("text") -> 0x701: the window now shows 0x701
+        assert!(req(&s, XFIXES_MAJOR, 27, 1, &name(0x701, b"text")).is_empty());
+        let ev = events_for(&s, 2);
+        let lp = s.lock().unwrap().intern_atom("left_ptr", true).unwrap().0;
+        assert_eq!((ev.len(), r32(&ev[0], 16)), (1, lp));
+        let r = req(&s, XFIXES_MAJOR, 24, 1, &0x700u32.to_le_bytes());
+        assert_eq!(r32(&r, 8), lp); // 0x700 now stands for 0x701
+                                    // Moving to the root shows the default cursor again
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 80, 80));
+        let ev = events_for(&s, 2);
+        assert_eq!((ev.len(), r32(&ev[0], 8)), (1, default_serial));
+        // FreeCursor forgets the name
+        observe_core_request(&s, 1, &[95, 0, 1, 0], &0x701u32.to_le_bytes());
+        s.lock().unwrap().free_cursor(0x701).unwrap();
+        assert_eq!(req(&s, XFIXES_MAJOR, 24, 1, &0x701u32.to_le_bytes())[1], 6);
+    }
+
+    #[test]
+    fn xfixes_pointer_barriers() {
+        let s = server();
+        let barrier = |id: u32, x1: u16, y1: u16, x2: u16, y2: u16, dirs: u32| {
+            le(&[
+                &id.to_le_bytes(),
+                &ROOT.to_le_bytes(),
+                &x1.to_le_bytes(),
+                &y1.to_le_bytes(),
+                &x2.to_le_bytes(),
+                &y2.to_le_bytes(),
+                &dirs.to_le_bytes(),
+                &[0, 0, 0, 0],
+            ])
+        };
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 50, 50));
+        assert!(req(
+            &s,
+            XFIXES_MAJOR,
+            31,
+            1,
+            &barrier(0x600, 100, 0, 100, 500, 0)
+        )
+        .is_empty());
+        assert_eq!(
+            req(&s, XFIXES_MAJOR, 31, 1, &barrier(0x600, 1, 0, 1, 5, 0))[1],
+            14
+        );
+        assert_eq!(
+            req(&s, XFIXES_MAJOR, 31, 1, &barrier(0x601, 0, 0, 5, 5, 0))[1],
+            2
+        );
+        let pos = |s: &Srv| {
+            let g = s.lock().unwrap();
+            let (x, y, _) = g.get_pointer_position();
+            (x, y)
+        };
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 150, 60));
+        assert_eq!(pos(&s), (99, 60));
+        // Deleting the barrier frees the pointer
+        assert!(req(&s, XFIXES_MAJOR, 32, 1, &0x600u32.to_le_bytes()).is_empty());
+        assert_eq!(
+            req(&s, XFIXES_MAJOR, 32, 1, &0x600u32.to_le_bytes())[1],
+            XFIXES_ERROR_BASE + 1
+        );
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 150, 60));
+        assert_eq!(pos(&s), (150, 60));
+        // Barriers go away with their client
+        assert!(req(
+            &s,
+            XFIXES_MAJOR,
+            31,
+            2,
+            &barrier(0x602, 0, 100, 500, 100, 0)
+        )
+        .is_empty());
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 150, 160));
+        assert_eq!(pos(&s), (150, 99));
+        s.lock().unwrap().disconnect_client(2);
+        req(&s, XTEST_MAJOR, 2, 1, &fake(6, 0, 150, 160));
+        assert_eq!(pos(&s), (150, 160));
+    }
+
+    #[test]
+    fn xfixes_query_version_and_gc_clip() {
+        let s = server();
+        let v = |maj: u32, min: u32| le(&[&maj.to_le_bytes(), &min.to_le_bytes()]);
+        let r = req(&s, XFIXES_MAJOR, 0, 1, &v(4, 0));
+        assert_eq!((r32(&r, 8), r32(&r, 12)), (4, 0));
+        let r = req(&s, XFIXES_MAJOR, 0, 1, &v(7, 0));
+        assert_eq!((r32(&r, 8), r32(&r, 12)), (6, 0));
+        // SetGCClipRegion / CreateRegionFromGC round trip
+        {
+            let mut g = s.lock().unwrap();
+            g.create_gc(
+                crate::protocol::GContext::new(0x800),
+                crate::protocol::Drawable::Window(Window::new(ROOT)),
+                &[],
+            )
+            .unwrap();
+        }
+        let rects = le(&[
+            &0x400u32.to_le_bytes(),
+            &[0, 0, 0, 0, 4, 0, 4, 0],
+            &[10, 0, 0, 0, 2, 0, 2, 0],
+        ]);
+        assert!(req(&s, XFIXES_MAJOR, 5, 1, &rects).is_empty());
+        let set = le(&[
+            &0x800u32.to_le_bytes(),
+            &[3, 0, 4, 0],
+            &0x400u32.to_le_bytes(),
+        ]);
+        assert!(req(&s, XFIXES_MAJOR, 20, 1, &set).is_empty());
+        let from_gc = le(&[&0x401u32.to_le_bytes(), &0x800u32.to_le_bytes()]);
+        assert!(req(&s, XFIXES_MAJOR, 8, 1, &from_gc).is_empty());
+        let f = req(&s, XFIXES_MAJOR, 19, 1, &0x401u32.to_le_bytes());
+        assert_eq!(r32(&f, 4), 6); // three banded rectangles
+        assert_eq!((r16(&f, 12), r16(&f, 14)), (12, 4));
+        let bad = le(&[&0x402u32.to_le_bytes(), &0x899u32.to_le_bytes()]);
+        assert_eq!(req(&s, XFIXES_MAJOR, 8, 1, &bad)[1], 13); // BadGC
     }
 
     #[test]

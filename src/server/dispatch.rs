@@ -1611,6 +1611,7 @@ impl Server {
         }
         self.children.remove(&window);
         self.properties.remove(&window);
+        super::extensions::window_destroyed(self, window);
         for selection in self.selections.values_mut() {
             if selection.owner == window {
                 selection.owner = Window::NONE;
@@ -2102,6 +2103,7 @@ impl Server {
                 client: new_client,
             },
         );
+        super::extensions::selection_owner_changed(self, selection);
         self.clipboard_owner_changed(selection);
         Ok(())
     }
@@ -2998,6 +3000,7 @@ impl Server {
                 input.root_y = self.last_pointer_y;
             }
         }
+        let base = super::extensions::constrain_pointer(self, base, &mut input);
         super::extensions::before_device_event(self, &input);
         self.deliver_pointer_input(base, &input);
         super::extensions::after_device_event(self, &input, origin);
@@ -3645,6 +3648,7 @@ impl Server {
                 info.recompute_event_mask();
             }
         }
+        super::extensions::client_selections_released(self, client);
         for selection in self.selections.values_mut() {
             if selection.client == client {
                 selection.owner = Window::NONE;

@@ -441,6 +441,29 @@ pub(crate) fn xfixes_set_picture_clip_region(
     }
 }
 
+/// XFIXES CreateRegionFromPicture: the client clip of a drawable picture,
+/// relative to its clip origin (None: unclipped). BadPicture for unknown
+/// and source-only pictures.
+pub(crate) fn picture_clip(server: &Server, id: u32) -> Result<Option<Region>, u8> {
+    match server.render.pictures.get(&id) {
+        Some(pic) if matches!(pic.kind, Kind::Drawable { .. }) => Ok(pic.clip.clone()),
+        _ => Err(BAD_PICTURE),
+    }
+}
+
+/// ARGB image of a cursor made by CreateCursor / CreateAnimCursor (XFIXES
+/// GetCursorImage)
+pub(crate) fn cursor_argb(server: &Server, cursor: u32) -> Option<super::xfixes::CursorImage> {
+    let c = server.render.cursor_images.get(&cursor)?;
+    Some(super::xfixes::CursorImage {
+        width: c.img.width as u16,
+        height: c.img.height as u16,
+        xhot: c.x_hot,
+        yhot: c.y_hot,
+        pixels: c.img.data.clone(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Pixel transfer between the backend and software images
 
@@ -2399,6 +2422,7 @@ fn create_cursor(server: &mut Server, client: u32, data: &[u8]) -> ReqResult {
     })?;
     server.create_cursor(cid, cursor);
     server.track_cursor(client, cid);
+    super::xfixes::cursor_created(server, cid);
     server.render.cursor_images.insert(
         cid,
         CursorImage {
@@ -2442,6 +2466,7 @@ fn create_anim_cursor(server: &mut Server, client: u32, data: &[u8]) -> ReqResul
     })?;
     server.create_cursor(cid, cursor);
     server.track_cursor(client, cid);
+    super::xfixes::cursor_created(server, cid);
     Ok(())
 }
 
@@ -2962,9 +2987,8 @@ mod tests {
         // XFIXES CreateRegion 0x500 = (1,0) 2x1
         let mut out = Vec::new();
         let create = le(&[&0x500u32.to_le_bytes(), &rect(1, 0, 2, 1)]);
-        assert!(super::super::xfixes::handle(
-            &mut s, 1, 5, 1, &create, &mut out
-        ));
+        super::super::xfixes::handle(&mut s, 1, 5, 1, &create, &mut out);
+        assert!(out.is_empty());
         let set =
             |pic: u32, region: u32| le(&[&pic.to_le_bytes(), &[2, 0, 0, 0], &region.to_le_bytes()]);
         xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x500), &mut out);
@@ -2983,6 +3007,17 @@ mod tests {
         .is_empty());
         assert_eq!(shadow_of(&s, 0x10)[3], 0xff00_00ff);
         assert_eq!(shadow_of(&s, 0x10)[2], 0xff00_0000);
+        // CreateRegionFromPicture: the clip, relative to the clip origin
+        let from_pic = |region: u32, pic: u32| le(&[&region.to_le_bytes(), &pic.to_le_bytes()]);
+        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x502, 0x20), &mut out);
+        assert!(out.is_empty());
+        assert_eq!(
+            super::super::xfixes::region(&s, 0x502),
+            Some(&Region::from_rect(Rect::new(1, 0, 2, 1)))
+        );
+        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x503, 0x99), &mut out);
+        assert_eq!((out[1], out[10]), (BAD_PICTURE, super::super::XFIXES_MAJOR));
+        out.clear();
         // Errors: BadRegion, BadPicture (with the XFIXES opcodes)
         xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x501), &mut out);
         assert_eq!(
@@ -2997,6 +3032,10 @@ mod tests {
         xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0), &mut out);
         assert!(out.is_empty());
         assert!(s.render.pictures[&0x20].clip.is_none());
+        // Unclipped: an empty region
+        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x504, 0x20), &mut out);
+        assert!(out.is_empty());
+        assert!(super::super::xfixes::region(&s, 0x504).unwrap().is_empty());
     }
 
     #[test]
