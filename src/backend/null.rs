@@ -22,6 +22,9 @@ pub struct NullBackend {
     screen_size: std::sync::Arc<std::sync::Mutex<(u16, u16)>>,
     /// Event mask of every window created, for tests
     event_masks: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
+    /// Pixels written by 32bpp ZPixmap PutImage, read back by GetImage
+    /// (everything else reads as 0); only kept for tests that enable it
+    pixels: Option<std::collections::HashMap<(BackendDrawable, i32, i32), u32>>,
 }
 
 /// State of the simulated native clipboard of the null backend
@@ -94,6 +97,7 @@ impl NullBackend {
             clipboard: None,
             screen_size: std::sync::Arc::new(std::sync::Mutex::new((1920, 1080))),
             event_masks: Default::default(),
+            pixels: None,
         }
     }
 
@@ -110,6 +114,12 @@ impl NullBackend {
     /// Simulate a native clipboard (CLIPBOARD and PRIMARY) through `clipboard`
     pub fn with_clipboard(mut self, clipboard: NullClipboard) -> Self {
         self.clipboard = Some(clipboard);
+        self
+    }
+
+    /// Keep the pixels written by PutImage so that GetImage returns them
+    pub fn with_pixel_store(mut self) -> Self {
+        self.pixels = Some(Default::default());
         self
     }
 
@@ -171,7 +181,10 @@ impl Backend for NullBackend {
         Ok(BackendWindow(id))
     }
 
-    fn destroy_window(&mut self, _window: BackendWindow) -> BackendResult<()> {
+    fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        if let Some(px) = self.pixels.as_mut() {
+            px.retain(|(d, _, _), _| *d != BackendDrawable::Window(window));
+        }
         Ok(())
     }
 
@@ -337,38 +350,66 @@ impl Backend for NullBackend {
         Ok(id)
     }
 
-    fn free_pixmap(&mut self, _pixmap: usize) -> BackendResult<()> {
+    fn free_pixmap(&mut self, pixmap: usize) -> BackendResult<()> {
+        if let Some(px) = self.pixels.as_mut() {
+            px.retain(|(d, _, _), _| *d != BackendDrawable::Pixmap(pixmap));
+        }
         Ok(())
     }
 
     fn put_image(
         &mut self,
-        _drawable: BackendDrawable,
+        drawable: BackendDrawable,
         _gc: &BackendGC,
-        _width: u16,
-        _height: u16,
-        _dst_x: i16,
-        _dst_y: i16,
-        _depth: u8,
-        _format: u8,
-        _data: &[u8],
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
+        depth: u8,
+        format: u8,
+        data: &[u8],
     ) -> BackendResult<()> {
+        let (w, h) = (width as usize, height as usize);
+        let Some(pixels) = self.pixels.as_mut() else {
+            return Ok(());
+        };
+        if format == 2 && depth >= 24 && data.len() >= w * h * 4 {
+            for y in 0..h {
+                for x in 0..w {
+                    let o = (y * w + x) * 4;
+                    let p = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+                    let key = (drawable, dst_x as i32 + x as i32, dst_y as i32 + y as i32);
+                    pixels.insert(key, p & 0xff_ffff);
+                }
+            }
+        }
         Ok(())
     }
 
     fn get_image(
         &mut self,
-        _drawable: BackendDrawable,
-        _x: i16,
-        _y: i16,
+        drawable: BackendDrawable,
+        x0: i16,
+        y0: i16,
         width: u16,
         height: u16,
         _plane_mask: u32,
         _format: u8,
     ) -> BackendResult<(u8, u32, Vec<u8>)> {
-        // Return a blank image (black) with depth 24 and visual 0x21
-        let size = (width as usize) * (height as usize) * 4; // RGBA
-        Ok((24, 0x21, vec![0u8; size]))
+        // Black unless written by PutImage; depth 24, visual 0x21, 32bpp
+        let mut data = Vec::with_capacity(width as usize * height as usize * 4);
+        for y in 0..height as i32 {
+            for x in 0..width as i32 {
+                let key = (drawable, x + x0 as i32, y + y0 as i32);
+                let p = self
+                    .pixels
+                    .as_ref()
+                    .and_then(|px| px.get(&key).copied())
+                    .unwrap_or(0);
+                data.extend_from_slice(&p.to_le_bytes());
+            }
+        }
+        Ok((24, 0x21, data))
     }
 
     fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {

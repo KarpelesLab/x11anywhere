@@ -797,6 +797,10 @@ fn sync_in(server: &mut Server, drawable: u32) {
     if server.ext.shm.is_shared_pixmap(drawable) {
         super::shm::sync_in(server, drawable);
     }
+    // COMPOSITE named window pixmaps hold the window's current contents
+    if server.ext.composite.is_named(drawable) {
+        super::composite::refresh(server, drawable);
+    }
 }
 
 /// Write an MIT-SHM shared pixmap back to its segment after RENDER drew it.

@@ -798,7 +798,12 @@ pub fn handle(
         }
         19 => {
             // AwaitFence: list of fences
-            let fences: Vec<u32> = data.chunks_exact(4).map(|c| r32(c, 0)).collect();
+            let fences: Vec<u32> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
+                .collect();
             let mut any = false;
             for &f in &fences {
                 match server.ext.sync.fences.get(&f) {

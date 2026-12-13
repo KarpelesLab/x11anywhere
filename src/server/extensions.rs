@@ -11,6 +11,7 @@ use std::io::Write;
 
 use std::sync::{Arc, Mutex};
 
+mod composite;
 mod damage;
 #[cfg(unix)]
 pub(crate) mod fdpass;
@@ -69,6 +70,7 @@ pub struct ExtState {
     shm: shm::ShmState,
     randr: randr::RandrState,
     sync: sync::SyncState,
+    composite: composite::CompositeState,
     /// Window -> cursor set with CreateWindow/ChangeWindowAttributes
     window_cursors: HashMap<u32, u32>,
 }
@@ -104,6 +106,7 @@ impl ExtState {
 /// whole server (SYNC: destroying its counters releases other clients)
 pub fn client_gone(server: &mut Server, client: u32) {
     sync::client_gone(server, client);
+    composite::client_gone(server, client);
 }
 
 /// Periodic work (called whenever backend events are polled): SYNC system
@@ -310,6 +313,7 @@ pub fn before_core_request(
 ) {
     let mut guard = server.lock().unwrap();
     shm::before_core_request(&mut guard, header[0], data);
+    composite::before_core_request(&mut guard, data);
 }
 
 impl Server {
@@ -383,6 +387,7 @@ pub fn observe_core_request(
             server.ext.shape.retain_windows(ok);
             server.ext.xi.retain_windows(ok);
             server.ext.randr.retain_windows(ok);
+            server.ext.composite.retain_windows(ok);
             server.ext.window_cursors.retain(|w, _| ok(*w));
             let pixmaps: std::collections::HashSet<u32> =
                 server.pixmap_info.keys().copied().collect();
@@ -396,6 +401,7 @@ pub fn observe_core_request(
             let pixmap = r32(0);
             server.ext.damage.retain_drawables(|d| d != pixmap);
             server.ext.shm.pixmap_freed(pixmap);
+            server.ext.composite.pixmap_freed(pixmap);
         }
         100 => server.ext.xkb.keymap = None,
         _ => {
@@ -681,7 +687,7 @@ pub fn handle_extension_request<S: Write>(
             // CreateRegionFromBorderClip: region, window
             xfixes::create_region_from_window(s, client, minor, COMPOSITE_MAJOR, seq, data, o)
         }),
-        COMPOSITE_MAJOR => return handle_composite_request(stream, minor_opcode, sequence, data),
+        COMPOSITE_MAJOR => run(&mut |s, o| composite::handle(s, client, minor, seq, data, o)),
         _ => wire::error(wire::err::BAD_REQUEST, seq, 0, minor as u16, major_opcode),
     };
     stream.write_all(&out)?;
@@ -762,118 +768,6 @@ fn handle_big_requests<S: Write>(
     Ok(())
 }
 
-/// Handle COMPOSITE extension requests
-fn handle_composite_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // CompositeQueryVersion
-            log::debug!("COMPOSITE: QueryVersion");
-            let reply = encode_composite_query_version_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        1 => {
-            // CompositeRedirectWindow
-            if data.len() >= 5 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let update = data[4];
-                log::debug!(
-                    "COMPOSITE: RedirectWindow window=0x{:x} update={}",
-                    window,
-                    update
-                );
-            }
-            // No reply for RedirectWindow
-        }
-        2 => {
-            // CompositeRedirectSubwindows
-            if data.len() >= 5 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let update = data[4];
-                log::debug!(
-                    "COMPOSITE: RedirectSubwindows window=0x{:x} update={}",
-                    window,
-                    update
-                );
-            }
-            // No reply
-        }
-        3 => {
-            // CompositeUnredirectWindow
-            if data.len() >= 5 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let update = data[4];
-                log::debug!(
-                    "COMPOSITE: UnredirectWindow window=0x{:x} update={}",
-                    window,
-                    update
-                );
-            }
-            // No reply
-        }
-        4 => {
-            // CompositeUnredirectSubwindows
-            if data.len() >= 5 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let update = data[4];
-                log::debug!(
-                    "COMPOSITE: UnredirectSubwindows window=0x{:x} update={}",
-                    window,
-                    update
-                );
-            }
-            // No reply
-        }
-        6 => {
-            // CompositeNameWindowPixmap
-            if data.len() >= 8 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let pixmap = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!(
-                    "COMPOSITE: NameWindowPixmap window=0x{:x} pixmap=0x{:x}",
-                    window,
-                    pixmap
-                );
-            }
-            // No reply - creates a pixmap
-        }
-        7 => {
-            // CompositeGetOverlayWindow
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("COMPOSITE: GetOverlayWindow window=0x{:x}", window);
-                // Return the root window as overlay for now
-                let reply = encode_composite_get_overlay_window_reply(sequence, window);
-                stream.write_all(&reply)?;
-            }
-        }
-        8 => {
-            // CompositeReleaseOverlayWindow
-            if data.len() >= 4 {
-                let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("COMPOSITE: ReleaseOverlayWindow window=0x{:x}", window);
-            }
-            // No reply
-        }
-        _ => {
-            log::debug!("COMPOSITE: Unhandled minor opcode {}", minor_opcode);
-            let e = wire::error(
-                wire::err::BAD_REQUEST,
-                sequence,
-                0,
-                minor_opcode as u16,
-                COMPOSITE_MAJOR,
-            );
-            stream.write_all(&e)?;
-        }
-    }
-    Ok(())
-}
-
 // Reply encoders
 
 fn write_u16_le(value: u16) -> [u8; 2] {
@@ -891,25 +785,6 @@ fn encode_big_requests_enable_reply(sequence: u16) -> Vec<u8> {
     buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
                                                     // Maximum request length in 4-byte units (4MB)
     buffer[8..12].copy_from_slice(&write_u32_le(0x100000));
-    buffer
-}
-
-fn encode_composite_query_version_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(0)); // major version
-    buffer[12..16].copy_from_slice(&write_u32_le(4)); // minor version
-    buffer
-}
-
-fn encode_composite_get_overlay_window_reply(sequence: u16, overlay_window: u32) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(overlay_window)); // overlay window
     buffer
 }
 
@@ -2697,6 +2572,112 @@ mod tests {
         assert!(req(&s, SYNC_MAJOR, 17, 1, &f.to_le_bytes()).is_empty());
         assert!(!blocked(&s, 2));
         assert_eq!(req(&s, SYNC_MAJOR, 18, 1, &f.to_le_bytes())[1], 131);
+    }
+
+    #[test]
+    fn composite_redirect_name_window_pixmap_and_overlay() {
+        let mut srv = Server::new(Box::new(NullBackend::new().with_pixel_store())).unwrap();
+        srv.register_client();
+        srv.register_client();
+        let s = Arc::new(Mutex::new(srv));
+        window(&s, 0x200, ROOT, 10, 10, 4, 3, 0);
+        let w = 0x200u32.to_le_bytes();
+        let redirect = |minor: u8, client: u32, win: &[u8; 4], update: u8| {
+            req(
+                &s,
+                COMPOSITE_MAJOR,
+                minor,
+                client,
+                &le(&[win, &[update, 0, 0, 0]]),
+            )
+        };
+        let v = req(&s, COMPOSITE_MAJOR, 0, 1, &[0, 0, 0, 0, 4, 0, 0, 0]);
+        assert_eq!((r32(&v, 8), r32(&v, 12)), (0, 4));
+        // Not redirected: no named pixmap
+        let name = |pixmap: u32| req(&s, COMPOSITE_MAJOR, 6, 1, &le(&[&w, &pixmap.to_le_bytes()]));
+        assert_eq!(name(0x40_0010)[1], 8);
+        // Manual redirection of the root's children; a second manual
+        // redirection is BadAccess, unredirecting what is not is BadValue
+        let root = ROOT.to_le_bytes();
+        assert!(redirect(2, 1, &root, 1).is_empty());
+        assert_eq!(redirect(2, 2, &root, 1)[1], 10);
+        assert!(redirect(2, 2, &root, 0).is_empty());
+        assert_eq!(redirect(4, 2, &root, 1)[1], 2);
+        assert_eq!(redirect(1, 1, &root, 0)[1], 8); // the root itself
+                                                    // Window contents (drawn through PutImage) end up in the pixmap
+        let px: Vec<u8> = (0..12u32)
+            .flat_map(|i| (0x10_0000 + i).to_le_bytes())
+            .collect();
+        {
+            let mut g = s.lock().unwrap();
+            let native = g.windows[&Window::new(0x200)];
+            g.backend
+                .put_image(
+                    crate::backend::BackendDrawable::Window(native),
+                    &Default::default(),
+                    4,
+                    3,
+                    0,
+                    0,
+                    24,
+                    2,
+                    &px,
+                )
+                .unwrap();
+        }
+        assert!(name(0x40_0010).is_empty());
+        assert_eq!(name(0x40_0010)[1], 14); // id in use
+        let read = |s: &Srv| {
+            let mut g = s.lock().unwrap();
+            let p = crate::protocol::Drawable::Pixmap(crate::protocol::Pixmap::new(0x40_0010));
+            g.get_image(p, 0, 0, 4, 3, !0, 2).unwrap().2
+        };
+        assert_eq!(read(&s), px);
+        // Drawing after naming: a core request reading the pixmap refreshes it
+        let px2: Vec<u8> = (0..12u32)
+            .flat_map(|i| (0x20_0000 + i).to_le_bytes())
+            .collect();
+        {
+            let mut g = s.lock().unwrap();
+            let native = g.windows[&Window::new(0x200)];
+            g.backend
+                .put_image(
+                    crate::backend::BackendDrawable::Window(native),
+                    &Default::default(),
+                    4,
+                    3,
+                    0,
+                    0,
+                    24,
+                    2,
+                    &px2,
+                )
+                .unwrap();
+        }
+        // CopyArea(src = pixmap, dst = window, gc)
+        let copy = le(&[&0x40_0010u32.to_le_bytes(), &w, &[0; 4], &[0; 12]]);
+        before_core_request(&s, 1, &[62, 0, 0, 0], &copy);
+        assert_eq!(read(&s), px2);
+        // Overlay window: a real, mapped, screen-sized InputOutput window
+        let o = req(&s, COMPOSITE_MAJOR, 7, 1, &root);
+        let overlay = r32(&o, 8);
+        let o2 = req(&s, COMPOSITE_MAJOR, 7, 2, &root);
+        assert_eq!(r32(&o2, 8), overlay);
+        {
+            let g = s.lock().unwrap();
+            let info = g.window_info.get(&Window::new(overlay)).unwrap();
+            assert!(info.mapped && info.override_redirect);
+            assert_eq!(info.class, WindowClass::InputOutput);
+            assert_eq!(info.parent, Window::new(ROOT));
+            assert_eq!((info.width, info.height), (1920, 1080));
+        }
+        // Destroyed once both clients released it
+        assert!(req(&s, COMPOSITE_MAJOR, 8, 1, &root).is_empty());
+        assert!(s.lock().unwrap().window_exists(Window::new(overlay)));
+        s.lock().unwrap().disconnect_client(2);
+        assert!(!s.lock().unwrap().window_exists(Window::new(overlay)));
+        // Client 1's redirection and named pixmap stay valid
+        assert_eq!(read(&s), px2);
     }
 
     /// (major, extension) of every extension validated by the dispatcher
