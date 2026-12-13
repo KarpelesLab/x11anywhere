@@ -38,8 +38,12 @@ cargo run --release
 
 2. In another terminal, run the visual test:
 ```bash
-# Set DISPLAY if needed
-export DISPLAY=:0
+# DISPLAY is the screen the screenshot is taken from; X11ANYWHERE_DISPLAY
+# (defaults to DISPLAY) is the x11anywhere server the test draws on.
+# With the X11 backend they differ, e.g. Xvfb on :99 and the server on :98:
+#   Xvfb :99 &  DISPLAY=:99 x11anywhere -display 98 -tcp &
+export DISPLAY=:99
+export X11ANYWHERE_DISPLAY=:98
 
 # Run the test
 cargo test --test visual_test -- --nocapture

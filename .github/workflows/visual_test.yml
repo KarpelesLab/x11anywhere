@@ -48,7 +48,8 @@ jobs:
 
       - name: Start x11anywhere server
         run: |
-          DISPLAY=:99 ./target/release/x11anywhere -display 99 -tcp &
+          # Xvfb owns :99, so the server under test uses :98
+          DISPLAY=:99 ./target/release/x11anywhere -display 98 -tcp &
           echo "X11ANYWHERE_PID=$!" >> $GITHUB_ENV
           sleep 2
         env:
@@ -56,9 +57,10 @@ jobs:
 
       - name: Run visual test
         run: |
-          DISPLAY=:99 cargo test --test visual_test -- --nocapture
+          DISPLAY=:99 X11ANYWHERE_DISPLAY=:98 cargo test --test visual_test -- --nocapture
         env:
           DISPLAY: :99
+          X11ANYWHERE_DISPLAY: :98
           VISUAL_TEST_OUTPUT: ${{ github.workspace }}/visual_output
 
       - name: Upload screenshots

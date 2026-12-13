@@ -13,8 +13,12 @@ const WINDOW_WIDTH: u16 = 800;
 const WINDOW_HEIGHT: u16 = 600;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Parse DISPLAY environment variable
-    let display = env::var("DISPLAY").unwrap_or_else(|_| ":0".to_string());
+    // Display of the x11anywhere server under test: X11ANYWHERE_DISPLAY,
+    // else DISPLAY (screenshots always use DISPLAY, which can be the
+    // upstream X server when testing the X11 backend)
+    let display = env::var("X11ANYWHERE_DISPLAY")
+        .or_else(|_| env::var("DISPLAY"))
+        .unwrap_or_else(|_| ":0".to_string());
     let display_num = parse_display(&display)?;
 
     // Connect to X server
