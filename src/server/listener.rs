@@ -444,7 +444,9 @@ fn handle_client<S: TimeoutStream>(
                 35 => handle_allow_events(&mut stream, &header, &request_data, &server, client_id)?,
                 36 => handle_grab_server(&mut stream, &header, &request_data, &server)?,
                 37 => handle_ungrab_server(&mut stream, &header, &request_data, &server)?,
-                38 => handle_query_pointer(&mut stream, &header, &request_data, &server)?,
+                38 => {
+                    handle_query_pointer(&mut stream, &header, &request_data, &server, client_id)?
+                }
                 39 => handle_get_motion_events(&mut stream, &header, &request_data, &server)?,
                 40 => handle_translate_coordinates(&mut stream, &header, &request_data, &server)?,
                 41 => handle_warp_pointer(&mut stream, &header, &request_data, &server)?,
@@ -2593,7 +2595,7 @@ fn handle_query_tree<S: Write>(
     } else if let Some(info) = server.get_window_info(window) {
         info.parent
     } else {
-        root
+        return send_x_error(stream, error_code::BAD_WINDOW, sequence, window_id, 15);
     };
 
     // Children in stacking order; window isolation hides other clients' windows
@@ -3404,6 +3406,7 @@ fn handle_query_pointer<S: Write>(
     header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if data.len() < 4 {
         log::warn!("QueryPointer request too short");
@@ -3421,7 +3424,12 @@ fn handle_query_pointer<S: Write>(
     server.reset_motion_hint();
     let root = server.root_window();
     let (pointer_x, pointer_y, _) = server.get_pointer_position();
-    let (win_x, win_y, child) = server.translate_coordinates(root, win, pointer_x, pointer_y);
+    let (win_x, win_y, mut child) = server.translate_coordinates(root, win, pointer_x, pointer_y);
+    // Window isolation: other clients' windows are not reported (as in
+    // QueryTree)
+    if child != crate::protocol::Window::NONE && server.isolated_from(client_id, child) {
+        child = crate::protocol::Window::NONE;
+    }
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
@@ -5389,6 +5397,46 @@ mod core_request_tests {
         // The connection is still usable
         c.create_window(c.resource_base | 1, 0);
         assert!(c.sync().is_empty());
+    }
+
+    /// QueryTree of a missing window is BadWindow; QueryPointer does not
+    /// report another client's window as child under window isolation
+    #[test]
+    fn query_tree_and_query_pointer_errors_and_isolation() {
+        let server = test_server();
+        server
+            .lock()
+            .unwrap()
+            .set_security_policy(crate::security::SecurityPolicy::default());
+        let mut a = TestClient::connect(&server);
+        let mut b = TestClient::connect(&server);
+        b.request(15, 0, &0x0u32.to_le_bytes());
+        let e = b.sync();
+        assert_eq!((e[0][0], e[0][1], e[0][10]), (0, 3, 15));
+
+        let wa = a.resource_base | 1;
+        a.create_window(wa, 0);
+        a.request(8, 0, &wa.to_le_bytes());
+        // WarpPointer to (50, 50) on the root
+        let mut warp = vec![0u8; 4];
+        warp.extend_from_slice(&a.root.to_le_bytes());
+        warp.extend_from_slice(&[0; 8]);
+        warp.extend_from_slice(&50i16.to_le_bytes());
+        warp.extend_from_slice(&50i16.to_le_bytes());
+        a.request(41, 0, &warp);
+        a.sync();
+        let query = |c: &mut TestClient| {
+            let root = c.root;
+            c.request(38, 0, &root.to_le_bytes());
+            loop {
+                let p = c.next();
+                if p[0] == 1 {
+                    return rd_u32(&p, 12);
+                }
+            }
+        };
+        assert_eq!(query(&mut a), wa);
+        assert_eq!(query(&mut b), 0);
     }
 
     #[test]
