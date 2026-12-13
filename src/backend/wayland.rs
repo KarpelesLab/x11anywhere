@@ -376,6 +376,17 @@ impl WlState {
     }
 
     /// Deepest mapped window under a surface-local point of a top-level.
+    ///
+    /// Child windows have no surfaces of their own, so only the
+    /// top-level's surface has a Wayland input region (bounding ∩ input,
+    /// `apply_input_region`); children are hit-tested here exactly like the
+    /// server's `deepest_window_at` does: a child is hit inside its outer
+    /// rectangle (the border belongs to the window) when the point is also
+    /// inside its bounding and input shapes (interior-relative, so negative
+    /// in the border). The server descends again from the window reported
+    /// here, so this must never pick a window deeper than the server would
+    /// (e.g. a lower sibling under a higher sibling's border): it uses the
+    /// same rules. Clip shapes do not affect input.
     fn hit_test(&self, top: usize, x: i32, y: i32) -> usize {
         let mut cur = top;
         let (mut lx, mut ly) = (x, y);
@@ -390,12 +401,13 @@ impl WlState {
                 if !cw.mapped {
                     continue;
                 }
-                let cx = cw.x + cw.border_width;
-                let cy = cw.y + cw.border_width;
-                if lx >= cx
-                    && ly >= cy
-                    && lx < cx + cw.canvas.width()
-                    && ly < cy + cw.canvas.height()
+                let bw = cw.border_width;
+                let cx = cw.x + bw;
+                let cy = cw.y + bw;
+                if lx >= cw.x
+                    && ly >= cw.y
+                    && lx < cx + cw.canvas.width() + bw
+                    && ly < cy + cw.canvas.height() + bw
                     && cw.shapes.accepts_input(lx - cx, ly - cy)
                 {
                     cur = c;
@@ -2976,9 +2988,26 @@ mod tests {
                                                  // Input: the child only takes the pointer inside its shapes
         assert_eq!(b.state.hit_test(top.0, 15, 25), child.0);
         assert_eq!(b.state.hit_test(top.0, 30, 25), top.0);
+        // The border is part of the child, inside the bounding shape
+        assert_eq!(b.state.hit_test(top.0, 10, 20), child.0);
+        assert_eq!(b.state.hit_test(top.0, 41, 51), top.0);
+        // Input ∩ bounding: an input shape wider than the bounding one
+        // still stops at the bounding shape
+        b.set_window_shape(
+            child,
+            ShapeKind::Input,
+            Some(&[Rectangle::new(-1, -1, 32, 5)]),
+        )
+        .unwrap();
+        assert_eq!(b.state.hit_test(top.0, 12, 22), child.0);
+        assert_eq!(b.state.hit_test(top.0, 30, 22), top.0);
+        assert_eq!(b.state.hit_test(top.0, 12, 30), top.0);
+        // The clip shape does not affect input
+        assert_eq!(b.state.hit_test(top.0, 10, 20), child.0);
         b.set_window_shape(child, ShapeKind::Input, Some(&[]))
             .unwrap();
         assert_eq!(b.state.hit_test(top.0, 15, 25), top.0);
+        assert_eq!(b.state.hit_test(top.0, 10, 20), top.0);
         // A shaped top-level becomes transparent outside its shape
         b.set_window_shape(
             top,
@@ -3006,6 +3035,10 @@ mod tests {
         b.state.windows.get_mut(&child.0).unwrap().mapped = true;
         assert_eq!(b.state.hit_test(top.0, 15, 25), child.0);
         assert_eq!(b.state.hit_test(top.0, 5, 5), top.0);
+        // The 1-pixel border belongs to the child
+        assert_eq!(b.state.hit_test(top.0, 10, 20), child.0);
+        assert_eq!(b.state.hit_test(top.0, 41, 51), child.0);
+        assert_eq!(b.state.hit_test(top.0, 42, 52), top.0);
         assert_eq!(b.state.surface_origin(child.0), (11, 21));
     }
 
