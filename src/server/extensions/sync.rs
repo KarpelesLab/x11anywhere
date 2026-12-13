@@ -7,10 +7,12 @@
 //!
 //! Every counter change checks the triggers waiting on it: Await requests
 //! and alarms. A client whose Await (or AwaitFence) is not satisfied at once
-//! is *blocked*: its connection thread stops reading requests (see
+//! is *blocked*: its connection thread stops processing requests (see
 //! `Server::client_blocked`, checked by the listener) until another client
 //! changes the counter, a system counter advances, the counter is destroyed
-//! or the fence is triggered. The server itself keeps running.
+//! or the fence is triggered. The server itself keeps running. While
+//! blocked, the listener still reads ahead from the client's socket so a
+//! hang-up (or KillClient) releases the client and its resources at once.
 //!
 //! Alarms follow the X.Org semantics (`SyncAlarmTriggerFired`): when the
 //! trigger fires the test value advances by `delta` until the trigger is

@@ -95,6 +95,119 @@ impl TimeoutStream for FdUnixStream {
     }
 }
 
+/// Most bytes read ahead from a blocked client before reading stops (the
+/// client then only gets back-pressure, and a hang-up is noticed once it
+/// is released)
+const READ_AHEAD_LIMIT: usize = 1 << 20;
+
+/// Read timeout while the client is blocked (SYNC Await): how often the
+/// blocked state is re-checked
+const BLOCKED_POLL: Duration = Duration::from_millis(2);
+
+/// Read timeout between requests: how often queued events are flushed
+const IDLE_POLL: Duration = Duration::from_millis(10);
+
+/// Client stream that can read ahead while the client is blocked (SYNC
+/// Await), so a hang-up is noticed without waiting for the release. Bytes
+/// read ahead are returned first by later reads.
+struct ReadAhead<S> {
+    inner: S,
+    pending: Vec<u8>,
+    pos: usize,
+}
+
+/// Outcome of a read-ahead attempt on a blocked client
+#[derive(Debug, PartialEq, Eq)]
+enum ReadAheadState {
+    /// Still connected (data may or may not have arrived)
+    Alive,
+    /// End of stream or socket error: the client is gone
+    Gone,
+}
+
+impl<S: TimeoutStream> ReadAhead<S> {
+    fn new(inner: S) -> Self {
+        ReadAhead {
+            inner,
+            pending: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// Wait (up to the read timeout) for bytes from a blocked client and
+    /// keep them for later, reporting whether the client hung up
+    fn read_ahead(&mut self) -> ReadAheadState {
+        if self.pending.len() - self.pos >= READ_AHEAD_LIMIT {
+            thread::sleep(BLOCKED_POLL);
+            return ReadAheadState::Alive;
+        }
+        let mut chunk = [0u8; 4096];
+        match self.inner.read(&mut chunk) {
+            Ok(0) => ReadAheadState::Gone,
+            Ok(n) => {
+                if self.pos == self.pending.len() {
+                    self.pending.clear();
+                    self.pos = 0;
+                }
+                self.pending.extend_from_slice(&chunk[..n]);
+                ReadAheadState::Alive
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) =>
+            {
+                ReadAheadState::Alive
+            }
+            Err(_) => ReadAheadState::Gone,
+        }
+    }
+}
+
+impl<S: Read> Read for ReadAhead<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.pending.len() {
+            let n = buf.len().min(self.pending.len() - self.pos);
+            buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
+            self.pos += n;
+            if self.pos == self.pending.len() {
+                self.pending = Vec::new();
+                self.pos = 0;
+            }
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for ReadAhead<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<S: TimeoutStream> TimeoutStream for ReadAhead<S> {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(dur)
+    }
+    #[cfg(unix)]
+    fn take_fds(&mut self) -> Vec<std::os::fd::OwnedFd> {
+        self.inner.take_fds()
+    }
+    #[cfg(unix)]
+    fn write_with_fds(
+        &mut self,
+        data: &[u8],
+        fds: Vec<std::os::fd::OwnedFd>,
+    ) -> std::io::Result<()> {
+        self.inner.write_with_fds(data, fds)
+    }
+}
+
 /// Start TCP listener for X11 connections
 pub fn start_tcp_listener(
     display: u16,
@@ -195,10 +308,12 @@ fn handle_client<S: TimeoutStream>(
 
     // Set read timeout for event polling
     // 10ms allows responsive event delivery while still processing requests quickly
-    if let Err(e) = stream.set_read_timeout(Some(Duration::from_millis(10))) {
+    if let Err(e) = stream.set_read_timeout(Some(IDLE_POLL)) {
         server.lock().unwrap().disconnect_client(client_id);
         return Err(e.into());
     }
+    let mut stream = ReadAhead::new(stream);
+    let mut was_blocked = false;
 
     // Helper function to send this client's queued events.
     // Returns Ok(false) if the client was killed (KillClient) and must be disconnected.
@@ -242,10 +357,23 @@ fn handle_client<S: TimeoutStream>(
             }
         }
 
-        // A client blocked by SYNC Await/AwaitFence sends no more requests
-        // until another client (or a system counter) releases it
-        if server.lock().unwrap().client_blocked(client_id) {
-            thread::sleep(Duration::from_millis(2));
+        // A client blocked by SYNC Await/AwaitFence has no more requests
+        // processed until another client (or a system counter) releases
+        // it. Its socket is still read (into a buffer replayed afterwards)
+        // so a hang-up is noticed, and KillClient is checked above.
+        let blocked = server.lock().unwrap().client_blocked(client_id);
+        if blocked != was_blocked {
+            was_blocked = blocked;
+            let timeout = if blocked { BLOCKED_POLL } else { IDLE_POLL };
+            if stream.set_read_timeout(Some(timeout)).is_err() {
+                break;
+            }
+        }
+        if blocked {
+            if stream.read_ahead() == ReadAheadState::Gone {
+                log::info!("Client {} disconnected while blocked", client_id);
+                break;
+            }
             continue;
         }
 
@@ -5706,6 +5834,10 @@ mod core_request_tests {
     /// (name, opcode, detail, body, expected error code, expected bad value)
     type ErrorCase = (&'static str, u8, u8, Vec<u8>, u8, u32);
 
+    fn sync_client_id(c: &TestClient) -> u32 {
+        (c.resource_base >> 21) - 15
+    }
+
     /// Every resource-taking core request, sent with an unknown or illegal
     /// id, gets the right error code, bad value and opcodes back
     #[test]
@@ -6012,6 +6144,102 @@ mod core_request_tests {
             ),
             None
         );
+    }
+
+    /// Wait until `cond` holds (or fail after `limit`)
+    fn wait_for(limit: Duration, what: &str, mut cond: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !cond() {
+            assert!(start.elapsed() < limit, "timed out waiting for {what}");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A client blocked in SYNC Await that hangs up (or is killed) is
+    /// cleaned up at once: the counters and alarms it owns go away
+    #[test]
+    fn blocked_client_hangup_and_kill_release_its_resources() {
+        for kill in [false, true] {
+            let server = test_server();
+            server
+                .lock()
+                .unwrap()
+                .set_security_policy(crate::security::SecurityPolicy::permissive());
+            let sync = server.lock().unwrap().query_extension("SYNC").unwrap();
+            let mut a = TestClient::connect(&server);
+            let mut b = TestClient::connect(&server);
+            let b_id = sync_client_id(&b);
+            let (counter, alarm) = (b.resource_base | 7, b.resource_base | 8);
+            b.request(sync.major_opcode, 2, &words(&[counter, 0, 0], &[])); // CreateCounter
+            b.request(sync.major_opcode, 8, &words(&[alarm, 0], &[])); // CreateAlarm
+            assert!(b.sync().iter().all(|e| e[0] != 0));
+            // B awaits its own counter >= 1: nobody will release it
+            b.request(
+                sync.major_opcode,
+                7,
+                &words(&[counter, 0, 0, 1, 2, 0, 0], &[]),
+            );
+            wait_for(Duration::from_secs(2), "B to block", || {
+                server.lock().unwrap().client_blocked(b_id)
+            });
+
+            if kill {
+                // KillClient on one of B's resources disconnects it
+                let (errors, _) = a.try_request(113, 0, &words(&[counter], &[]));
+                assert!(errors.is_empty(), "KillClient failed: {:?}", errors);
+                let mut buf = [0u8; 32];
+                assert_eq!(b.stream.read(&mut buf).unwrap(), 0, "B not disconnected");
+            } else {
+                drop(b);
+            }
+            wait_for(Duration::from_secs(1), "B's cleanup", || {
+                !server.lock().unwrap().client_blocked(b_id)
+            });
+            let (errors, _) = a.try_request(sync.major_opcode, 5, &words(&[counter], &[]));
+            assert_eq!(errors.len(), 1, "counter still exists (kill={kill})");
+            assert_eq!(
+                (errors[0][1], rd_u32(&errors[0], 4)),
+                (sync.first_error, counter)
+            );
+            let (errors, _) = a.try_request(sync.major_opcode, 10, &words(&[alarm], &[]));
+            assert_eq!(errors.len(), 1, "alarm still exists (kill={kill})");
+            assert_eq!(errors[0][1], sync.first_error + 1);
+        }
+    }
+
+    /// Requests a blocked client sends are kept and run once it is released
+    #[test]
+    fn blocked_client_requests_run_after_release() {
+        let server = test_server();
+        let sync = server.lock().unwrap().query_extension("SYNC").unwrap();
+        let mut a = TestClient::connect(&server);
+        let mut b = TestClient::connect(&server);
+        let b_id = sync_client_id(&b);
+        let counter = a.resource_base | 7;
+        a.request(sync.major_opcode, 2, &words(&[counter, 0, 0], &[]));
+        a.sync();
+        b.request(
+            sync.major_opcode,
+            7,
+            &words(&[counter, 0, 0, 1, 2, 0, 0], &[]),
+        );
+        wait_for(Duration::from_secs(2), "B to block", || {
+            server.lock().unwrap().client_blocked(b_id)
+        });
+        // Requests sent while blocked (read ahead by the server)
+        let wb = b.resource_base | 1;
+        b.create_window(wb, 0);
+        b.request(14, 0, &words(&[wb], &[])); // GetGeometry
+        thread::sleep(Duration::from_millis(50));
+        assert!(!server
+            .lock()
+            .unwrap()
+            .window_exists(crate::protocol::Window::new(wb)));
+        a.request(sync.major_opcode, 3, &words(&[counter, 0, 1], &[])); // SetCounter
+        a.sync();
+        assert_eq!(b.next()[0], sync.first_event); // CounterNotify
+        let reply = b.next();
+        assert_eq!((reply[0], rd_u16(&reply, 16)), (1, 100)); // GetGeometry width
     }
 }
 
