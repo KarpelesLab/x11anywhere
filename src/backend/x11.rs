@@ -56,6 +56,9 @@ pub struct X11Backend {
     // Events read from the connection while waiting for a reply; delivered
     // by the next poll_events / wait_for_event
     pending_events: std::collections::VecDeque<[u8; 32]>,
+    /// Sequence number of the last request sent upstream, to match replies
+    /// and errors to their request
+    last_sequence: u16,
 
     // XFIXES major opcode upstream: None = not queried yet, Some(None) =
     // unavailable (an invisible cursor is used to hide the pointer instead)
@@ -330,6 +333,7 @@ impl X11Backend {
             upstream_fonts: HashMap::new(),
             upstream_atom_names: HashMap::new(),
             pending_events: std::collections::VecDeque::new(),
+            last_sequence: 0,
             xfixes_opcode: None,
             cursor_hidden: false,
             invisible_cursor: None,
@@ -351,11 +355,12 @@ impl X11Backend {
         id
     }
 
-    /// Send a request to the X server
+    /// Send a request (or several concatenated requests) to the X server
     fn send_request(&mut self, data: &[u8]) -> BackendResult<()> {
         if let Some(ref mut conn) = self.connection {
             conn.write_all(data)
                 .map_err(|e| format!("Failed to send X11 request: {}", e))?;
+            self.last_sequence = self.last_sequence.wrapping_add(count_requests(data) as u16);
             if self.debug {
                 log::debug!("Sent {} bytes to X server", data.len());
             }
@@ -376,21 +381,7 @@ impl X11Backend {
             .connection
             .as_mut()
             .ok_or("Not connected to X server")?;
-        let mut header = [0u8; 32];
-        loop {
-            conn.read_exact(&mut header)
-                .map_err(|e| format!("Failed to read reply header: {}", e))?;
-            match header[0] {
-                0 => {
-                    // Error response
-                    let error_code = header[1];
-                    return Err(format!("X11 error: code={}", error_code).into());
-                }
-                1 => break,
-                // An event arrived before the reply: keep it for poll_events
-                _ => self.pending_events.push_back(header),
-            }
-        }
+        let header = read_reply_header(conn, self.last_sequence, &mut self.pending_events)?;
 
         // Get the additional data length (in 4-byte units)
         let additional_length =
@@ -2550,7 +2541,9 @@ impl Backend for X11Backend {
         }
         self.send_request(&Self::font_pattern_request(50, pattern, max_names))?;
         self.flush()?;
-        let mut fonts = Vec::new();
+        // Read every reply before resolving property atoms: GetAtomName
+        // requests must not be interleaved with the reply series
+        let mut raw = Vec::new();
         loop {
             let reply = self.read_reply()?;
             let name_len = reply[1] as usize;
@@ -2561,7 +2554,7 @@ impl Backend for X11Backend {
             // the properties
             let mut as_query = reply.clone();
             as_query[56..60].copy_from_slice(&0u32.to_le_bytes());
-            let Some((mut metrics, raw_props)) = parse_query_font_reply(&as_query) else {
+            let Some((metrics, raw_props)) = parse_query_font_reply(&as_query) else {
                 continue;
             };
             let name_at = 60 + raw_props.len() * 8;
@@ -2569,6 +2562,10 @@ impl Backend for X11Backend {
                 continue;
             };
             let name = String::from_utf8_lossy(name).into_owned();
+            raw.push((name, metrics, raw_props));
+        }
+        let mut fonts = Vec::with_capacity(raw.len());
+        for (name, mut metrics, raw_props) in raw {
             metrics.properties = self.resolve_font_properties(raw_props)?;
             fonts.push((name, metrics));
         }
@@ -3200,16 +3197,7 @@ impl X11Backend {
             .connection
             .as_mut()
             .ok_or("Not connected to X server")?;
-        let mut header = [0u8; 32];
-        loop {
-            conn.read_exact(&mut header)
-                .map_err(|e| format!("Failed to read reply header: {}", e))?;
-            match header[0] {
-                0 => return Err(format!("X11 error: code={}", header[1]).into()),
-                1 => break,
-                _ => self.pending_events.push_back(header),
-            }
-        }
+        let header = read_reply_header(conn, self.last_sequence, &mut self.pending_events)?;
         let extra = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize * 4;
         let mut reply = header.to_vec();
         reply.resize(32 + extra, 0);
@@ -3437,8 +3425,20 @@ impl X11Backend {
     fn parse_x11_event(&self, buf: &[u8; 32]) -> Option<BackendEvent> {
         let event_code = buf[0] & 0x7F; // Mask off the "sent-event" bit
 
-        // Extract window ID (usually at bytes 4-7 for most events)
-        let window_id = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        // Window the event is about: the event window of input events is
+        // at bytes 12-15 (4-7 is the time); structure events carry the
+        // window at 8-11 (4-7 is the window the event was selected on)
+        let window_at = match event_code {
+            2..=8 => 12,
+            17..=19 | 22 => 8,
+            _ => 4,
+        };
+        let window_id = u32::from_le_bytes([
+            buf[window_at],
+            buf[window_at + 1],
+            buf[window_at + 2],
+            buf[window_at + 3],
+        ]);
         let window = self.server_wid_to_backend(window_id)?;
 
         match event_code {
@@ -3579,11 +3579,12 @@ impl X11Backend {
                 Some(BackendEvent::MapNotify { window })
             }
             22 => {
-                // ConfigureNotify
-                let x = i16::from_le_bytes([buf[8], buf[9]]);
-                let y = i16::from_le_bytes([buf[10], buf[11]]);
-                let width = u16::from_le_bytes([buf[12], buf[13]]);
-                let height = u16::from_le_bytes([buf[14], buf[15]]);
+                // ConfigureNotify: event, window, above-sibling, x, y,
+                // width, height
+                let x = i16::from_le_bytes([buf[16], buf[17]]);
+                let y = i16::from_le_bytes([buf[18], buf[19]]);
+                let width = u16::from_le_bytes([buf[20], buf[21]]);
+                let height = u16::from_le_bytes([buf[22], buf[23]]);
                 Some(BackendEvent::Configure {
                     window,
                     x,
@@ -3603,9 +3604,141 @@ impl X11Backend {
     }
 }
 
+/// Number of X requests in `data` (concatenated requests, BIG-REQUESTS
+/// lengths honoured)
+fn count_requests(data: &[u8]) -> usize {
+    let (mut off, mut n) = (0usize, 0usize);
+    while off + 4 <= data.len() {
+        let words = u16::from_le_bytes([data[off + 2], data[off + 3]]) as usize;
+        let len = if words == 0 && off + 8 <= data.len() {
+            u32::from_le_bytes([data[off + 4], data[off + 5], data[off + 6], data[off + 7]])
+                as usize
+                * 4
+        } else {
+            words * 4
+        };
+        n += 1;
+        if len == 0 {
+            break;
+        }
+        off += len;
+    }
+    n
+}
+
+/// Read up to the reply (or error) of request `sequence`: events read
+/// meanwhile are queued, errors and stray replies of earlier requests
+/// (e.g. an asynchronous error of a request without reply) are skipped so
+/// they cannot be taken for this request's answer and desynchronize the
+/// stream.
+fn read_reply_header<R: Read>(
+    conn: &mut R,
+    sequence: u16,
+    pending_events: &mut std::collections::VecDeque<[u8; 32]>,
+) -> BackendResult<[u8; 32]> {
+    let mut header = [0u8; 32];
+    loop {
+        conn.read_exact(&mut header)
+            .map_err(|e| format!("Failed to read reply header: {}", e))?;
+        let seq = u16::from_le_bytes([header[2], header[3]]);
+        match header[0] {
+            0 if seq == sequence => {
+                return Err(format!("X11 error: code={}", header[1]).into());
+            }
+            0 => log::debug!(
+                "Upstream error {} for earlier request {} (major {})",
+                header[1],
+                seq,
+                header[10]
+            ),
+            1 if seq == sequence => return Ok(header),
+            1 => {
+                // Reply to an earlier request nobody waits for: skip it
+                let extra = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+                let mut rest = vec![0u8; extra as usize * 4];
+                conn.read_exact(&mut rest)
+                    .map_err(|e| format!("Failed to read reply data: {}", e))?;
+                log::debug!("Skipped upstream reply to earlier request {}", seq);
+            }
+            // An event arrived before the reply: keep it for poll_events
+            _ => pending_events.push_back(header),
+        }
+    }
+}
+
 #[cfg(test)]
 mod gc_tests {
     use super::*;
+
+    #[test]
+    fn upstream_events_use_the_right_fields() {
+        let backend = X11Backend::new(":0");
+        backend.window_map.lock().unwrap().insert(5, 0x400005);
+        let w = 0x400005u32.to_le_bytes();
+        // ConfigureNotify selected on the parent (event = parent 0x400001)
+        let mut ev = [0u8; 32];
+        ev[0] = 22;
+        ev[4..8].copy_from_slice(&0x400001u32.to_le_bytes());
+        ev[8..12].copy_from_slice(&w);
+        ev[16..18].copy_from_slice(&10i16.to_le_bytes());
+        ev[18..20].copy_from_slice(&(-3i16).to_le_bytes());
+        ev[20..22].copy_from_slice(&165u16.to_le_bytes());
+        ev[22..24].copy_from_slice(&52u16.to_le_bytes());
+        match backend.parse_x11_event(&ev) {
+            Some(BackendEvent::Configure {
+                window,
+                x,
+                y,
+                width,
+                height,
+            }) => assert_eq!((window.0, x, y, width, height), (5, 10, -3, 165, 52)),
+            other => panic!("{other:?}"),
+        }
+        // ButtonPress: time at 4, event window at 12
+        let mut ev = [0u8; 32];
+        ev[0] = 4;
+        ev[1] = 1;
+        ev[4..8].copy_from_slice(&1234u32.to_le_bytes());
+        ev[12..16].copy_from_slice(&w);
+        ev[24..26].copy_from_slice(&7i16.to_le_bytes());
+        match backend.parse_x11_event(&ev) {
+            Some(BackendEvent::ButtonPress {
+                window, time, x, ..
+            }) => assert_eq!((window.0, time, x), (5, 1234, 7)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn replies_are_matched_by_sequence() {
+        // two requests (4 + 8 bytes) then a BIG-REQUESTS one of 3 words
+        let mut reqs = vec![1, 0, 1, 0, 2, 0, 2, 0, 0, 0, 0, 0];
+        reqs.extend([3, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(count_requests(&reqs), 3);
+
+        let packet = |kind: u8, seq: u16, extra: u32| {
+            let mut p = vec![0u8; 32];
+            p[0] = kind;
+            p[2..4].copy_from_slice(&seq.to_le_bytes());
+            p[4..8].copy_from_slice(&extra.to_le_bytes());
+            p
+        };
+        // async error of request 4, stray reply of 4 with payload, an
+        // event, then the reply of 5
+        let mut stream = packet(0, 4, 0);
+        stream.extend(packet(1, 4, 1));
+        stream.extend([9, 9, 9, 9]);
+        stream.extend(packet(12, 4, 0));
+        stream.extend(packet(1, 5, 0));
+        let mut pending = std::collections::VecDeque::new();
+        let mut conn = std::io::Cursor::new(stream);
+        let header = read_reply_header(&mut conn, 5, &mut pending).unwrap();
+        assert_eq!(u16::from_le_bytes([header[2], header[3]]), 5);
+        assert_eq!(pending.len(), 1);
+        // an error of the awaited request is reported
+        let mut conn = std::io::Cursor::new(packet(0, 6, 0));
+        assert!(read_reply_header(&mut conn, 6, &mut pending).is_err());
+    }
 
     #[test]
     fn window_op_request_layouts() {
