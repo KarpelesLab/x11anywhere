@@ -283,6 +283,24 @@ fn main() {
         config.security.allow_global_selections
     );
 
+    // Claim the display (lock file, sockets) before starting the backend,
+    // so a display held by another server is refused right away; the
+    // files are removed on exit (including on signals / console events)
+    if let Err(e) = connection::display::install_exit_handlers() {
+        log::warn!("Cannot install exit handlers: {}", e);
+    }
+    let listeners = match connection::display::claim_display(
+        config.display,
+        config.listen_tcp,
+        config.listen_unix,
+    ) {
+        Ok(listeners) => listeners,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            process::exit(1);
+        }
+    };
+
     // Initialize backend based on platform
     let backend: Box<dyn backend::Backend> = {
         #[cfg(all(feature = "backend-windows", target_os = "windows"))]
@@ -328,35 +346,16 @@ fn main() {
     // Wrap server in Arc<Mutex<>> for thread-safe access
     let server = std::sync::Arc::new(std::sync::Mutex::new(server));
 
-    // Start TCP listener in a background thread
-    if config.listen_tcp {
+    // Accept clients on every listener in background threads
+    if let Some(listener) = listeners.tcp {
         let tcp_server = std::sync::Arc::clone(&server);
-        let display = config.display;
-        log::info!("Starting TCP listener on port {}", 6000 + display);
-
-        std::thread::spawn(move || {
-            if let Err(e) = server::listener::start_tcp_listener(display, tcp_server) {
-                log::error!("TCP listener error: {}", e);
-            }
-        });
+        std::thread::spawn(move || server::listener::serve_tcp(listener, tcp_server));
     }
 
     #[cfg(unix)]
-    if config.listen_unix {
+    for listener in listeners.unix {
         let unix_server = std::sync::Arc::clone(&server);
-        let display = config.display;
-        log::info!("Starting Unix socket listener for display :{}", display);
-
-        std::thread::spawn(move || {
-            if let Err(e) = server::listener::start_unix_listener(display, unix_server) {
-                log::error!("Unix socket listener error: {}", e);
-            }
-        });
-    }
-
-    #[cfg(not(unix))]
-    if config.listen_unix {
-        log::warn!("Unix socket listener not available on this platform");
+        std::thread::spawn(move || server::listener::serve_unix(listener, unix_server));
     }
 
     // Keep the main thread alive

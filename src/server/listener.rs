@@ -208,15 +208,8 @@ impl<S: TimeoutStream> TimeoutStream for ReadAhead<S> {
     }
 }
 
-/// Start TCP listener for X11 connections
-pub fn start_tcp_listener(
-    display: u16,
-    server: Arc<Mutex<Server>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let addr = format!("0.0.0.0:{}", 6000 + display);
-    let listener = TcpListener::bind(&addr)?;
-    log::info!("Listening on {}", addr);
-
+/// Accept X11 clients on a bound TCP listener (one thread per client)
+pub fn serve_tcp(listener: TcpListener, server: Arc<Mutex<Server>>) {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -232,29 +225,12 @@ pub fn start_tcp_listener(
             }
         }
     }
-
-    Ok(())
 }
 
-/// Start Unix socket listener for X11 connections
+/// Accept X11 clients on a bound Unix socket listener (one thread per
+/// client)
 #[cfg(unix)]
-pub fn start_unix_listener(
-    display: u16,
-    server: Arc<Mutex<Server>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let socket_dir = std::path::Path::new("/tmp/.X11-unix");
-    if !socket_dir.exists() {
-        std::fs::create_dir_all(socket_dir)?;
-    }
-
-    let socket_path = format!("/tmp/.X11-unix/X{}", display);
-
-    // Remove existing socket file if present
-    let _ = std::fs::remove_file(&socket_path);
-
-    let listener = UnixListener::bind(&socket_path)?;
-    log::info!("Unix socket listening on {}", socket_path);
-
+pub fn serve_unix(listener: UnixListener, server: Arc<Mutex<Server>>) {
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -274,8 +250,6 @@ pub fn start_unix_listener(
             }
         }
     }
-
-    Ok(())
 }
 
 fn handle_client<S: TimeoutStream>(

@@ -5,6 +5,8 @@
 // Allow dead code for now - skeleton implementation not yet integrated
 #![allow(dead_code)]
 
+pub mod display;
+
 use std::io;
 use std::net::{TcpListener, TcpStream};
 
