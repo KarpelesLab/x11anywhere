@@ -3903,6 +3903,7 @@ impl Server {
             super::extensions::on_backend_event(self, &event);
         }
         self.clipboard_tick();
+        super::extensions::tick(self);
     }
 
     /// Translate one backend event into X11 events for the clients

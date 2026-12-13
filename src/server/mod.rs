@@ -820,6 +820,7 @@ impl Server {
     /// are kept until a KillClient request targets them.
     pub fn disconnect_client(&mut self, client_id: u32) {
         self.ext.client_disconnected(client_id);
+        extensions::client_gone(self, client_id);
         self.sync_cursor_visibility();
         self.isolation_grants.retain(|(c, _)| *c != client_id);
         self.release_client_state(client_id);

@@ -240,6 +240,13 @@ fn handle_client<S: TimeoutStream>(
             }
         }
 
+        // A client blocked by SYNC Await/AwaitFence sends no more requests
+        // until another client (or a system counter) releases it
+        if server.lock().unwrap().client_blocked(client_id) {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
         // Read request header (4 bytes minimum)
         let mut header = [0u8; 4];
         match stream.read_exact(&mut header) {
@@ -5523,6 +5530,41 @@ mod core_request_tests {
         b.sync();
         let events = a.sync();
         assert!(events.iter().any(|e| e[0] == 29 && rd_u32(e, 8) == wa));
+    }
+
+    /// SYNC Await blocks the client's request stream until another client
+    /// sets the counter
+    #[test]
+    fn sync_await_blocks_until_set_counter() {
+        let server = test_server();
+        let mut a = TestClient::connect(&server);
+        let mut b = TestClient::connect(&server);
+        let sync = server.lock().unwrap().query_extension("SYNC").unwrap();
+        let counter = a.resource_base | 7;
+        let value = |v: u32| [counter.to_le_bytes(), 0u32.to_le_bytes(), v.to_le_bytes()].concat();
+        a.request(sync.major_opcode, 2, &value(0)); // CreateCounter
+        a.sync();
+        // B awaits counter >= 1, then asks for a reply
+        let mut cond = Vec::new();
+        for w in [counter, 0, 0, 1, 2, 0, 0] {
+            cond.extend_from_slice(&w.to_le_bytes());
+        }
+        b.request(sync.major_opcode, 7, &cond);
+        b.request(43, 0, &[]);
+        b.stream
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let mut probe = [0u8; 1];
+        assert!(b.stream.read(&mut probe).is_err(), "B was not blocked");
+        b.stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        a.request(sync.major_opcode, 3, &value(1)); // SetCounter
+        a.sync();
+        let notify = b.next();
+        assert_eq!(notify[0], sync.first_event);
+        assert_eq!(rd_u32(&notify, 4), counter);
+        assert_eq!(b.next()[0], 1); // the GetInputFocus reply
     }
 
     #[test]

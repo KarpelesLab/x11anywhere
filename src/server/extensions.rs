@@ -20,6 +20,7 @@ mod region;
 pub(crate) mod render;
 mod shape;
 mod shm;
+mod sync;
 mod wire;
 mod xfixes;
 mod xinput;
@@ -67,6 +68,7 @@ pub struct ExtState {
     xtest: xtest::XTestState,
     shm: shm::ShmState,
     randr: randr::RandrState,
+    sync: sync::SyncState,
     /// Window -> cursor set with CreateWindow/ChangeWindowAttributes
     window_cursors: HashMap<u32, u32>,
 }
@@ -95,6 +97,26 @@ impl ExtState {
     /// origin, is inside the window's SHAPE bounding and input regions
     pub fn shape_contains_input(&self, window: u32, x: i32, y: i32) -> bool {
         self.shape.contains_input(window, x, y)
+    }
+}
+
+/// Release the extension state of a disconnected client that needs the
+/// whole server (SYNC: destroying its counters releases other clients)
+pub fn client_gone(server: &mut Server, client: u32) {
+    sync::client_gone(server, client);
+}
+
+/// Periodic work (called whenever backend events are polled): SYNC system
+/// counters advance
+pub fn tick(server: &mut Server) {
+    sync::tick(server);
+}
+
+impl Server {
+    /// Whether a client is blocked (SYNC Await / AwaitFence): its requests
+    /// must not be processed until it is released
+    pub fn client_blocked(&self, client: u32) -> bool {
+        self.ext.sync.blocked(client)
     }
 }
 
@@ -215,6 +237,7 @@ pub(crate) fn xtest_input_state(server: &Server) -> u16 {
 /// delivers the XI2 raw event to root-window selectors (raw events ignore
 /// grabs).
 pub(crate) fn before_device_event(server: &mut Server, ev: &DeviceInput) {
+    sync::input_happened(server);
     xinput::deliver_raw(server, ev);
 }
 
@@ -651,7 +674,7 @@ pub fn handle_extension_request<S: Write>(
             s.sync_cursor_visibility();
         }),
         BIG_REQUESTS_MAJOR => return handle_big_requests(stream, minor_opcode, sequence, data),
-        SYNC_MAJOR => return handle_sync_request(stream, minor_opcode, sequence, data),
+        SYNC_MAJOR => run(&mut |s, o| sync::handle(s, client, minor, seq, data, o)),
         RENDER_MAJOR => run(&mut |s, o| render::handle(s, client, minor, seq, data, o)),
         RANDR_MAJOR => run(&mut |s, o| randr::handle(s, client, minor, seq, data, o)),
         COMPOSITE_MAJOR if minor == 5 => run(&mut |s, o| {
@@ -732,212 +755,6 @@ fn handle_big_requests<S: Write>(
                 0,
                 minor_opcode as u16,
                 BIG_REQUESTS_MAJOR,
-            );
-            stream.write_all(&e)?;
-        }
-    }
-    Ok(())
-}
-
-/// Handle SYNC extension requests
-fn handle_sync_request<S: Write>(
-    stream: &mut S,
-    minor_opcode: u8,
-    sequence: u16,
-    data: &[u8],
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    match minor_opcode {
-        0 => {
-            // SyncInitialize
-            log::debug!("SYNC: Initialize");
-            let reply = encode_sync_initialize_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        1 => {
-            // ListSystemCounters
-            log::debug!("SYNC: ListSystemCounters");
-            let reply = encode_sync_list_system_counters_reply(sequence);
-            stream.write_all(&reply)?;
-        }
-        2 => {
-            // CreateCounter
-            if data.len() >= 12 {
-                let counter = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let initial_hi = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let initial_lo = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "SYNC: CreateCounter counter=0x{:x} initial={}:{}",
-                    counter,
-                    initial_hi,
-                    initial_lo
-                );
-            }
-            // No reply
-        }
-        3 => {
-            // SetCounter
-            if data.len() >= 12 {
-                let counter = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let value_hi = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let value_lo = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "SYNC: SetCounter counter=0x{:x} value={}:{}",
-                    counter,
-                    value_hi,
-                    value_lo
-                );
-            }
-            // No reply
-        }
-        4 => {
-            // ChangeCounter
-            if data.len() >= 12 {
-                let counter = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let amount_hi = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let amount_lo = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
-                log::debug!(
-                    "SYNC: ChangeCounter counter=0x{:x} amount={}:{}",
-                    counter,
-                    amount_hi,
-                    amount_lo
-                );
-            }
-            // No reply
-        }
-        5 => {
-            // QueryCounter
-            if data.len() >= 4 {
-                let counter = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: QueryCounter counter=0x{:x}", counter);
-                let reply = encode_sync_query_counter_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        6 => {
-            // DestroyCounter
-            if data.len() >= 4 {
-                let counter = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: DestroyCounter counter=0x{:x}", counter);
-            }
-            // No reply
-        }
-        7 => {
-            // Await (wait on triggers)
-            log::debug!("SYNC: Await (parsed, no wait)");
-            // No reply - would block until conditions met, we just return immediately
-        }
-        8 => {
-            // CreateAlarm
-            if data.len() >= 4 {
-                let alarm = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: CreateAlarm alarm=0x{:x}", alarm);
-            }
-            // No reply
-        }
-        9 => {
-            // ChangeAlarm
-            if data.len() >= 4 {
-                let alarm = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: ChangeAlarm alarm=0x{:x}", alarm);
-            }
-            // No reply
-        }
-        10 => {
-            // QueryAlarm
-            if data.len() >= 4 {
-                let alarm = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: QueryAlarm alarm=0x{:x}", alarm);
-                let reply = encode_sync_query_alarm_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        11 => {
-            // DestroyAlarm
-            if data.len() >= 4 {
-                let alarm = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: DestroyAlarm alarm=0x{:x}", alarm);
-            }
-            // No reply
-        }
-        12 => {
-            // SetPriority
-            if data.len() >= 8 {
-                let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let priority = i32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                log::debug!("SYNC: SetPriority id=0x{:x} priority={}", id, priority);
-            }
-            // No reply
-        }
-        13 => {
-            // GetPriority
-            if data.len() >= 4 {
-                let id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: GetPriority id=0x{:x}", id);
-                let reply = encode_sync_get_priority_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        14 => {
-            // CreateFence
-            if data.len() >= 9 {
-                let drawable = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                let fence = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-                let initially_triggered = data[8] != 0;
-                log::debug!(
-                    "SYNC: CreateFence drawable=0x{:x} fence=0x{:x} triggered={}",
-                    drawable,
-                    fence,
-                    initially_triggered
-                );
-            }
-            // No reply
-        }
-        15 => {
-            // TriggerFence
-            if data.len() >= 4 {
-                let fence = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: TriggerFence fence=0x{:x}", fence);
-            }
-            // No reply
-        }
-        16 => {
-            // ResetFence
-            if data.len() >= 4 {
-                let fence = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: ResetFence fence=0x{:x}", fence);
-            }
-            // No reply
-        }
-        17 => {
-            // DestroyFence
-            if data.len() >= 4 {
-                let fence = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: DestroyFence fence=0x{:x}", fence);
-            }
-            // No reply
-        }
-        18 => {
-            // QueryFence
-            if data.len() >= 4 {
-                let fence = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                log::debug!("SYNC: QueryFence fence=0x{:x}", fence);
-                let reply = encode_sync_query_fence_reply(sequence);
-                stream.write_all(&reply)?;
-            }
-        }
-        19 => {
-            // AwaitFence
-            log::debug!("SYNC: AwaitFence (parsed, no wait)");
-            // No reply - would block until fences triggered, we just return immediately
-        }
-        _ => {
-            log::debug!("SYNC: Unhandled minor opcode {}", minor_opcode);
-            let e = wire::error(
-                wire::err::BAD_REQUEST,
-                sequence,
-                0,
-                minor_opcode as u16,
-                SYNC_MAJOR,
             );
             stream.write_all(&e)?;
         }
@@ -1074,102 +891,6 @@ fn encode_big_requests_enable_reply(sequence: u16) -> Vec<u8> {
     buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
                                                     // Maximum request length in 4-byte units (4MB)
     buffer[8..12].copy_from_slice(&write_u32_le(0x100000));
-    buffer
-}
-
-fn encode_sync_initialize_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8] = 3; // major version
-    buffer[9] = 1; // minor version
-    buffer
-}
-
-/// Encode SYNC ListSystemCounters reply
-/// Returns a single system counter "SERVERTIME" for basic compatibility
-fn encode_sync_list_system_counters_reply(sequence: u16) -> Vec<u8> {
-    // System counter info: COUNTER (4) + resolution_hi (4) + resolution_lo (4) + name_len (2) + pad + name
-    let counter_name = b"SERVERTIME";
-    let name_len = counter_name.len() as u16;
-    let name_padded = (name_len as usize).div_ceil(4) * 4;
-
-    // One system counter: 4 + 4 + 4 + 2 + 2 + name_padded = 16 + name_padded
-    let counter_size = 16 + name_padded;
-    let reply_length = counter_size / 4;
-
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(reply_length as u32));
-    buffer[8..12].copy_from_slice(&write_u32_le(1)); // num_counters
-
-    // System counter entry
-    buffer.extend(write_u32_le(0x100)); // COUNTER ID
-    buffer.extend(write_u32_le(0)); // resolution_hi
-    buffer.extend(write_u32_le(1000)); // resolution_lo (1ms)
-    buffer.extend(write_u16_le(name_len));
-    buffer.extend([0u8; 2]); // pad
-    buffer.extend_from_slice(counter_name);
-    while !buffer.len().is_multiple_of(4) {
-        buffer.push(0);
-    }
-
-    buffer
-}
-
-/// Encode SYNC QueryCounter reply
-/// Returns a zero counter value
-fn encode_sync_query_counter_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(0)); // counter_value_hi
-    buffer[12..16].copy_from_slice(&write_u32_le(0)); // counter_value_lo
-    buffer
-}
-
-/// Encode SYNC QueryAlarm reply
-/// Returns default alarm state
-fn encode_sync_query_alarm_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32 + 8]; // Base + extra
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(2)); // length (8 extra bytes)
-                                                    // trigger counter, value_type, value, test_type
-    buffer[8..12].copy_from_slice(&write_u32_le(0)); // counter (None)
-    buffer[12..16].copy_from_slice(&write_u32_le(0)); // value_type (Absolute)
-    buffer[16..20].copy_from_slice(&write_u32_le(0)); // value_hi
-    buffer[20..24].copy_from_slice(&write_u32_le(0)); // value_lo
-    buffer[24..28].copy_from_slice(&write_u32_le(0)); // test_type (PositiveTransition)
-    buffer[28..32].copy_from_slice(&write_u32_le(0)); // delta_hi
-                                                      // delta_lo, events, state in extra data
-    buffer[32..36].copy_from_slice(&write_u32_le(0)); // delta_lo
-    buffer[36] = 1; // events (true)
-    buffer[37] = 1; // state (Active)
-    buffer[38..40].copy_from_slice(&write_u16_le(0)); // pad
-    buffer
-}
-
-/// Encode SYNC GetPriority reply
-fn encode_sync_get_priority_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8..12].copy_from_slice(&write_u32_le(0)); // priority (0 = normal)
-    buffer
-}
-
-/// Encode SYNC QueryFence reply
-fn encode_sync_query_fence_reply(sequence: u16) -> Vec<u8> {
-    let mut buffer = vec![0u8; 32];
-    buffer[0] = 1; // Reply
-    buffer[2..4].copy_from_slice(&write_u16_le(sequence));
-    buffer[4..8].copy_from_slice(&write_u32_le(0)); // length
-    buffer[8] = 1; // triggered (true - fence is always triggered)
     buffer
 }
 
@@ -2772,6 +2493,210 @@ mod tests {
             &format!("shape {} Bounding None", n200)
         );
         assert_eq!(at(70, 5), 0x200);
+    }
+
+    fn i64_le(v: i64) -> Vec<u8> {
+        le(&[&((v >> 32) as i32).to_le_bytes(), &(v as u32).to_le_bytes()])
+    }
+
+    fn r64(d: &[u8], off: usize) -> i64 {
+        ((r32(d, off) as i32 as i64) << 32) | r32(d, off + 4) as i64
+    }
+
+    /// SYNC Await condition: counter, Absolute, value, test type, threshold
+    fn wait_cond(counter: u32, value: i64, test: u32, threshold: i64) -> Vec<u8> {
+        le(&[
+            &counter.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &i64_le(value),
+            &test.to_le_bytes(),
+            &i64_le(threshold),
+        ])
+    }
+
+    fn blocked(s: &Srv, client: u32) -> bool {
+        s.lock().unwrap().client_blocked(client)
+    }
+
+    #[test]
+    fn sync_counters_and_await() {
+        let s = server();
+        let c = 0x40_0001u32;
+        let counter = |v: i64| le(&[&c.to_le_bytes(), &i64_le(v)]);
+        assert!(req(&s, SYNC_MAJOR, 2, 1, &counter(0)).is_empty());
+        // Same id again: BadIDChoice
+        assert_eq!(req(&s, SYNC_MAJOR, 2, 1, &counter(0))[1], 14);
+        let q = req(&s, SYNC_MAJOR, 5, 1, &c.to_le_bytes());
+        assert_eq!(r64(&q, 8), 0);
+
+        // Client 2 waits for counter >= 5 (PositiveComparison)
+        assert!(req(&s, SYNC_MAJOR, 7, 2, &wait_cond(c, 5, 2, 0)).is_empty());
+        assert!(blocked(&s, 2));
+        assert!(req(&s, SYNC_MAJOR, 3, 1, &counter(3)).is_empty());
+        assert!(blocked(&s, 2));
+        assert!(events_for(&s, 2).is_empty());
+        // ChangeCounter by 2 reaches 5: client 2 is released
+        assert!(req(&s, SYNC_MAJOR, 4, 1, &counter(2)).is_empty());
+        assert!(!blocked(&s, 2));
+        let ev = events_for(&s, 2);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0][0], sync::SYNC_EVENT_BASE);
+        assert_eq!(r32(&ev[0], 4), c);
+        assert_eq!((r64(&ev[0], 8), r64(&ev[0], 16)), (5, 5));
+        assert_eq!((r16(&ev[0], 28), ev[0][30]), (0, 0));
+
+        // Already true: no blocking; threshold 1 suppresses the event
+        assert!(req(&s, SYNC_MAJOR, 7, 2, &wait_cond(c, 5, 2, 1)).is_empty());
+        assert!(!blocked(&s, 2));
+        assert!(events_for(&s, 2).is_empty());
+
+        // Transitions need a change; destroying the counter releases
+        assert!(req(&s, SYNC_MAJOR, 7, 2, &wait_cond(c, 5, 0, 0)).is_empty());
+        assert!(blocked(&s, 2));
+        assert!(req(&s, SYNC_MAJOR, 6, 1, &c.to_le_bytes()).is_empty());
+        assert!(!blocked(&s, 2));
+        let ev = events_for(&s, 2);
+        assert_eq!((ev.len(), ev[0][30]), (1, 1));
+        assert_eq!(req(&s, SYNC_MAJOR, 5, 1, &c.to_le_bytes())[1], 129);
+
+        // A client waiting on a counter owned by a client that disconnects
+        assert!(req(&s, SYNC_MAJOR, 2, 1, &counter(0)).is_empty());
+        assert!(req(&s, SYNC_MAJOR, 7, 2, &wait_cond(c, 1, 2, 0)).is_empty());
+        assert!(blocked(&s, 2));
+        s.lock().unwrap().disconnect_client(1);
+        assert!(!blocked(&s, 2));
+        assert_eq!(events_for(&s, 2)[0][30], 1);
+    }
+
+    #[test]
+    fn sync_system_counters() {
+        let s = server();
+        let list = req(&s, SYNC_MAJOR, 1, 1, &[]);
+        assert_eq!(r32(&list, 8), 2);
+        assert_eq!(r32(&list, 32), sync::SERVERTIME);
+        assert_eq!(r16(&list, 44), 10);
+        assert_eq!(&list[46..56], b"SERVERTIME");
+        // 14 + 10 bytes, padded to 24
+        assert_eq!(r32(&list, 56), sync::IDLETIME);
+        assert_eq!(&list[70..78], b"IDLETIME");
+        assert_eq!(list.len(), 32 + 24 + 24);
+        let st = sync::SERVERTIME.to_le_bytes();
+        // System counters cannot be set or destroyed
+        let set = le(&[&st, &i64_le(0)]);
+        assert_eq!(req(&s, SYNC_MAJOR, 3, 1, &set)[1], 10);
+        assert_eq!(req(&s, SYNC_MAJOR, 6, 1, &st)[1], 10);
+        // SERVERTIME advances; an Await on it is released by the clock
+        let t0 = r64(&req(&s, SYNC_MAJOR, 5, 1, &st), 8);
+        let cond = wait_cond(sync::SERVERTIME, t0 + 20, 2, 0);
+        assert!(req(&s, SYNC_MAJOR, 7, 2, &cond).is_empty());
+        assert!(blocked(&s, 2));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        s.lock().unwrap().poll_and_queue_events();
+        assert!(!blocked(&s, 2));
+        let t1 = r64(&req(&s, SYNC_MAJOR, 5, 1, &st), 8);
+        assert!(t1 >= t0 + 20);
+        // IDLETIME restarts on input
+        let it = sync::IDLETIME.to_le_bytes();
+        assert!(r64(&req(&s, SYNC_MAJOR, 5, 1, &it), 8) >= 20);
+        let root = s.lock().unwrap().root_window();
+        s.lock().unwrap().handle_pointer_input(
+            root,
+            DeviceInput {
+                code: 6,
+                detail: 0,
+                time: 1,
+                root_x: 1,
+                root_y: 1,
+                state: 0,
+            },
+        );
+        assert!(r64(&req(&s, SYNC_MAJOR, 5, 1, &it), 8) < 20);
+    }
+
+    #[test]
+    fn sync_alarms() {
+        let s = server();
+        let c = 0x40_0001u32;
+        let a = 0x40_0002u32;
+        let counter = |v: i64| le(&[&c.to_le_bytes(), &i64_le(v)]);
+        req(&s, SYNC_MAJOR, 2, 1, &counter(0));
+        // Alarm: counter, value 10, PositiveComparison, delta 5 (events default on)
+        let mask = 1u32 | 4 | 8 | 16;
+        let body = le(&[
+            &a.to_le_bytes(),
+            &mask.to_le_bytes(),
+            &c.to_le_bytes(),
+            &i64_le(10),
+            &2u32.to_le_bytes(),
+            &i64_le(5),
+        ]);
+        assert!(req(&s, SYNC_MAJOR, 8, 1, &body).is_empty());
+        assert!(events(&s).is_empty());
+        req(&s, SYNC_MAJOR, 3, 1, &counter(12));
+        let ev = events(&s);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0][0], sync::SYNC_EVENT_BASE + 1);
+        assert_eq!(r32(&ev[0], 4), a);
+        assert_eq!((r64(&ev[0], 8), r64(&ev[0], 16)), (12, 10));
+        assert_eq!(ev[0][28], 0); // Active
+                                  // The test value moved past the counter: 15
+        let q = req(&s, SYNC_MAJOR, 10, 1, &a.to_le_bytes());
+        assert_eq!(r32(&q, 8), c);
+        assert_eq!(r64(&q, 28), 5);
+        req(&s, SYNC_MAJOR, 3, 1, &counter(14));
+        assert!(events(&s).is_empty());
+        req(&s, SYNC_MAJOR, 3, 1, &counter(21));
+        let ev = events(&s);
+        assert_eq!(r64(&ev[0], 16), 15);
+        req(&s, SYNC_MAJOR, 3, 1, &counter(24));
+        assert!(events(&s).is_empty()); // next test value is 25
+
+        // Delta with the wrong sign: BadMatch
+        let bad = le(&[&a.to_le_bytes(), &16u32.to_le_bytes(), &i64_le(-1)]);
+        assert_eq!(req(&s, SYNC_MAJOR, 9, 1, &bad)[1], 8);
+        // Delta 0 with a comparison: Inactive after firing once
+        let zero = le(&[&a.to_le_bytes(), &16u32.to_le_bytes(), &i64_le(0)]);
+        assert!(req(&s, SYNC_MAJOR, 9, 1, &zero).is_empty());
+        req(&s, SYNC_MAJOR, 3, 1, &counter(30));
+        let ev = events(&s);
+        assert_eq!((ev.len(), ev[0][28]), (1, 1));
+        req(&s, SYNC_MAJOR, 3, 1, &counter(40));
+        assert!(events(&s).is_empty());
+        // Client 2 selects events, then the alarm is destroyed
+        let sel = le(&[&a.to_le_bytes(), &32u32.to_le_bytes(), &1u32.to_le_bytes()]);
+        req(&s, SYNC_MAJOR, 9, 2, &sel);
+        events(&s);
+        events_for(&s, 2);
+        assert!(req(&s, SYNC_MAJOR, 11, 1, &a.to_le_bytes()).is_empty());
+        assert_eq!(events_for(&s, 2)[0][28], 2); // Destroyed
+        assert_eq!(req(&s, SYNC_MAJOR, 10, 1, &a.to_le_bytes())[1], 130);
+    }
+
+    #[test]
+    fn sync_fences() {
+        let s = server();
+        window(&s, 0x200, ROOT, 0, 0, 10, 10, 0);
+        let f = 0x40_0003u32;
+        let body = le(&[&0x200u32.to_le_bytes(), &f.to_le_bytes(), &[0, 0, 0, 0]]);
+        assert!(req(&s, SYNC_MAJOR, 14, 1, &body).is_empty());
+        assert_eq!(req(&s, SYNC_MAJOR, 18, 1, &f.to_le_bytes())[8], 0);
+        // ResetFence of an untriggered fence: BadMatch
+        assert_eq!(req(&s, SYNC_MAJOR, 16, 1, &f.to_le_bytes())[1], 8);
+        assert!(req(&s, SYNC_MAJOR, 19, 2, &f.to_le_bytes()).is_empty());
+        assert!(blocked(&s, 2));
+        assert!(req(&s, SYNC_MAJOR, 15, 1, &f.to_le_bytes()).is_empty());
+        assert!(!blocked(&s, 2));
+        assert_eq!(req(&s, SYNC_MAJOR, 18, 1, &f.to_le_bytes())[8], 1);
+        // Triggered: AwaitFence returns at once
+        assert!(req(&s, SYNC_MAJOR, 19, 2, &f.to_le_bytes()).is_empty());
+        assert!(!blocked(&s, 2));
+        assert!(req(&s, SYNC_MAJOR, 16, 1, &f.to_le_bytes()).is_empty());
+        assert!(req(&s, SYNC_MAJOR, 19, 2, &f.to_le_bytes()).is_empty());
+        assert!(blocked(&s, 2));
+        // Destroying the fence releases the waiter; it is then unknown
+        assert!(req(&s, SYNC_MAJOR, 17, 1, &f.to_le_bytes()).is_empty());
+        assert!(!blocked(&s, 2));
+        assert_eq!(req(&s, SYNC_MAJOR, 18, 1, &f.to_le_bytes())[1], 131);
     }
 
     /// (major, extension) of every extension validated by the dispatcher
