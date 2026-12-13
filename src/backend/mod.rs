@@ -36,6 +36,9 @@ pub mod xlfd;
 // X11 PutImage data decoding for backends with 32-bit native images
 pub mod ximage;
 
+// Clip regions of child windows drawn into their top-level's buffer
+pub mod region;
+
 #[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
 pub mod wayland;
 

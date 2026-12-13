@@ -4,9 +4,11 @@
 //! around native Cocoa and Core Graphics APIs. The Swift code handles all
 //! Cocoa interactions and exposes a C API that Rust calls via FFI.
 
+use super::region::{self, Area, ClipNode, ClipTree, Rect};
 use super::xlfd::{parse_font_name, FontRequest, FontTable};
 use super::*;
 use crate::protocol::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
@@ -313,6 +315,8 @@ struct PixmapData {
     swift_id: i32,
     /// X11 depth the pixmap was created with (1 = bitmap)
     depth: u8,
+    width: u16,
+    height: u16,
 }
 
 /// A drawable resolved to its Swift buffer
@@ -492,8 +496,42 @@ struct WindowData {
     /// the shared buffer around the window (top-levels use the NSWindow frame)
     border_width: u16,
     border_pixel: u32,
+    /// Copy of the border pixmap tiling the border (backend pixmap handle,
+    /// owned by the window); replaces the pixel
+    border_tile: Option<usize>,
+    /// Background pixel (None: not set)
+    background: Option<u32>,
+    /// InputOnly windows neither draw nor obscure their siblings
+    input_only: bool,
+    /// Stacking position among siblings (higher = above)
+    stack: i64,
     /// Whether the window is mapped
     mapped: bool,
+}
+
+/// The child windows sharing a top-level buffer, as a clip tree
+impl ClipTree for HashMap<usize, WindowData> {
+    fn clip_node(&self, id: usize) -> Option<ClipNode> {
+        let d = self.get(&id)?;
+        Some(ClipNode {
+            parent: d.parent_backend_id,
+            x: d.x as i32,
+            y: d.y as i32,
+            width: d.width as i32,
+            height: d.height as i32,
+            border_width: d.border_width as i32,
+            mapped: d.mapped,
+            input_only: d.input_only,
+            stack: d.stack,
+        })
+    }
+
+    fn clip_children(&self, id: usize) -> Vec<usize> {
+        self.iter()
+            .filter(|(_, d)| d.parent_backend_id == Some(id))
+            .map(|(&k, _)| k)
+            .collect()
+    }
 }
 
 pub struct MacOSBackend {
@@ -537,6 +575,13 @@ pub struct MacOSBackend {
 
     /// Pointer hidden via set_cursor_visible(false)
     cursor_hidden: bool,
+
+    /// Stacking counter for child windows (raise: +, lower: -)
+    stack_seq: i64,
+
+    /// Clip regions of windows (see backend::region), cleared whenever the
+    /// window tree changes
+    clip_cache: RefCell<HashMap<(usize, u8), Vec<Rect>>>,
 }
 
 impl MacOSBackend {
@@ -558,6 +603,8 @@ impl MacOSBackend {
             clipboard: clipboard::MacClipboard::default(),
             debug: false,
             cursor_hidden: false,
+            stack_seq: 0,
+            clip_cache: RefCell::new(HashMap::new()),
         }
     }
 
@@ -646,7 +693,56 @@ impl MacOSBackend {
         }
     }
 
-    /// Paint the X11 border of a mapped child window into its parent
+    /// The window tree changed: drop the cached clip regions
+    fn invalidate_clip(&self) {
+        self.clip_cache.borrow_mut().clear();
+    }
+
+    /// Visible region of a window in its top-level buffer (cached)
+    fn region(&self, id: usize, what: Area) -> Vec<Rect> {
+        let key = (id, what as u8);
+        if let Some(r) = self.clip_cache.borrow().get(&key) {
+            return r.clone();
+        }
+        let r = region::visible_region(&self.windows, id, what);
+        self.clip_cache.borrow_mut().insert(key, r.clone());
+        r
+    }
+
+    /// Window clip for drawing into `drawable` with `gc` (None = no
+    /// clipping needed: a pixmap, or a top-level without mapped children)
+    fn drawable_clip(&self, drawable: BackendDrawable, gc: &BackendGC) -> Option<Vec<Rect>> {
+        let BackendDrawable::Window(w) = drawable else {
+            return None;
+        };
+        let data = self.windows.get(&w.0)?;
+        let what = if gc.subwindow_mode == 1 {
+            Area::IncludeInferiors
+        } else {
+            Area::ClipByChildren
+        };
+        let region = self.region(w.0, what);
+        let whole = [Rect::new(0, 0, data.width as i32, data.height as i32)];
+        if data.parent_backend_id.is_none() && region == whole {
+            return None;
+        }
+        Some(region)
+    }
+
+    /// Next stacking position: on top of (or, with `below`, under) every
+    /// sibling
+    fn next_stack(&mut self, below: bool) -> i64 {
+        self.stack_seq += 1;
+        if below {
+            -self.stack_seq
+        } else {
+            self.stack_seq
+        }
+    }
+
+    /// Paint the X11 border of a mapped child window into its parent,
+    /// clipped to the visible part of the border; tiled when the border
+    /// comes from a border pixmap
     fn draw_border(&mut self, id: usize) -> BackendResult<()> {
         let Some(data) = self.windows.get(&id) else {
             return Ok(());
@@ -657,41 +753,235 @@ impl MacOSBackend {
         if !data.mapped || data.border_width == 0 {
             return Ok(());
         }
+        let region = self.region(id, Area::Border);
+        if region.is_empty() {
+            return Ok(());
+        }
         let bw = data.border_width;
-        let (x, y) = (data.x, data.y);
-        let ow = data.width.saturating_add(2 * bw);
-        let gc = BackendGC {
+        let mut gc = BackendGC {
             foreground: data.border_pixel,
             ..Default::default()
         };
-        let inner_y = y.saturating_add(bw as i16);
-        let rects = [
-            Rectangle {
-                x,
-                y,
-                width: ow,
-                height: bw,
-            },
-            Rectangle {
-                x,
-                y: inner_y.saturating_add(data.height as i16),
-                width: ow,
-                height: bw,
-            },
-            Rectangle {
-                x,
-                y: inner_y,
-                width: bw,
-                height: data.height,
-            },
-            Rectangle {
-                x: x.saturating_add((bw + data.width) as i16),
-                y: inner_y,
-                width: bw,
-                height: data.height,
-            },
-        ];
-        self.fill_rectangles(BackendDrawable::Window(BackendWindow(parent)), &gc, &rects)
+        if let Some(tile) = data.border_tile {
+            // The tile origin is the window's interior origin
+            gc.fill_style = FillStyle::Tiled;
+            gc.tile = Some(tile);
+            gc.ts_x_origin = data.x.saturating_add(bw as i16);
+            gc.ts_y_origin = data.y.saturating_add(bw as i16);
+        }
+        let outer = (
+            data.x as i32,
+            data.y as i32,
+            data.width as i32 + 2 * bw as i32,
+            data.height as i32 + 2 * bw as i32,
+        );
+        let t = self.set_gc_clipped(
+            BackendDrawable::Window(BackendWindow(parent)),
+            &gc,
+            Some(region),
+        )?;
+        unsafe {
+            macos_backend_fill_rectangle(
+                self.handle,
+                t.is_window,
+                t.id,
+                outer.0 + t.x_off,
+                outer.1 + t.y_off,
+                outer.2,
+                outer.3,
+            );
+        }
+        Ok(())
+    }
+
+    /// Fill `rect` (window coordinates) of a window with its background
+    /// (white when it has none), clipped like any drawing (ClipByChildren)
+    fn paint_background(&mut self, id: usize, rect: Rect) -> BackendResult<()> {
+        let Some(data) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        if data.input_only || rect.is_empty() {
+            return Ok(());
+        }
+        let gc = BackendGC {
+            foreground: data.background.unwrap_or(0x00ff_ffff) & 0x00ff_ffff,
+            ..Default::default()
+        };
+        let t = self.set_gc(BackendDrawable::Window(BackendWindow(id)), &gc)?;
+        unsafe {
+            macos_backend_fill_rectangle(
+                self.handle,
+                t.is_window,
+                t.id,
+                rect.x + t.x_off,
+                rect.y + t.y_off,
+                rect.w,
+                rect.h,
+            );
+        }
+        Ok(())
+    }
+
+    /// Repaint `rect` (interior coordinates of window `id`) after the
+    /// windows covering it changed: the window's background, then the
+    /// borders and backgrounds of its mapped children overlapping it, each
+    /// of which gets an Expose for the overlap (and `id` too if
+    /// `expose_self`). Contents of a shared buffer cannot be recovered, so
+    /// the clients redraw them.
+    fn repaint_area(&mut self, id: usize, rect: Rect, expose_self: bool) -> BackendResult<()> {
+        let Some(data) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        let interior = Rect::new(0, 0, data.width as i32, data.height as i32);
+        let Some(rect) = rect.intersect(&interior) else {
+            return Ok(());
+        };
+        self.paint_background(id, rect)?;
+        if expose_self {
+            self.event_queue.push(BackendEvent::Expose {
+                window: BackendWindow(id),
+                x: rect.x as u16,
+                y: rect.y as u16,
+                width: rect.w as u16,
+                height: rect.h as u16,
+            });
+        }
+        let children: Vec<(usize, Rect, i32)> = self
+            .windows
+            .iter()
+            .filter(|(_, d)| d.parent_backend_id == Some(id) && d.mapped && !d.input_only)
+            .map(|(&c, d)| {
+                let bw = d.border_width as i32;
+                let outer = Rect::new(
+                    d.x as i32,
+                    d.y as i32,
+                    d.width as i32 + 2 * bw,
+                    d.height as i32 + 2 * bw,
+                );
+                (c, outer, bw)
+            })
+            .collect();
+        for (child, outer, bw) in children {
+            let Some(overlap) = outer.intersect(&rect) else {
+                continue;
+            };
+            self.draw_border(child)?;
+            let inner = overlap.translate(-(outer.x + bw), -(outer.y + bw));
+            self.repaint_area(child, inner, true)?;
+        }
+        Ok(())
+    }
+
+    /// Paint a window that became viewable: background (if it has one),
+    /// border, and the same for its mapped descendants
+    fn paint_mapped_subtree(&mut self, id: usize) -> BackendResult<()> {
+        let Some(data) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        if data.parent_backend_id.is_none() {
+            return Ok(());
+        }
+        if data.background.is_some() {
+            let rect = Rect::new(0, 0, data.width as i32, data.height as i32);
+            self.paint_background(id, rect)?;
+        }
+        self.draw_border(id)?;
+        let children: Vec<usize> = self
+            .windows
+            .iter()
+            .filter(|(_, d)| d.parent_backend_id == Some(id) && d.mapped)
+            .map(|(&c, _)| c)
+            .collect();
+        for child in children {
+            self.paint_mapped_subtree(child)?;
+        }
+        Ok(())
+    }
+
+    /// Outer rectangle of a child window in its parent's interior
+    /// coordinates, with the parent, if the window is a mapped child
+    fn mapped_child_outer(&self, id: usize) -> Option<(usize, Rect)> {
+        let d = self.windows.get(&id)?;
+        let parent = d.parent_backend_id?;
+        if !d.mapped {
+            return None;
+        }
+        let bw = d.border_width as i32;
+        Some((
+            parent,
+            Rect::new(
+                d.x as i32,
+                d.y as i32,
+                d.width as i32 + 2 * bw,
+                d.height as i32 + 2 * bw,
+            ),
+        ))
+    }
+
+    /// Raise (or lower, with `below`) a window among its siblings
+    fn restack_window(&mut self, window: BackendWindow, below: bool) -> BackendResult<()> {
+        let Some(data) = self.windows.get(&window.0) else {
+            return Ok(());
+        };
+        if data.parent_backend_id.is_none() {
+            unsafe {
+                if below {
+                    macos_backend_lower_window(self.handle, data.swift_id);
+                } else {
+                    macos_backend_raise_window(self.handle, data.swift_id);
+                }
+            }
+            return Ok(());
+        }
+        let stack = self.next_stack(below);
+        if let Some(data) = self.windows.get_mut(&window.0) {
+            data.stack = stack;
+        }
+        self.invalidate_clip();
+        // The window and its overlapping siblings trade areas
+        if let Some((parent, outer)) = self.mapped_child_outer(window.0) {
+            self.repaint_area(parent, outer, false)?;
+        }
+        Ok(())
+    }
+
+    /// Copy a pixmap into a new pixmap owned by the backend (border tiles)
+    fn copy_pixmap(&mut self, pixmap: usize) -> BackendResult<usize> {
+        let (width, height) = self
+            .pixmaps
+            .get(&pixmap)
+            .map(|p| (p.width, p.height))
+            .ok_or("Pixmap not found")?;
+        let copy = self.create_pixmap(width, height, 24)?;
+        let result = self.copy_area(
+            BackendDrawable::Pixmap(pixmap),
+            BackendDrawable::Pixmap(copy),
+            &BackendGC::default(),
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+        );
+        if let Err(e) = result {
+            let _ = self.free_pixmap(copy);
+            return Err(e);
+        }
+        Ok(copy)
+    }
+
+    /// Replace the border tile of a window (None = pixel border) and
+    /// repaint the border
+    fn replace_border_tile(&mut self, id: usize, tile: Option<usize>) -> BackendResult<()> {
+        let old = match self.windows.get_mut(&id) {
+            Some(data) => std::mem::replace(&mut data.border_tile, tile),
+            None => tile,
+        };
+        if let Some(old) = old {
+            self.free_pixmap(old)?;
+        }
+        self.draw_border(id)
     }
 
     /// Whether a drawable is a depth-1 pixmap (bitmap)
@@ -709,24 +999,48 @@ impl MacOSBackend {
             .map_or(0, |d| d.swift_id)
     }
 
-    /// Resolve a drawable and send the GC for the next drawing call
+    /// Resolve a drawable and send the GC for the next drawing call,
+    /// clipped to the drawable's visible region when it is a window
     fn set_gc(&self, drawable: BackendDrawable, gc: &BackendGC) -> BackendResult<Target> {
+        self.set_gc_clipped(drawable, gc, self.drawable_clip(drawable, gc))
+    }
+
+    /// Like `set_gc` with an explicit window clip (buffer coordinates,
+    /// None = unclipped), intersected with the GC clip rectangles
+    fn set_gc_clipped(
+        &self,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        window_clip: Option<Vec<Rect>>,
+    ) -> BackendResult<Target> {
         let t = self.target(drawable)?;
-        let values = pack_gc(gc, self.is_depth1(drawable), t.x_off, t.y_off, |p| {
+        let mut values = pack_gc(gc, self.is_depth1(drawable), t.x_off, t.y_off, |p| {
             self.swift_pixmap(p)
         });
-        let rects: Vec<i32> = gc
-            .clip_rectangles_absolute()
+        let gc_rects: Option<Vec<Rect>> = gc.clip_rectangles_absolute().map(|rects| {
+            rects
+                .iter()
+                .map(|r| {
+                    Rect::new(
+                        r.x as i32 + t.x_off,
+                        r.y as i32 + t.y_off,
+                        r.width as i32,
+                        r.height as i32,
+                    )
+                })
+                .collect()
+        });
+        let clip = match (gc_rects, window_clip) {
+            (None, None) => None,
+            (Some(g), None) => Some(g),
+            (None, Some(w)) => Some(w),
+            (Some(g), Some(w)) => Some(region::intersect_regions(&g, &w)),
+        };
+        values[18] = clip.is_some() as i32;
+        let rects: Vec<i32> = clip
             .unwrap_or_default()
             .iter()
-            .flat_map(|r| {
-                [
-                    r.x as i32 + t.x_off,
-                    r.y as i32 + t.y_off,
-                    r.width as i32,
-                    r.height as i32,
-                ]
-            })
+            .flat_map(|r| [r.x, r.y, r.w, r.h])
             .collect();
         let dashes = gc.dash_pattern();
         let result = unsafe {
@@ -863,6 +1177,7 @@ impl Backend for MacOSBackend {
 
             let id = self.next_resource_id;
             self.next_resource_id += 1;
+            let stack = self.next_stack(false);
 
             self.windows.insert(
                 id,
@@ -876,9 +1191,14 @@ impl Backend for MacOSBackend {
                     parent_backend_id: Some(parent_backend.0),
                     border_width: params.border_width,
                     border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
+                    border_tile: None,
+                    background: params.background_pixel,
+                    input_only: params.class == WindowClass::InputOnly,
+                    stack,
                     mapped: false,
                 },
             );
+            self.invalidate_clip();
 
             log::debug!(
                 "Created child window {} (parent: {}, offset: ({}, {}))",
@@ -920,24 +1240,38 @@ impl Backend for MacOSBackend {
                     parent_backend_id: None, // Top-level window
                     border_width: params.border_width,
                     border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
+                    border_tile: None,
+                    background: params.background_pixel,
+                    input_only: params.class == WindowClass::InputOnly,
+                    stack: 0,
                     mapped: false,
                 },
             );
+            self.invalidate_clip();
 
             Ok(BackendWindow(id))
         }
     }
 
     fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
-        unsafe {
-            if let Some(data) = self.windows.remove(&window.0) {
-                // Only destroy the NSWindow for top-level windows
-                if data.parent_backend_id.is_none() {
+        let uncovered = self.mapped_child_outer(window.0);
+        if let Some(data) = self.windows.remove(&window.0) {
+            self.invalidate_clip();
+            // Only destroy the NSWindow for top-level windows
+            if data.parent_backend_id.is_none() {
+                unsafe {
                     macos_backend_destroy_window(self.handle, data.swift_id);
                 }
             }
-            Ok(())
+            if let Some(tile) = data.border_tile {
+                self.free_pixmap(tile)?;
+            }
         }
+        // A destroyed child must not stay visible in the shared buffer
+        if let Some((parent, outer)) = uncovered {
+            self.repaint_area(parent, outer, false)?;
+        }
+        Ok(())
     }
 
     fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
@@ -952,10 +1286,14 @@ impl Backend for MacOSBackend {
                 self.event_queue.push(BackendEvent::MapNotify { window });
             }
         }
-        self.draw_border(window.0)
+        self.invalidate_clip();
+        // A child becoming viewable gets its background and border painted
+        // (the server sends the Expose events)
+        self.paint_mapped_subtree(window.0)
     }
 
     fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        let uncovered = self.mapped_child_outer(window.0);
         unsafe {
             if let Some(data) = self.windows.get_mut(&window.0) {
                 data.mapped = false;
@@ -966,8 +1304,14 @@ impl Backend for MacOSBackend {
                 // Generate UnmapNotify event for all windows
                 self.event_queue.push(BackendEvent::UnmapNotify { window });
             }
-            Ok(())
         }
+        self.invalidate_clip();
+        // The child's pixels live in the parent's buffer: repaint the area
+        // it covered (the server exposes the parent)
+        if let Some((parent, outer)) = uncovered {
+            self.repaint_area(parent, outer, false)?;
+        }
+        Ok(())
     }
 
     fn configure_window(
@@ -975,6 +1319,7 @@ impl Backend for MacOSBackend {
         window: BackendWindow,
         config: WindowConfig,
     ) -> BackendResult<()> {
+        let old_outer = self.mapped_child_outer(window.0);
         unsafe {
             if let Some(data) = self.windows.get_mut(&window.0) {
                 let x = config.x.unwrap_or(data.x);
@@ -1016,7 +1361,7 @@ impl Backend for MacOSBackend {
 
                 // Generate Expose event for the entire window to trigger redraw
                 // This is especially important when size changed and buffer was recreated
-                if size_changed {
+                if size_changed && data.parent_backend_id.is_none() {
                     self.event_queue.push(BackendEvent::Expose {
                         window,
                         x: 0,
@@ -1027,31 +1372,28 @@ impl Backend for MacOSBackend {
                 }
             }
         }
+        self.invalidate_clip();
+        // A mapped child moved or resized inside the shared buffer: repaint
+        // the parent area it left and the area it covers now (the child's
+        // contents do not move with it, so it is exposed)
+        if let Some((parent, old)) = old_outer {
+            let new = self.mapped_child_outer(window.0).map(|(_, r)| r);
+            if new != Some(old) {
+                self.repaint_area(parent, old, true)?;
+                if let Some(new) = new {
+                    self.repaint_area(parent, new, false)?;
+                }
+            }
+        }
         self.draw_border(window.0)
     }
 
     fn raise_window(&mut self, window: BackendWindow) -> BackendResult<()> {
-        unsafe {
-            if let Some(data) = self.windows.get(&window.0) {
-                // Only raise top-level windows
-                if data.parent_backend_id.is_none() {
-                    macos_backend_raise_window(self.handle, data.swift_id);
-                }
-            }
-            Ok(())
-        }
+        self.restack_window(window, false)
     }
 
     fn lower_window(&mut self, window: BackendWindow) -> BackendResult<()> {
-        unsafe {
-            if let Some(data) = self.windows.get(&window.0) {
-                // Only lower top-level windows
-                if data.parent_backend_id.is_none() {
-                    macos_backend_lower_window(self.handle, data.swift_id);
-                }
-            }
-            Ok(())
-        }
+        self.restack_window(window, true)
     }
 
     fn set_window_title(&mut self, window: BackendWindow, title: &str) -> BackendResult<()> {
@@ -1075,18 +1417,19 @@ impl Backend for MacOSBackend {
         width: u16,
         height: u16,
     ) -> BackendResult<()> {
-        let t = self.target(BackendDrawable::Window(window))?;
-        unsafe {
-            macos_backend_clear_area(
-                self.handle,
-                t.id,
-                x as i32 + t.x_off,
-                y as i32 + t.y_off,
-                width as i32,
-                height as i32,
-            );
-        }
-        Ok(())
+        // Background fill clipped to the window (not its children)
+        let data = self.windows.get(&window.0).ok_or("Window not found")?;
+        let w = if width == 0 {
+            data.width as i32 - x as i32
+        } else {
+            width as i32
+        };
+        let h = if height == 0 {
+            data.height as i32 - y as i32
+        } else {
+            height as i32
+        };
+        self.paint_background(window.0, Rect::new(x as i32, y as i32, w, h))
     }
 
     fn draw_rectangle(
@@ -1335,7 +1678,15 @@ impl Backend for MacOSBackend {
 
         let id = self.next_resource_id;
         self.next_resource_id += 1;
-        self.pixmaps.insert(id, PixmapData { swift_id, depth });
+        self.pixmaps.insert(
+            id,
+            PixmapData {
+                swift_id,
+                depth,
+                width,
+                height,
+            },
+        );
         Ok(id)
     }
 
@@ -1613,6 +1964,7 @@ impl Backend for MacOSBackend {
         y: i16,
     ) -> BackendResult<()> {
         let id = window.0;
+        let uncovered = self.mapped_child_outer(id);
         let data = self.windows.get(&id).ok_or("Window not found")?;
         let was_toplevel = data.parent_backend_id.is_none();
         let (old_swift, width, height, mapped, cursor_id) = (
@@ -1642,10 +1994,12 @@ impl Backend for MacOSBackend {
                         macos_backend_destroy_window(self.handle, old_swift);
                     }
                 }
+                let stack = self.next_stack(false);
                 let data = self.windows.get_mut(&id).unwrap();
                 data.parent_backend_id = Some(p.0);
                 data.x = x;
                 data.y = y;
+                data.stack = stack;
                 self.retarget_subtree(id, parent_swift);
             }
             None if was_toplevel => {
@@ -1692,6 +2046,11 @@ impl Backend for MacOSBackend {
                 }
             }
         }
+        self.invalidate_clip();
+        // The window left its old place in the old parent's buffer
+        if let Some((old_parent, outer)) = uncovered {
+            self.repaint_area(old_parent, outer, false)?;
+        }
         // Contents now live in a different buffer: ask for a redraw
         self.event_queue.push(BackendEvent::Expose {
             window,
@@ -1700,7 +2059,7 @@ impl Backend for MacOSBackend {
             width,
             height,
         });
-        self.draw_border(id)
+        self.paint_mapped_subtree(id)
     }
 
     fn set_window_border(
@@ -1709,12 +2068,64 @@ impl Backend for MacOSBackend {
         width: u16,
         pixel: Option<u32>,
     ) -> BackendResult<()> {
+        let old_outer = self.mapped_child_outer(window.0);
         let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
         data.border_width = width;
-        if let Some(p) = pixel {
+        let tile = if let Some(p) = pixel {
             data.border_pixel = p & 0xff_ffff;
+            data.border_tile.take()
+        } else {
+            None
+        };
+        if let Some(tile) = tile {
+            self.free_pixmap(tile)?;
+        }
+        self.invalidate_clip();
+        if let Some((parent, old)) = old_outer {
+            if self.mapped_child_outer(window.0).map(|(_, r)| r) != Some(old) {
+                // The interior moved inside the shared buffer
+                self.repaint_area(parent, old, true)?;
+            }
         }
         self.draw_border(window.0)
+    }
+
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        if !self.windows.contains_key(&window.0) {
+            return Err("Window not found".into());
+        }
+        let tile = self.copy_pixmap(pixmap)?;
+        self.replace_border_tile(window.0, Some(tile))
+    }
+
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        parent: BackendWindow,
+    ) -> BackendResult<()> {
+        let (parent_tile, parent_pixel) = self
+            .windows
+            .get(&parent.0)
+            .map(|p| (p.border_tile, p.border_pixel))
+            .ok_or("Window not found")?;
+        match parent_tile {
+            Some(tile) => {
+                let copy = self.copy_pixmap(tile)?;
+                self.replace_border_tile(window.0, Some(copy))
+            }
+            None => {
+                let width = self
+                    .windows
+                    .get(&window.0)
+                    .ok_or("Window not found")?
+                    .border_width;
+                self.set_window_border(window, width, Some(parent_pixel))
+            }
+        }
     }
 
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
@@ -1874,6 +2285,32 @@ impl Backend for MacOSBackend {
             return Ok(None);
         }
         self.clip_get_text()
+    }
+
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(false);
+        }
+        self.clip_offer()?;
+        Ok(true)
+    }
+
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(());
+        }
+        self.clip_provide(text)
+    }
+
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(());
+        }
+        self.clip_withdraw()
     }
 
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {

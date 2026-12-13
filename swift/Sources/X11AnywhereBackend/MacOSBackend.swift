@@ -2564,10 +2564,191 @@ public func macos_backend_clipboard_set_text(_ text: UnsafePointer<CChar>) -> In
     let string = String(cString: text)
     return clipboardOnMain { () -> Int64 in
         let pasteboard = NSPasteboard.general
+        X11PasteboardPromises.shared.newGeneration()
         pasteboard.clearContents()
         if !pasteboard.setString(string, forType: .string) {
             return -1
         }
+        return Int64(pasteboard.changeCount)
+    }
+}
+
+/// State of the lazy (promised) pasteboard offers made for X selection
+/// owners. An offer puts an NSPasteboardItem with a data provider on the
+/// general pasteboard; when an application asks for the text, the
+/// provider (called on the main thread) raises `requested`, which Rust
+/// polls without touching the main thread, and waits (bounded, running the
+/// main run loop so DispatchQueue.main work of the server threads goes on)
+/// until Rust provides the text fetched from the X owner.
+final class X11PasteboardPromises {
+    static let shared = X11PasteboardPromises()
+
+    private let lock = NSLock()
+    /// Generation of the current offer (stale providers answer nothing)
+    private var generation = 0
+    private var active = false
+    private var requested = false
+    private var waiting = false
+    private var answered = false
+    private var answer: String? = nil
+    /// Text provided for the current offer (answers later requests)
+    private var cached: String? = nil
+    /// Data provider of the current offer, kept alive here (main thread only)
+    var currentProvider: X11PasteboardProvider? = nil
+
+    /// Start a new offer (or end the current one); returns its generation
+    @discardableResult
+    func newGeneration(active: Bool = false) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        generation += 1
+        self.active = active
+        requested = false
+        cached = nil
+        if waiting {
+            answered = true
+            answer = nil
+        }
+        return generation
+    }
+
+    func finished(generation g: Int) {
+        lock.lock()
+        if g == generation {
+            active = false
+            cached = nil
+        }
+        lock.unlock()
+    }
+
+    func takeRequest() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let r = requested
+        requested = false
+        return r
+    }
+
+    func provide(_ text: String?) {
+        lock.lock()
+        if active, let t = text {
+            cached = t
+        }
+        if waiting {
+            answered = true
+            answer = text
+        }
+        lock.unlock()
+    }
+
+    /// Text for a provider of generation `g` (nil = none)
+    func text(forGeneration g: Int, timeout: TimeInterval) -> String? {
+        lock.lock()
+        if g != generation || !active {
+            lock.unlock()
+            return nil
+        }
+        if let text = cached {
+            lock.unlock()
+            return text
+        }
+        waiting = true
+        answered = false
+        answer = nil
+        requested = true
+        lock.unlock()
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        while Date() < deadline {
+            lock.lock()
+            let done = answered
+            lock.unlock()
+            if done {
+                break
+            }
+            if !RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01)) {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+        }
+        lock.lock()
+        let text = answered ? answer : nil
+        waiting = false
+        requested = false
+        answered = false
+        answer = nil
+        lock.unlock()
+        if text == nil {
+            NSLog("X11Anywhere: no text from the X selection owner for a pasteboard request")
+        }
+        return text
+    }
+}
+
+/// Data provider of one lazy offer
+final class X11PasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+    let generation: Int
+
+    init(generation: Int) {
+        self.generation = generation
+    }
+
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                    provideDataForType type: NSPasteboard.PasteboardType) {
+        if let text = X11PasteboardPromises.shared.text(forGeneration: generation, timeout: 5.0) {
+            item.setString(text, forType: type)
+        }
+    }
+
+    func pasteboardFinishedWithDataProvider(_ pasteboard: NSPasteboard) {
+        X11PasteboardPromises.shared.finished(generation: generation)
+    }
+}
+
+/// Put a promise for text on the general pasteboard (lazy offer of an X
+/// selection). Returns the new changeCount, or -1 on failure.
+@_cdecl("macos_backend_clipboard_offer")
+public func macos_backend_clipboard_offer() -> Int64 {
+    return clipboardOnMain { () -> Int64 in
+        let promises = X11PasteboardPromises.shared
+        let pasteboard = NSPasteboard.general
+        promises.newGeneration()
+        pasteboard.clearContents()
+        let provider = X11PasteboardProvider(generation: promises.newGeneration(active: true))
+        promises.currentProvider = provider
+        let item = NSPasteboardItem()
+        if !item.setDataProvider(provider, forTypes: [.string]) || !pasteboard.writeObjects([item]) {
+            promises.newGeneration()
+            return -1
+        }
+        return Int64(pasteboard.changeCount)
+    }
+}
+
+/// 1 if an application asked for the text of the lazy offer since the
+/// last call (does not use the main thread)
+@_cdecl("macos_backend_clipboard_take_request")
+public func macos_backend_clipboard_take_request() -> Int32 {
+    return X11PasteboardPromises.shared.takeRequest() ? 1 : 0
+}
+
+/// Text of the lazy offer (NULL = unavailable); wakes a waiting request
+/// (does not use the main thread)
+@_cdecl("macos_backend_clipboard_provide")
+public func macos_backend_clipboard_provide(_ text: UnsafePointer<CChar>?) {
+    X11PasteboardPromises.shared.provide(text.map { String(cString: $0) })
+}
+
+/// End the lazy offer; clears the pasteboard if it still holds the offer
+/// made at `changeCount`. Returns the new changeCount, or -1 when another
+/// application owns the pasteboard by now.
+@_cdecl("macos_backend_clipboard_withdraw")
+public func macos_backend_clipboard_withdraw(_ changeCount: Int64) -> Int64 {
+    X11PasteboardPromises.shared.newGeneration()
+    return clipboardOnMain { () -> Int64 in
+        let pasteboard = NSPasteboard.general
+        if Int64(pasteboard.changeCount) != changeCount {
+            return -1
+        }
+        pasteboard.clearContents()
         return Int64(pasteboard.changeCount)
     }
 }
