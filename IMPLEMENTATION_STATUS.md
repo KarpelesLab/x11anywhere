@@ -27,6 +27,7 @@ This document tracks the implementation status of X11 protocol features across d
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
 | Connection establishment | ✅ | ✅ | ✅ | 🟡 | X11 socket connection working; Windows/macOS via init() |
+| Display lifecycle | ✅ | 🟡 | 🟡 | ✅ | `src/connection/display.rs`: Unix: lock file `/tmp/.X<n>-lock` (PID, Xorg format) created atomically before the backend starts; stale lock/socket of a dead server reused, a live lock/socket/abstract socket/TCP port refused with a clear error; Linux also listens on the abstract socket `@/tmp/.X11-unix/X<n>`; lock and socket removed at exit, on SIGINT/SIGTERM/SIGHUP (self-pipe) and at `exit()` (atexit). Windows: console Ctrl-C/close handler exits cleanly (not runtime-tested). Runtime-tested on Linux (stale/live lock and socket, cleanup after each signal) |
 | Authentication | ✅ | ⚪ | ⚪ | ⚪ | Basic auth implemented; N/A for native backends |
 | Screen info | ✅ | ✅ | ✅ | 🟡 | All backends return screen dimensions, visuals |
 | Extension querying | ✅ | ⚪ | ⚪ | ⚪ | X11 only; extensions N/A for native backends |
@@ -41,7 +42,7 @@ This document tracks the implementation status of X11 protocol features across d
 | UnmapWindow (hide) | ✅ | ✅ | ✅ | 🟡 | UnmapWindow upstream, ShowWindow(SW_HIDE) on Windows, orderOut on macOS |
 | ConfigureWindow | ✅ | ✅ | ✅ | 🟡 | ConfigureWindow upstream (x/y/size/border width), SetWindowPos on Windows (backing store resized), setFrame on macOS; border-width changes also call `Backend::set_window_border` |
 | ReparentWindow | ✅ | ✅ | ✅ | ✅ | Opcode 7; server-side parent tracking, ReparentNotify; `Backend::reparent_window`: X11 ReparentWindow upstream; Windows SetParent with WS_CHILD ↔ top-level style switch; macOS moves child windows between top-level buffers and creates/destroys NSWindows; Wayland moves windows in the composited tree (child ↔ xdg_toplevel) |
-| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor, border-pixel (→ `Backend::set_window_border`), border-pixmap incl. CopyFromParent (→ `Backend::set_window_border_pixmap` / `copy_window_border_pixmap`) |
+| ChangeWindowAttributes | ✅ | ✅ | ✅ | ✅ | Opcode 2; per-client event masks (exclusive ButtonPress/SubstructureRedirect -> BadAccess), override-redirect, do-not-propagate, gravity, cursor, border-pixel (→ `Backend::set_window_border`), border-pixmap incl. CopyFromParent (→ `Backend::set_window_border_pixmap` / `copy_window_border_pixmap`), background-pixel / background-pixmap incl. None and ParentRelative (→ `Backend::set_window_background`, also from CreateWindow); unknown border/background pixmap → BadPixmap, other depth or border/background on InputOnly → BadMatch |
 | Window borders | ✅ | 🟡 | 🟡 | ✅ | `Backend::set_window_border`: X11 border pixel/width upstream; Windows paints child borders in the non-client area (WM_NCCALCSIZE/WM_NCPAINT); macOS paints child borders into the parent buffer on map/configure/change, clipped to their visible part; Wayland composites child borders (outside width/height). Border pixmaps (`src/server/border.rs`): the pixmap contents are copied when set, tiled with the origin at the window interior; new windows and CopyFromParent copy the parent's border pixel or tile (root border = black). X11: CWBorderPixmap upstream (smoke-tested with Xvfb + python-xlib, incl. inherited tiles); Windows: pattern brush in WM_NCPAINT (not runtime-tested); macOS: Tiled GC fill (Swift not compiled here); Wayland: `softraster::draw_frame_tiled` (unit-tested). Top-level windows use the native frame on Windows/macOS/Wayland: the X11 border width of top-level windows is ignored there (not drawn, not part of the native window size) |
 | GetWindowAttributes | ✅ | ✅ | ✅ | ✅ | Server-side; real class, map state, override-redirect, all/your event masks, do-not-propagate, gravity |
 | GetGeometry | ✅ | ✅ | ✅ | ✅ | Server-side; returns window/pixmap geometry, border width and depth (pixmap depth, 0 for InputOnly); BadDrawable for unknown drawables |
@@ -58,7 +59,7 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| ClearArea | ✅ | ✅ | ✅ | 🟡 | Opcode 60 handler; FillRect on Windows, fillRect on macOS |
+| ClearArea | ✅ | ✅ | ✅ | ✅ | Opcode 61: paints the window background (pixel, tile from the window origin, ParentRelative resolved up the tree; nothing for None), zero width/height extend to the edge, Expose when exposures is set. X11: ClearArea upstream (smoke-tested with Xvfb: pixel, tile, ParentRelative); Wayland: softraster (unit-tested); Windows: GDI pattern/solid brush (not runtime-tested); macOS: tiled GC fill (not runtime-tested). Software backends also paint the background into grown windows and into unmapped windows when it is set |
 | PolyPoint | ✅ | ✅ | ✅ | 🟡 | SetPixel on Windows, 1x1 rects on macOS |
 | PolyLine | ✅ | ✅ | ✅ | 🟡 | LineTo on Windows, CGContext paths on macOS |
 | PolySegment | ✅ | ✅ | ✅ | 🟡 | Multiple LineTo calls |
@@ -415,8 +416,8 @@ This document tracks the implementation status of X11 protocol features across d
 - **Known Limitations**:
   - Child windows share their top-level's buffer: they are clipped (see CreateWindow) but have
     no contents of their own, so whatever another window uncovers is repainted with the
-    background and exposed (clients redraw); background changes after CreateWindow are not
-    passed to the backend (ClearArea of a window without background clears to white)
+    background and exposed (clients redraw; a window without background is repainted white
+    there, while ClearArea leaves it alone)
   - Glyph cursors (CreateGlyphCursor) map to system NSCursors and keep their system colours
   - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); per-character QueryFont metrics cover BMP rows up to U+33FF; glyphs drawn without kerning/ligatures at whole-pixel advances. Characters missing from the font are drawn and measured with the system cascade list (CTFontCopyDefaultCascadeListForLanguages), then CTFontCreateForString (LastResort excluded); characters no font has draw as the space (default char). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`/`font_char_metrics`, `draw_text` image flag) and the font fallback not yet compiled/tested on macOS
   - Plain Copy drawing is antialiased by CoreGraphics; non-Copy functions, plane masks, tiles/stipples
@@ -471,7 +472,7 @@ through XTEST with `xdotool` on `:72`):
 | gedit 49 | GTK 3 | ✅ Renders (client-side decorations), typing, popover menu, unsaved-changes dialog, quit |
 | mousepad | GTK 3 | ✅ Renders, typing, menus, unsaved-changes dialog, quit (`dbus-run-session`: it waits ~25 s for an unavailable portal service, unrelated to X) |
 | xfce4-terminal | GTK 3 / VTE | ✅ Renders, shell output, typing through XTEST, exits with the shell |
-| xcalc, xclock, xlogo, xeyes, oclock | Xaw / Xt | ✅ Render; xeyes follows the pointer; xeyes, oclock and `xlogo -shape` are shaped (SHAPE) and only take the pointer inside their shape |
+| xcalc, xclock, xlogo, xeyes, oclock | Xaw / Xt | ✅ Render; xeyes follows the pointer; xeyes, oclock and `xlogo -shape` are shaped (SHAPE) and only take the pointer inside their shape. `xclock -digital -render` drawing its text past the right edge under a locale named like `C.UTF8` is an xclock 1.2.1 bug (identical on Xvfb: such a name is not detected as UTF-8, and `clock_to_utf8()` then measures the whole string as the "head", so the text starts at the right edge); `C.UTF-8`/`en_US.UTF-8` render correctly |
 | xedit, xmessage | Xaw | ✅ Render (fonts, borders), typing, buttons |
 | xev | Xlib | ✅ Key/button/motion/crossing/expose/property events from upstream input and XTEST |
 | xprop, xwininfo | Xlib | ✅ With `-security permissive` (the default window isolation hides other clients' windows, by design) |
