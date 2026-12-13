@@ -1849,6 +1849,158 @@ func x11FontCharWidth(_ font: CTFont) -> Int32 {
     return Int32(max((CTFontGetSize(font) * 0.6).rounded(), 1))
 }
 
+func x11IsHighSurrogate(_ unit: UniChar) -> Bool {
+    return unit >= 0xD800 && unit <= 0xDBFF
+}
+
+func x11IsLowSurrogate(_ unit: UniChar) -> Bool {
+    return unit >= 0xDC00 && unit <= 0xDFFF
+}
+
+/// Whether `font` is Apple's LastResort font, whose placeholder glyphs
+/// cover every code point: it never counts as having a character
+func x11IsLastResort(_ font: CTFont) -> Bool {
+    return (CTFontCopyPostScriptName(font) as String) == "LastResort"
+}
+
+/// Fallback fonts for characters a font lacks: the system cascade list
+/// for the user's preferred languages
+/// (CTFontCopyDefaultCascadeListForLanguages), instantiated at the font's
+/// size, cached per font name and size. Used by both drawing and metrics
+/// so QueryFont matches what is drawn.
+final class X11FontCascade {
+    static let shared = X11FontCascade()
+
+    private var cache: [String: [CTFont]] = [:]
+    private let lock = NSLock()
+
+    func fonts(for font: CTFont) -> [CTFont] {
+        let size = CTFontGetSize(font)
+        let key = "\(CTFontCopyPostScriptName(font) as String)@\(size)"
+        lock.lock()
+        defer { lock.unlock() }
+        if let cached = cache[key] {
+            return cached
+        }
+        var fonts: [CTFont] = []
+        let languages = CFLocaleCopyPreferredLanguages()
+        if let list = CTFontCopyDefaultCascadeListForLanguages(font, languages) {
+            for item in list as NSArray {
+                let descriptor = item as! CTFontDescriptor
+                let fallback = CTFontCreateWithFontDescriptor(descriptor, size, nil)
+                if !x11IsLastResort(fallback) {
+                    fonts.append(fallback)
+                }
+            }
+        }
+        cache[key] = fonts
+        return fonts
+    }
+}
+
+/// Whether Core Text should be asked (CTFontCreateForString) for a font
+/// for `unit` once the cascade list has none: not for control
+/// characters, unassigned code points or lone surrogates, which no font
+/// draws (this keeps measuring whole rows of the BMP cheap)
+func x11WorthSearching(_ unit: UniChar) -> Bool {
+    guard let scalar = Unicode.Scalar(unit) else {
+        return false
+    }
+    switch scalar.properties.generalCategory {
+    case .control, .unassigned, .surrogate, .privateUse:
+        return false
+    default:
+        return true
+    }
+}
+
+/// The font and glyph that draw each UTF-16 unit of `units`: `font`'s
+/// glyph when it has one, else that of the first fallback font having the
+/// character (cascade list, then CTFontCreateForString). Units no font
+/// has get a nil font and glyph 0, as does the low half of a surrogate
+/// pair (CTFontGetGlyphsForCharacters convention).
+func x11ResolveGlyphs(_ font: CTFont, _ units: [UniChar]) -> ([CTFont?], [CGGlyph]) {
+    let n = units.count
+    var glyphs = [CGGlyph](repeating: 0, count: n)
+    var fonts = [CTFont?](repeating: font, count: n)
+    if n == 0 {
+        return (fonts, glyphs)
+    }
+    _ = CTFontGetGlyphsForCharacters(font, units, &glyphs, n)
+    // The units of the character starting at unit i (1, or 2 for a pair)
+    func charUnits(_ i: Int) -> [UniChar] {
+        if x11IsHighSurrogate(units[i]) && i + 1 < n && x11IsLowSurrogate(units[i + 1]) {
+            return [units[i], units[i + 1]]
+        }
+        return [units[i]]
+    }
+    var missing: [Int] = []
+    for i in 0..<n where glyphs[i] == 0 && !x11IsLowSurrogate(units[i]) {
+        missing.append(i)
+        fonts[i] = nil
+    }
+    if missing.isEmpty {
+        return (fonts, glyphs)
+    }
+    for fallback in X11FontCascade.shared.fonts(for: font) {
+        if missing.isEmpty {
+            break
+        }
+        var chars: [UniChar] = []
+        var starts: [Int] = []
+        for i in missing {
+            starts.append(chars.count)
+            chars.append(contentsOf: charUnits(i))
+        }
+        var found = [CGGlyph](repeating: 0, count: chars.count)
+        _ = CTFontGetGlyphsForCharacters(fallback, chars, &found, chars.count)
+        var still: [Int] = []
+        for (k, i) in missing.enumerated() {
+            let glyph = found[starts[k]]
+            if glyph != 0 {
+                glyphs[i] = glyph
+                fonts[i] = fallback
+            } else {
+                still.append(i)
+            }
+        }
+        missing = still
+    }
+    for i in missing {
+        let chars = charUnits(i)
+        if chars.count == 1 && !x11WorthSearching(chars[0]) {
+            continue
+        }
+        let string = String(utf16CodeUnits: chars, count: chars.count) as CFString
+        let candidate = CTFontCreateForString(font, string, CFRange(location: 0, length: chars.count))
+        if x11IsLastResort(candidate) {
+            continue
+        }
+        var found = [CGGlyph](repeating: 0, count: chars.count)
+        if CTFontGetGlyphsForCharacters(candidate, chars, &found, chars.count) && found[0] != 0 {
+            glyphs[i] = found[0]
+            fonts[i] = candidate
+        }
+    }
+    return (fonts, glyphs)
+}
+
+/// Indices of `fonts` grouped by font (nil entries left out)
+func x11GroupByFont(_ fonts: [CTFont?]) -> [(CTFont, [Int])] {
+    var groups: [(CTFont, [Int])] = []
+    for (i, font) in fonts.enumerated() {
+        guard let font = font else {
+            continue
+        }
+        if let g = groups.firstIndex(where: { CFEqual($0.0, font) }) {
+            groups[g].1.append(i)
+        } else {
+            groups.append((font, [i]))
+        }
+    }
+    return groups
+}
+
 extension MacOSBackendImpl {
     /// Font for text drawn with X11 font `fontId` (0 or unknown = `fixed`)
     func textFont(_ fontId: UInt32) -> CTFont {
@@ -1885,7 +2037,9 @@ public func macos_backend_close_font(_ handle: BackendHandle, fontId: UInt32) ->
 /// the `count` characters from U+`first`: five integers per character in
 /// `out` (left bearing, right bearing, advance, ascent, descent; ink box
 /// rounded outwards, advance rounded as x11TextGlyphs draws it).
-/// Characters the font lacks get the metrics of its missing glyph.
+/// Characters the font lacks are measured in the fallback font that draws
+/// them (x11ResolveGlyphs); characters no font has are all-zero
+/// (nonexistent in X11 terms, drawn as the default character, the space).
 @_cdecl("macos_backend_font_char_metrics")
 public func macos_backend_font_char_metrics(_ handle: BackendHandle,
                                             family: UnsafePointer<CChar>, generic: Int32,
@@ -1902,29 +2056,39 @@ public func macos_backend_font_char_metrics(_ handle: BackendHandle,
     for i in 0..<n {
         chars[i] = UniChar(truncatingIfNeeded: first &+ UInt32(i))
     }
-    var glyphs = [CGGlyph](repeating: 0, count: n)
-    _ = CTFontGetGlyphsForCharacters(font, chars, &glyphs, n)
-    var advances = [CGSize](repeating: .zero, count: n)
-    _ = CTFontGetAdvancesForGlyphs(font, .horizontal, glyphs, &advances, n)
-    var rects = [CGRect](repeating: .zero, count: n)
-    _ = CTFontGetBoundingRectsForGlyphs(font, .horizontal, glyphs, &rects, n)
-    for i in 0..<n {
-        let r = rects[i]
-        var lsb: Int32 = 0
-        var rsb: Int32 = 0
-        var ascent: Int32 = 0
-        var descent: Int32 = 0
-        if !r.isNull && r.width > 0 && r.height > 0 {
-            lsb = Int32(r.minX.rounded(.down))
-            rsb = Int32(r.maxX.rounded(.up))
-            ascent = Int32(r.maxY.rounded(.up))
-            descent = Int32((-r.minY).rounded(.up))
+    for i in 0..<(n * 5) {
+        out[i] = 0
+    }
+    // Lone surrogate code units are not characters: measure them as missing
+    for i in 0..<n where x11IsHighSurrogate(chars[i]) || x11IsLowSurrogate(chars[i]) {
+        chars[i] = 0
+    }
+    let (fonts, glyphs) = x11ResolveGlyphs(font, chars)
+    for (groupFont, indices) in x11GroupByFont(fonts) {
+        let groupGlyphs = indices.map { glyphs[$0] }
+        let m = groupGlyphs.count
+        var advances = [CGSize](repeating: .zero, count: m)
+        _ = CTFontGetAdvancesForGlyphs(groupFont, .horizontal, groupGlyphs, &advances, m)
+        var rects = [CGRect](repeating: .zero, count: m)
+        _ = CTFontGetBoundingRectsForGlyphs(groupFont, .horizontal, groupGlyphs, &rects, m)
+        for (k, i) in indices.enumerated() {
+            let r = rects[k]
+            var lsb: Int32 = 0
+            var rsb: Int32 = 0
+            var ascent: Int32 = 0
+            var descent: Int32 = 0
+            if !r.isNull && r.width > 0 && r.height > 0 {
+                lsb = Int32(r.minX.rounded(.down))
+                rsb = Int32(r.maxX.rounded(.up))
+                ascent = Int32(r.maxY.rounded(.up))
+                descent = Int32((-r.minY).rounded(.up))
+            }
+            out[i * 5] = lsb
+            out[i * 5 + 1] = rsb
+            out[i * 5 + 2] = Int32(advances[k].width.rounded())
+            out[i * 5 + 3] = ascent
+            out[i * 5 + 4] = descent
         }
-        out[i * 5] = lsb
-        out[i * 5 + 1] = rsb
-        out[i * 5 + 2] = Int32(advances[i].width.rounded())
-        out[i * 5 + 3] = ascent
-        out[i * 5 + 4] = descent
     }
     return BackendResult.success.rawValue
 }
@@ -1945,24 +2109,35 @@ public func macos_backend_font_metrics(_ handle: BackendHandle,
     return BackendResult.success.rawValue
 }
 
-/// Glyphs of `text` in `font` and their X11 advances (rounded to whole
-/// pixels, as reported per character by macos_backend_font_char_metrics).
-/// Characters the font lacks use its missing glyph (glyph 0), like the
-/// metrics; the low half of a surrogate pair adds nothing.
-func x11TextGlyphs(_ font: CTFont, _ text: String) -> ([CGGlyph], [CGFloat]) {
+/// Fonts and glyphs drawing `text` with `font` and their X11 advances
+/// (rounded to whole pixels, as reported per character by
+/// macos_backend_font_char_metrics). Characters the font lacks use the
+/// fallback font that has them (x11ResolveGlyphs); characters no font has
+/// draw as the space (the X default character the metrics declare); the
+/// low half of a surrogate pair adds nothing.
+func x11TextGlyphs(_ font: CTFont, _ text: String) -> ([CTFont], [CGGlyph], [CGFloat]) {
     let units = Array(text.utf16)
     if units.isEmpty {
-        return ([], [])
+        return ([], [], [])
     }
-    var glyphs = [CGGlyph](repeating: 0, count: units.count)
-    _ = CTFontGetGlyphsForCharacters(font, units, &glyphs, units.count)
+    let (fonts, glyphs) = x11ResolveGlyphs(font, units)
+    var space: [UniChar] = [0x20]
+    var spaceGlyph: [CGGlyph] = [0]
+    _ = CTFontGetGlyphsForCharacters(font, &space, &spaceGlyph, 1)
+    var outFonts: [CTFont] = []
     var outGlyphs: [CGGlyph] = []
-    for (i, unit) in units.enumerated() where !(unit >= 0xDC00 && unit <= 0xDFFF) {
-        outGlyphs.append(glyphs[i])
+    var advances: [CGFloat] = []
+    for (i, unit) in units.enumerated() where !x11IsLowSurrogate(unit) {
+        let glyphFont = fonts[i] ?? font
+        let glyph = fonts[i] == nil ? spaceGlyph[0] : glyphs[i]
+        var g = [glyph]
+        var advance = CGSize.zero
+        _ = CTFontGetAdvancesForGlyphs(glyphFont, .horizontal, &g, &advance, 1)
+        outFonts.append(glyphFont)
+        outGlyphs.append(glyph)
+        advances.append(advance.width.rounded())
     }
-    var advances = [CGSize](repeating: .zero, count: outGlyphs.count)
-    _ = CTFontGetAdvancesForGlyphs(font, .horizontal, outGlyphs, &advances, outGlyphs.count)
-    return (outGlyphs, advances.map { $0.width.rounded() })
+    return (outFonts, outGlyphs, advances)
 }
 
 /// Draw text with X11 text semantics, baseline origin at (x, y), glyphs
@@ -1986,7 +2161,7 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
     }
 
     let font = backend.textFont(fontId)
-    let (glyphs, advances) = x11TextGlyphs(font, textStr)
+    let (glyphFonts, glyphs, advances) = x11TextGlyphs(font, textStr)
     var positions: [CGPoint] = []
     var pen: CGFloat = 0
     for advance in advances {
@@ -1997,8 +2172,20 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
     let (fontAscent, fontDescent) = x11FontAscentDescent(font)
     let box = CGRect(x: CGFloat(x), y: CGFloat(y - fontAscent),
                      width: textWidth, height: CGFloat(fontAscent + fontDescent))
-    // Ink can reach past the cell box (bearings, tall glyphs)
-    let ink = CTFontGetBoundingBox(font)
+    // Runs of consecutive glyphs drawn with the same (primary or
+    // fallback) font
+    var fontRuns: [(CTFont, Range<Int>)] = []
+    for (i, glyphFont) in glyphFonts.enumerated() {
+        if let last = fontRuns.last, CFEqual(last.0, glyphFont) {
+            fontRuns[fontRuns.count - 1].1 = last.1.lowerBound..<(i + 1)
+        } else {
+            fontRuns.append((glyphFont, i..<(i + 1)))
+        }
+    }
+    let runs = fontRuns
+    // Ink can reach past the cell box (bearings, tall glyphs, fallback
+    // fonts with larger extents)
+    let ink = runs.reduce(CTFontGetBoundingBox(font)) { $0.union(CTFontGetBoundingBox($1.0)) }
     let glyphBounds = CGRect(x: CGFloat(x) + min(ink.minX, 0), y: CGFloat(y) - ink.maxY,
                              width: textWidth + max(ink.width, 0), height: ink.height)
     let bounds = box.union(glyphBounds)
@@ -2023,7 +2210,9 @@ public func macos_backend_draw_text(_ handle: BackendHandle, isWindow: Int32, dr
         c.translateBy(x: CGFloat(x), y: CGFloat(y))
         c.scaleBy(x: 1.0, y: -1.0)
         c.textMatrix = .identity
-        CTFontDrawGlyphs(font, glyphs, positions, glyphs.count, c)
+        for (runFont, range) in runs {
+            CTFontDrawGlyphs(runFont, Array(glyphs[range]), Array(positions[range]), range.count, c)
+        }
         c.restoreGState()
     }
 
