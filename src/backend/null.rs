@@ -123,7 +123,8 @@ impl NullBackend {
         self
     }
 
-    /// Record reparent / border / cursor-visibility and text calls into `log`
+    /// Record reparent / border / cursor-visibility, text and font metric
+    /// query calls into `log`
     pub fn with_log(mut self, log: std::sync::Arc<std::sync::Mutex<Vec<String>>>) -> Self {
         self.log = Some(log);
         self
@@ -515,6 +516,13 @@ impl Backend for NullBackend {
                 encoding: "1".to_string(),
             },
         ])
+    }
+
+    /// No metrics (the server uses its built-in fallback font); the
+    /// query is recorded so tests can check when fonts get measured
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        self.record(format!("query_font {}", font_name));
+        Ok(None)
     }
 
     fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {

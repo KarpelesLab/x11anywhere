@@ -60,8 +60,10 @@ pub struct SelectionInfo {
 pub struct FontInfo {
     /// Font name as opened
     pub name: String,
-    /// Metrics of the font the backend renders it with (QueryFont data)
-    pub metrics: std::sync::Arc<FontMetrics>,
+    /// Metrics of the font the backend renders it with (QueryFont data),
+    /// computed on first use ([`Server::font_metrics`]): OpenFont does not
+    /// need them, and measuring a native font can take a while
+    pub metrics: Option<std::sync::Arc<FontMetrics>>,
 }
 
 /// Window metadata for event dispatching and geometry queries
@@ -1857,18 +1859,50 @@ impl Server {
         if let Some(m) = self.fonts.cached(name) {
             return Some(m);
         }
-        match self.backend.query_font(name) {
+        if self.fonts.is_unknown(name) {
+            return None;
+        }
+        let start = std::time::Instant::now();
+        let result = self.backend.query_font(name);
+        log::debug!("Measured font {:?} in {:?}", name, start.elapsed());
+        match result {
             Ok(Some(m)) => {
                 let m = std::sync::Arc::new(m);
                 self.fonts.cache(name, m.clone());
                 Some(m)
             }
-            Ok(None) => None,
+            Ok(None) => {
+                self.fonts.mark_unknown(name);
+                None
+            }
             Err(e) => {
                 log::debug!("Backend font query for {:?} failed: {}", name, e);
                 None
             }
         }
+    }
+
+    /// Metrics of open (or recently closed, still used by a GC) font
+    /// `font_id`, computed on first use: those of the backend font it
+    /// names, else those of the default font
+    pub fn font_metrics(&mut self, font_id: u32) -> Option<std::sync::Arc<FontMetrics>> {
+        let info = self.fonts.get_for_gc(font_id)?;
+        if let Some(m) = &info.metrics {
+            return Some(m.clone());
+        }
+        let name = info.name.clone();
+        let metrics = match self.load_font_metrics(&name) {
+            Some(m) => m,
+            None => {
+                log::debug!(
+                    "Font {:?} unknown to the backend; using the default font",
+                    name
+                );
+                self.default_font_metrics()
+            }
+        };
+        self.fonts.set_metrics(font_id, metrics.clone());
+        Some(metrics)
     }
 
     /// Metrics of the font text is drawn with when a GC has no (known)
@@ -1887,8 +1921,8 @@ impl Server {
     /// Metrics of the font of `gc` (the default font if it has none)
     pub fn gc_font_metrics(&mut self, gc: GContext) -> std::sync::Arc<FontMetrics> {
         let font = self.gcs.get(&gc).and_then(|g| g.font);
-        match font.and_then(|f| self.fonts.get_for_gc(f)) {
-            Some(info) => info.metrics.clone(),
+        match font.and_then(|f| self.font_metrics(f)) {
+            Some(m) => m,
             None => self.default_font_metrics(),
         }
     }
@@ -1912,6 +1946,11 @@ impl Server {
     /// `font_name` (BadName). A pattern opens its first ListFonts match.
     /// Fonts listed but unknown to the backend (an alias missing upstream)
     /// are drawn (and measured) with its default font.
+    ///
+    /// The font's metrics are not computed here but on first use
+    /// (QueryFont, QueryTextExtents, text drawing): measuring a native
+    /// font can take a while, and clients that only draw with it (or
+    /// query it later) should not stall the server when opening it.
     pub fn open_font(&mut self, font_id: u32, font_name: &str) -> bool {
         let Some(name) = self.resolve_font_name(font_name) else {
             log::debug!("OpenFont: no font matches {:?}", font_name);
@@ -1924,16 +1963,7 @@ impl Server {
             name
         );
         let _ = self.backend.open_font(font_id, &name);
-        let metrics = match self.load_font_metrics(&name) {
-            Some(m) => m,
-            None => {
-                log::debug!(
-                    "Font {:?} unknown to the backend; using the default font",
-                    name
-                );
-                self.default_font_metrics()
-            }
-        };
+        let metrics = self.fonts.cached(&name);
         self.fonts.insert(font_id, FontInfo { name, metrics });
         true
     }
@@ -1947,8 +1977,8 @@ impl Server {
 
     /// Metrics of a FONTABLE: an open font, or the font of a GC
     pub fn query_font(&mut self, fontable: u32) -> Option<std::sync::Arc<FontMetrics>> {
-        if let Some(info) = self.fonts.get(fontable) {
-            return Some(info.metrics.clone());
+        if self.fonts.get(fontable).is_some() {
+            return self.font_metrics(fontable);
         }
         let gc = GContext::new(fontable);
         if self.gcs.contains_key(&gc) {

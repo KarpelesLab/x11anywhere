@@ -409,6 +409,11 @@ pub fn observe_core_request(
             if server.ext.damage.objs.is_empty() {
                 return;
             }
+            if matches!(opcode, 76 | 77) {
+                // ImageText: the damage box needs the GC font's metrics,
+                // computed on first use (PolyText computed them to draw)
+                server.gc_font_metrics(crate::protocol::GContext::new(r32(4)));
+            }
             let (drawable, region) = core_drawing_damage(server, header, data, &r32, &r16, &ri16);
             damage::add_damage(server, drawable, &region);
         }
@@ -567,17 +572,18 @@ fn points_bbox(pts: &[(i32, i32)], margin: i32) -> Region {
 }
 
 /// (ascent, descent, character width) of a font for damage bounds: the
-/// opened font's metrics, else the server's default font estimate
+/// opened font's metrics (if computed yet; drawing text computes them),
+/// else the server's default font estimate
 fn font_extents(server: &Server, font: Option<u32>) -> (i32, i32, i32) {
-    match font.and_then(|id| server.fonts.get(id)) {
-        Some(f) => {
-            let m = &f.metrics;
-            (
-                (m.font_ascent.max(m.max_bounds.ascent) as i32).max(1),
-                (m.font_descent.max(m.max_bounds.descent) as i32).max(0),
-                (m.max_bounds.character_width as i32).max(1),
-            )
-        }
+    let metrics = font
+        .and_then(|id| server.fonts.get(id))
+        .and_then(|f| f.metrics.clone().or_else(|| server.fonts.cached(&f.name)));
+    match metrics {
+        Some(m) => (
+            (m.font_ascent.max(m.max_bounds.ascent) as i32).max(1),
+            (m.font_descent.max(m.max_bounds.descent) as i32).max(0),
+            (m.max_bounds.character_width as i32).max(1),
+        ),
         // Default "fixed" estimate when the font is unknown
         None => (12, 4, 8),
     }

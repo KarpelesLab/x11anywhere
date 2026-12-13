@@ -6141,6 +6141,61 @@ mod text_request_tests {
     }
 
     #[test]
+    fn font_metrics_are_computed_on_first_query_only() {
+        let (server, log) = test_server();
+        let queries = |name: &str| {
+            let entry = format!("query_font {name}");
+            log.lock().unwrap().iter().filter(|e| **e == entry).count()
+        };
+        let mut out = Vec::new();
+        // OpenFont does not measure the font
+        handle_open_font(
+            &mut out,
+            &[45, 0, 1, 0],
+            &open_font_request(0x60, "6x13"),
+            &server,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(
+            !log.lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.starts_with("query_font")),
+            "{:?}",
+            log.lock().unwrap()
+        );
+        // The first QueryFont does, once
+        handle_query_font(&mut out, &[47, 0, 2, 0], &words(&[0x60]), &server).unwrap();
+        assert_eq!(out[0], 1);
+        assert_eq!(queries("6x13"), 1);
+        // Later queries, a QueryTextExtents and the same name opened again
+        // use the computed metrics
+        out.clear();
+        handle_query_font(&mut out, &[47, 0, 3, 0], &words(&[0x60]), &server).unwrap();
+        assert_eq!(out[0], 1);
+        out.clear();
+        let mut req = words(&[0x60]);
+        req.extend_from_slice(&[0, 0x41, 0, 0x42]);
+        handle_query_text_extents(&mut out, &[48, 0, 4, 0], &req, &server).unwrap();
+        assert_eq!(out[0], 1);
+        handle_open_font(
+            &mut out,
+            &[45, 0, 5, 0],
+            &open_font_request(0x61, "6x13"),
+            &server,
+        )
+        .unwrap();
+        out.clear();
+        handle_query_font(&mut out, &[47, 0, 6, 0], &words(&[0x61]), &server).unwrap();
+        assert_eq!(out[0], 1);
+        assert_eq!(queries("6x13"), 1);
+        // Unknown to the backend: measured with the default font, which is
+        // itself measured once
+        assert_eq!(queries("fixed"), 1);
+    }
+
+    #[test]
     fn list_fonts_catalogue() {
         let (server, _) = test_server();
         let all = list_fonts(&server, "*", u16::MAX);

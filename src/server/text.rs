@@ -9,7 +9,7 @@
 
 use super::FontInfo;
 use crate::backend::FontMetrics;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 /// How many closed fonts stay usable by GCs that still reference them
@@ -25,6 +25,9 @@ pub struct FontRegistry {
     closed: VecDeque<(u32, FontInfo)>,
     /// Metrics by lower-cased font name
     cache: HashMap<String, Arc<FontMetrics>>,
+    /// Lower-cased names of fonts the backend has no metrics for (they
+    /// are drawn and measured with the default font): asked only once
+    unknown: HashSet<String>,
     /// Metrics of the font text is drawn with when a GC has none
     pub default: Option<Arc<FontMetrics>>,
     /// Font names ListFonts offers on backends without their own font
@@ -63,12 +66,39 @@ impl FontRegistry {
         })
     }
 
+    /// Record the metrics of open (or recently closed) font `id`, once
+    /// they have been computed
+    pub fn set_metrics(&mut self, id: u32, metrics: Arc<FontMetrics>) {
+        let font = match self.open.get_mut(&id) {
+            Some(font) => Some(font),
+            None => self
+                .closed
+                .iter_mut()
+                .rev()
+                .find(|(c, _)| *c == id)
+                .map(|(_, f)| f),
+        };
+        if let Some(font) = font {
+            font.metrics = Some(metrics);
+        }
+    }
+
     pub fn cached(&self, name: &str) -> Option<Arc<FontMetrics>> {
         self.cache.get(&name.to_ascii_lowercase()).cloned()
     }
 
     pub fn cache(&mut self, name: &str, metrics: Arc<FontMetrics>) {
         self.cache.insert(name.to_ascii_lowercase(), metrics);
+    }
+
+    /// Whether the backend is known to have no metrics for font `name`
+    pub fn is_unknown(&self, name: &str) -> bool {
+        self.unknown.contains(&name.to_ascii_lowercase())
+    }
+
+    /// Remember that the backend has no metrics for font `name`
+    pub fn mark_unknown(&mut self, name: &str) {
+        self.unknown.insert(name.to_ascii_lowercase());
     }
 }
 
@@ -145,13 +175,13 @@ mod tests {
     fn font(name: &str) -> FontInfo {
         FontInfo {
             name: name.to_string(),
-            metrics: Arc::new(FontMetrics::uniform(
+            metrics: Some(Arc::new(FontMetrics::uniform(
                 0,
                 255,
                 CharInfo::new(0, 6, 6, 9, 2),
                 9,
                 2,
-            )),
+            ))),
         }
     }
 
