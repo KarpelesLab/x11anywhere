@@ -21,7 +21,8 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_LBUTTON, VK_MBUTTON,
+    VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -102,11 +103,25 @@ unsafe fn copy_bitmap(src: HBITMAP) -> HBITMAP {
     copy
 }
 
-/// SHAPE input regions, (hwnd, rectangles in client coordinates):
-/// `wnd_proc` answers WM_NCHITTEST with HTTRANSPARENT outside them (the
+/// A window with a SHAPE input region, as `wnd_proc` sees it
+struct InputShapeEntry {
+    hwnd: HWND,
+    /// Bounding and input regions (client coordinates)
+    shapes: super::softraster::WindowShapes,
+    /// Top-level (layered, may let clicks through to other applications;
+    /// see backend::clickthrough) rather than child window
+    toplevel: bool,
+    /// WS_EX_TRANSPARENT is set: clicks go through the window
+    through: bool,
+}
+
+/// SHAPE input regions: `wnd_proc` answers WM_NCHITTEST with
+/// HTTRANSPARENT outside them and makes top-levels click-through (the
 /// bounding shape is the window region, which Windows hit-tests itself)
-static INPUT_SHAPES: std::sync::Mutex<Vec<(HWND, super::softraster::ShapeRects)>> =
-    std::sync::Mutex::new(Vec::new());
+static INPUT_SHAPES: std::sync::Mutex<Vec<InputShapeEntry>> = std::sync::Mutex::new(Vec::new());
+
+/// Timer polling the pointer while a top-level lets clicks through
+const CLICK_THROUGH_TIMER: usize = 0x5348;
 
 /// Whether a client-area point of a window is outside its input shape
 fn outside_input_shape(hwnd: HWND, x: i32, y: i32) -> bool {
@@ -114,16 +129,97 @@ fn outside_input_shape(hwnd: HWND, x: i32, y: i32) -> bool {
         .lock()
         .unwrap()
         .iter()
-        .find(|e| e.0 == hwnd)
-        .is_some_and(|e| !super::softraster::region_contains(Some(&e.1), x, y))
+        .find(|e| e.hwnd == hwnd)
+        .is_some_and(|e| !super::softraster::region_contains(e.shapes.input.as_deref(), x, y))
 }
 
-/// Set (or remove, with None) the input shape `wnd_proc` uses for a window
-fn set_input_shape_entry(hwnd: HWND, rects: Option<super::softraster::ShapeRects>) {
-    let mut shapes = INPUT_SHAPES.lock().unwrap();
-    shapes.retain(|e| e.0 != hwnd);
-    if let Some(rects) = rects {
-        shapes.push((hwnd, rects));
+/// Set (or remove, when the window has no input shape) the input shape
+/// entry `wnd_proc` uses for a window, and make a top-level layered while
+/// it has one (click-through needs WS_EX_LAYERED; see
+/// backend::clickthrough). Starts with clicks not going through.
+unsafe fn set_input_shape_entry(
+    hwnd: HWND,
+    shapes: &super::softraster::WindowShapes,
+    toplevel: bool,
+) {
+    let shaped = shapes.input.is_some();
+    {
+        let mut entries = INPUT_SHAPES.lock().unwrap();
+        entries.retain(|e| e.hwnd != hwnd);
+        if shaped {
+            entries.push(InputShapeEntry {
+                hwnd,
+                shapes: shapes.clone(),
+                toplevel,
+                through: false,
+            });
+        }
+    }
+    KillTimer(hwnd, CLICK_THROUGH_TIMER);
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let layered = shaped && toplevel;
+    let new = if layered {
+        (ex | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
+    } else {
+        ex & !(WS_EX_LAYERED | WS_EX_TRANSPARENT)
+    };
+    if new != ex {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, new as i32);
+        if layered {
+            // Opaque: a layered window without attributes is not drawn
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        } else {
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                0,
+                RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
+/// Whether a mouse button is held
+unsafe fn mouse_buttons_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+        .iter()
+        .any(|&vk| (GetAsyncKeyState(vk as i32) as u16) & 0x8000 != 0)
+}
+
+/// Update the click-through state of an input-shaped top-level for the
+/// pointer at `screen` (screen coordinates): set or clear
+/// WS_EX_TRANSPARENT and run the polling timer while it is set
+unsafe fn update_click_through(hwnd: HWND, screen: POINT) {
+    use super::clickthrough::{classify, decide, POLL_MS};
+    let mut pt = screen;
+    ScreenToClient(hwnd, &mut pt);
+    let mut client: RECT = mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let buttons = mouse_buttons_down();
+    let change = {
+        let mut entries = INPUT_SHAPES.lock().unwrap();
+        let Some(e) = entries.iter_mut().find(|e| e.hwnd == hwnd && e.toplevel) else {
+            KillTimer(hwnd, CLICK_THROUGH_TIMER);
+            return;
+        };
+        let pointer = classify(&e.shapes, client.right, client.bottom, pt.x, pt.y);
+        let change = decide(e.through, pointer, buttons);
+        if let Some(through) = change {
+            e.through = through;
+        }
+        change
+    };
+    // Styles are changed with the lock released (it sends messages)
+    let Some(through) = change else {
+        return;
+    };
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    if through {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT) as i32);
+        SetTimer(hwnd, CLICK_THROUGH_TIMER, POLL_MS, None);
+    } else {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT) as i32);
+        KillTimer(hwnd, CLICK_THROUGH_TIMER);
     }
 }
 
@@ -793,10 +889,24 @@ impl WindowsBackend {
                     };
                     ScreenToClient(hwnd, &mut pt);
                     if outside_input_shape(hwnd, pt.x, pt.y) {
+                        // Top-levels: let the next clicks reach other
+                        // applications (backend::clickthrough). Decided on
+                        // the pointer position: hit-tests may also come
+                        // from WindowFromPoint calls for other points.
+                        let mut cursor = POINT { x: 0, y: 0 };
+                        GetCursorPos(&mut cursor);
+                        update_click_through(hwnd, cursor);
                         return HTTRANSPARENT as LRESULT;
                     }
                 }
                 hit
+            }
+            // Pointer poll while clicks go through an input-shaped top-level
+            WM_TIMER if wparam == CLICK_THROUGH_TIMER => {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                update_click_through(hwnd, pt);
+                0
             }
             WM_SETCURSOR
                 if CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
@@ -2375,7 +2485,7 @@ impl Backend for WindowsBackend {
                 SetWindowLongPtrW(data.hwnd, GWLP_USERDATA, 0);
                 set_border_entry(data.hwnd, None);
                 set_border_tile_entry(data.hwnd, 0);
-                set_input_shape_entry(data.hwnd, None);
+                set_input_shape_entry(data.hwnd, &Default::default(), false);
                 if data.border_tile != 0 {
                     DeleteObject(data.border_tile);
                 }
@@ -3660,12 +3770,16 @@ impl Backend for WindowsBackend {
         let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
         data.shapes.set(kind, rects);
         let hwnd = data.hwnd;
-        match kind {
-            ShapeKind::Input => {
-                set_input_shape_entry(hwnd, data.shapes.input.clone());
-                Ok(())
+        unsafe {
+            // The click-through entry needs the bounding and input shapes;
+            // re-applied after reparenting (which resets the extended style)
+            if kind != ShapeKind::Clip {
+                set_input_shape_entry(hwnd, &data.shapes, data.parent.is_none());
             }
-            _ => unsafe { self.apply_window_region(window) },
+            match kind {
+                ShapeKind::Input => Ok(()),
+                _ => self.apply_window_region(window),
+            }
         }
     }
 

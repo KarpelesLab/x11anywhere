@@ -43,6 +43,10 @@ pub mod region;
 #[cfg(any(all(feature = "backend-windows", target_os = "windows"), test))]
 pub mod textfallback;
 
+// Click-through outside the input shape of native top-levels (Windows)
+#[cfg(any(all(feature = "backend-windows", target_os = "windows"), test))]
+pub mod clickthrough;
+
 #[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
 pub mod wayland;
 
