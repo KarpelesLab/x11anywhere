@@ -125,12 +125,12 @@ This document tracks the implementation status of X11 protocol features across d
 
 | Feature | X11 | Windows | macOS | Wayland | Notes |
 |---------|-----|---------|-------|---------|-------|
-| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font: X11 opens the matching upstream font; Windows (CreateFontW) and macOS (Core Text) map the XLFD/alias (family, weight, slant, pixel size; fixed/misc/WxH -> Consolas/Menlo) via backend::xlfd. Closed fonts stay usable by GCs |
+| OpenFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking with FontInfo struct; Backend::open_font/close_font: X11 opens the matching upstream font; Windows (CreateFontW) and macOS (Core Text) map the XLFD/alias (family, weight, slant, pixel size; fixed/misc/WxH -> Consolas/Menlo) via backend::xlfd. A name matching no ListFonts entry is BadName (no font created); wildcard patterns open their first match. Closed fonts stay usable by GCs |
 | CloseFont | ✅ | ✅ | ✅ | ✅ | Server-side font tracking |
-| QueryFont | ✅ | ✅ | ✅ | ✅ | Full reply from Backend::query_font (backend::fontmetrics::FontMetrics): min/max bounds, per-character CHARINFO array, default char, byte1/char ranges, draw direction, properties (FONT, FAMILY_NAME, WEIGHT_NAME, PIXEL_SIZE, ...; atoms interned). Accepts a font or a GC. X11: the upstream reply passed through (property atoms translated by name); Windows: GetCharABCWidthsW advances + GGO_METRICS ink boxes for U+0000..U+04FF; macOS: CTFontGetAdvancesForGlyphs / CTFontGetBoundingRectsForGlyphs for U+0000..U+04FF; Wayland: ink extents of the built-in 5x7 font. Metrics cached per font name |
+| QueryFont | ✅ | ✅ | ✅ | ✅ | Full reply from Backend::query_font (backend::fontmetrics::FontMetrics): min/max bounds, per-character CHARINFO array, default char, byte1/char ranges, draw direction, properties (FONT, FAMILY_NAME, WEIGHT_NAME, PIXEL_SIZE, ...; atoms interned). Accepts a font or a GC. X11: the upstream reply passed through (property atoms translated by name); Windows: GetCharABCWidthsW advances + GGO_METRICS ink boxes; macOS: CTFontGetAdvancesForGlyphs / CTFontGetBoundingRectsForGlyphs (fallback fonts included). Windows/macOS fonts are matrix fonts of BMP rows 0x00 up to the last row with a glyph, at most 0x33 (U+33FF; replies <= 160 KB, see fontmetrics::NATIVE_FONT_LAST_ROW; CJK ideographs/Hangul syllables measure as the default char); Windows measures only rows GetFontUnicodeRanges reports; Wayland: ink extents of the built-in 5x7 font. Metrics cached per font name |
 | QueryTextExtents | ✅ | ✅ | ✅ | ✅ | Sum of the per-character metrics (default char for missing characters, odd-length flag honoured); font or GC |
-| ListFonts | ✅ | ✅ | ✅ | ✅ | X11: upstream ListFonts passthrough (Backend::list_font_names); others: built-in names with X11 wildcard matching (case-insensitive `*`/`?`) |
-| ListFontsWithInfo | ✅ | ✅ | ✅ | ✅ | X11: upstream replies passed through (properties translated); others: one reply per built-in name with the QueryFont bounds and properties |
+| ListFonts | ✅ | ✅ | ✅ | ✅ | X11: upstream ListFonts passthrough (Backend::list_font_names) plus the standard aliases it lacks; others: one catalogue (backend::xlfd) of the standard aliases (fixed, variable, cursor, 6x13, 8x13, 9x15[bold], 10x20, ...) and their misc-fixed XLFDs, courier/helvetica/times/lucida at the 75/100 dpi sizes, those families as scalable fonts (patterns with a size list the scaled instance) and scalable names of the native fonts (Backend::list_system_fonts); X11 wildcard matching (case-insensitive `*`/`?`) |
+| ListFontsWithInfo | ✅ | ✅ | ✅ | ✅ | X11: upstream replies passed through (properties translated); others: one reply per catalogue name from Backend::query_font_info (Windows/macOS: bounds of row 0 only, to keep listing fast) |
 | SetFontPath | ✅ | ✅ | ✅ | ✅ | Opcode 51 handler; parsed/logged (stub) |
 | GetFontPath | ✅ | ✅ | ✅ | ✅ | Opcode 52 handler; returns empty path list |
 
@@ -372,7 +372,7 @@ This document tracks the implementation status of X11 protocol features across d
   - ✅ Custom bitmap cursors (CreateCursor/RecolorCursor via CreateIconIndirect)
   - ✅ GC raster ops (SetROP2/ROP3) on every op incl. text and PutImage, plane mask, dashed lines, clip rectangles/masks, tiled/stippled fills
 - **Known Limitations**:
-  - Text: GC font mapped from the XLFD; per-character QueryFont metrics cover U+0000..U+04FF only (other characters measure as the default char); glyphs are not antialiased so direct and raster-op paths match. Per-character metrics and PolyText are cross-compiled/clippy-checked only, not runtime-tested on Windows
+  - Text: GC font mapped from the XLFD; per-character QueryFont metrics cover BMP rows up to U+33FF (CJK ideographs and Hangul syllables measure as the default char); no font fallback (GDI TextOutW); glyphs are not antialiased so direct and raster-op paths match. Per-character metrics and PolyText are cross-compiled/clippy-checked only, not runtime-tested on Windows
   - GDI font mapping, text and PutImage changes are cross-compiled/clippy-checked only, not runtime-tested on Windows
   - Partial plane masks and non-trivial stipples fall back to a slower read-modify-write path
 - **Next Steps**: Test with real X11 applications
@@ -411,7 +411,7 @@ This document tracks the implementation status of X11 protocol features across d
   - All drawing operations use X11 coordinates directly; transform applied at context level
 - **Known Limitations**:
   - Glyph cursors (CreateGlyphCursor) map to system NSCursors and keep their system colours
-  - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); per-character QueryFont metrics cover U+0000..U+04FF; glyphs drawn without kerning/ligatures at whole-pixel advances (font fallback for missing glyphs is not used: they draw as the missing glyph). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`/`font_char_metrics`, `draw_text` image flag) not yet compiled/tested on macOS
+  - Text: GC font mapped to Core Text (bold/italic traits only, no intermediate weights); per-character QueryFont metrics cover BMP rows up to U+33FF; glyphs drawn without kerning/ligatures at whole-pixel advances. Characters missing from the font are drawn and measured with the system cascade list (CTFontCopyDefaultCascadeListForLanguages), then CTFontCreateForString (LastResort excluded); characters no font has draw as the space (default char). Font FFI (`macos_backend_open_font`/`close_font`/`font_metrics`/`font_char_metrics`, `draw_text` image flag) and the font fallback not yet compiled/tested on macOS
   - Plain Copy drawing is antialiased by CoreGraphics; non-Copy functions, plane masks, tiles/stipples
     and clip masks are rendered aliased (exact X11 pixels)
 - **Next Steps**: Test with real X11 applications
