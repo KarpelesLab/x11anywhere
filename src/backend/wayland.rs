@@ -142,7 +142,7 @@ struct Win {
     /// Border tile copied from a border pixmap (replaces the pixel)
     border_tile: Option<Canvas>,
     canvas: Canvas,
-    background: Option<u32>,
+    background: Background,
     mapped: bool,
     input_only: bool,
     title: String,
@@ -153,6 +153,24 @@ struct Win {
     /// transparent outside them) and pointer hit-testing
     shapes: WindowShapes,
     shell: Option<ShellSurface>,
+}
+
+/// Window background (CWBackPixel / CWBackPixmap)
+#[derive(Debug, Clone, Default)]
+enum Background {
+    #[default]
+    None,
+    ParentRelative,
+    Pixel(u32),
+    /// Copy of the background pixmap, tiled from the window origin
+    Tile(Canvas),
+}
+
+/// A background resolved through ParentRelative: what to paint, and the
+/// tile origin in the window's coordinates
+enum BackgroundFill {
+    Pixel(u32),
+    Tile(Canvas, i32, i32),
 }
 
 /// Image of an X11 cursor.
@@ -332,6 +350,61 @@ impl WlState {
     fn mark_dirty(&mut self, id: usize) {
         let root = self.root_of(id);
         self.dirty.insert(root);
+    }
+
+    /// The background painted in window `id`, following ParentRelative
+    /// up the tree (None: no background, or an InputOnly window)
+    fn background_fill(&self, id: usize) -> Option<BackgroundFill> {
+        let (mut cur, mut ox, mut oy) = (id, 0, 0);
+        if self.windows.get(&id)?.input_only {
+            return None;
+        }
+        loop {
+            let win = self.windows.get(&cur)?;
+            match &win.background {
+                Background::None => return None,
+                Background::Pixel(p) => return Some(BackgroundFill::Pixel(*p)),
+                Background::Tile(tile) => return Some(BackgroundFill::Tile(tile.clone(), ox, oy)),
+                Background::ParentRelative => {
+                    // The parent's tile origin, in this window's coordinates
+                    ox -= win.x + win.border_width;
+                    oy -= win.y + win.border_width;
+                    cur = win.parent?;
+                }
+            }
+        }
+    }
+
+    /// Paint a rectangle of window `id` with its background
+    fn paint_background(&mut self, id: usize, x: i32, y: i32, w: i32, h: i32) {
+        let Some(fill) = self.background_fill(id) else {
+            return;
+        };
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        match fill {
+            BackgroundFill::Pixel(p) => win.canvas.fill_rect(x, y, w, h, GCFunction::Copy, p),
+            BackgroundFill::Tile(tile, ox, oy) => win.canvas.tile_rect(x, y, w, h, &tile, (ox, oy)),
+        }
+        self.mark_dirty(id);
+    }
+
+    /// Resize the canvas of window `id`, keeping its contents and painting
+    /// the new area with the background
+    fn resize_canvas(&mut self, id: usize, w: u16, h: u16) {
+        let Some(win) = self.windows.get_mut(&id) else {
+            return;
+        };
+        let (old_w, old_h) = (win.canvas.width(), win.canvas.height());
+        win.canvas = win.canvas.resized(w, h, None);
+        let (w, h) = (w as i32, h as i32);
+        if w > old_w {
+            self.paint_background(id, old_w, 0, w - old_w, h);
+        }
+        if h > old_h {
+            self.paint_background(id, 0, old_h, old_w.min(w), h - old_h);
+        }
     }
 
     fn is_ancestor_or_self(&self, ancestor: usize, mut id: usize) -> bool {
@@ -1609,12 +1682,13 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for WlState {
             if w > 0 && h > 0 && (w, h) != (cw, ch) {
                 let w = w.min(u16::MAX as i32) as u16;
                 let h = h.min(u16::MAX as i32) as u16;
-                win.canvas = win.canvas.resized(w, h, win.background);
+                let (x, y) = (clamp_i16(win.x), clamp_i16(win.y));
+                state.resize_canvas(id, w, h);
                 let window = BackendWindow(id);
                 state.events.push_back(BackendEvent::Configure {
                     window,
-                    x: clamp_i16(win.x),
-                    y: clamp_i16(win.y),
+                    x,
+                    y,
                     width: w,
                     height: h,
                 });
@@ -2153,7 +2227,9 @@ impl Backend for WaylandBackend {
                 border_pixel: params.border_pixel,
                 border_tile: None,
                 canvas,
-                background: params.background_pixel,
+                background: params
+                    .background_pixel
+                    .map_or(Background::None, Background::Pixel),
                 mapped: false,
                 input_only,
                 title: String::new(),
@@ -2244,8 +2320,7 @@ impl Backend for WaylandBackend {
             let w = config.width.unwrap_or(win.canvas.width() as u16);
             let h = config.height.unwrap_or(win.canvas.height() as u16);
             if (w as i32, h as i32) != (win.canvas.width(), win.canvas.height()) {
-                let fill = if win.input_only { None } else { win.background };
-                win.canvas = win.canvas.resized(w, h, fill);
+                self.state.resize_canvas(id, w, h);
             }
         }
         // Popups are placed by the positioner: re-create a moved or resized
@@ -2309,10 +2384,7 @@ impl Backend for WaylandBackend {
         height: u16,
     ) -> BackendResult<()> {
         let id = window.0;
-        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
-        let Some(bg) = win.background else {
-            return Ok(());
-        };
+        let win = self.state.windows.get(&id).ok_or("Window not found")?;
         let (x, y) = (x as i32, y as i32);
         let w = if width == 0 {
             win.canvas.width() - x
@@ -2324,8 +2396,7 @@ impl Backend for WaylandBackend {
         } else {
             height as i32
         };
-        win.canvas.fill_rect(x, y, w, h, GCFunction::Copy, bg);
-        self.state.mark_dirty(id);
+        self.state.paint_background(id, x, y, w, h);
         Ok(())
     }
 
@@ -2668,6 +2739,35 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        let background = match background {
+            WindowBackground::None => Background::None,
+            WindowBackground::ParentRelative => Background::ParentRelative,
+            WindowBackground::Pixel(p) => Background::Pixel(p),
+            WindowBackground::Pixmap(pixmap) => Background::Tile(
+                self.state
+                    .pixmaps
+                    .get(&pixmap)
+                    .ok_or("Pixmap not found")?
+                    .clone(),
+            ),
+        };
+        let id = window.0;
+        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        win.background = background;
+        if !win.mapped {
+            // Contents of an unmapped window are undefined: show the new
+            // background when it gets mapped
+            let (w, h) = (win.canvas.width(), win.canvas.height());
+            self.state.paint_background(id, 0, 0, w, h);
+        }
+        Ok(())
+    }
+
     fn set_window_border_pixmap(
         &mut self,
         window: BackendWindow,
@@ -2942,6 +3042,86 @@ mod tests {
             })
             .unwrap();
         (b, top, child)
+    }
+
+    #[test]
+    fn backgrounds_tile_and_parent_relative() {
+        let (mut b, top, child) = backend_with_windows();
+        // 2x2 tile: left column red, right column blue
+        let tile = b.create_pixmap(2, 2, 24).unwrap();
+        let fill = |b: &mut WaylandBackend, x: i16, pixel: u32| {
+            let gc = BackendGC {
+                foreground: pixel,
+                ..Default::default()
+            };
+            b.fill_rectangle(BackendDrawable::Pixmap(tile), &gc, x, 0, 1, 2)
+                .unwrap();
+        };
+        fill(&mut b, 0, 0xff0000);
+        fill(&mut b, 1, 0x0000ff);
+        b.set_window_background(top, WindowBackground::Pixmap(tile))
+            .unwrap();
+        // The tile was copied: later changes of the pixmap do not matter
+        fill(&mut b, 0, 0x00ff00);
+        b.free_pixmap(tile).unwrap();
+        let px = |b: &WaylandBackend, w: BackendWindow, x: i32, y: i32| {
+            b.state.windows[&w.0].canvas.get_pixel(x, y)
+        };
+        // Set while unmapped: the window shows it
+        assert_eq!(px(&b, top, 0, 0), Some(0xff0000));
+        assert_eq!(px(&b, top, 3, 5), Some(0x0000ff));
+
+        // Mapped: only ClearArea paints it, zero width = to the right edge
+        b.state.windows.get_mut(&top.0).unwrap().mapped = true;
+        b.state.windows.get_mut(&child.0).unwrap().mapped = true;
+        b.set_window_background(top, WindowBackground::Pixel(0x123456))
+            .unwrap();
+        assert_eq!(px(&b, top, 0, 0), Some(0xff0000));
+        b.clear_area(top, 98, 0, 0, 1).unwrap();
+        assert_eq!(px(&b, top, 99, 0), Some(0x123456));
+        assert_eq!(px(&b, top, 97, 0), Some(0x0000ff));
+
+        // ParentRelative: the parent's tile, from the parent's origin (the
+        // child interior starts at (11, 21) in the parent)
+        let tile = b.create_pixmap(2, 1, 24).unwrap();
+        let gc = BackendGC {
+            foreground: 0x00ff00,
+            ..Default::default()
+        };
+        b.fill_rectangle(BackendDrawable::Pixmap(tile), &gc, 0, 0, 1, 1)
+            .unwrap();
+        b.set_window_background(top, WindowBackground::Pixmap(tile))
+            .unwrap();
+        b.set_window_background(child, WindowBackground::ParentRelative)
+            .unwrap();
+        b.clear_area(child, 0, 0, 0, 0).unwrap();
+        // Child x 0 = parent x 11 (odd: black), child x 1 = parent x 12
+        assert_eq!(px(&b, child, 0, 0), Some(0x000000));
+        assert_eq!(px(&b, child, 1, 0), Some(0x00ff00));
+
+        // None: ClearArea leaves the contents alone
+        b.set_window_background(child, WindowBackground::None)
+            .unwrap();
+        b.clear_area(child, 0, 0, 0, 0).unwrap();
+        assert_eq!(px(&b, child, 1, 0), Some(0x00ff00));
+
+        // Growing a window paints the new area with its background
+        b.set_window_background(child, WindowBackground::Pixel(0x0000ff))
+            .unwrap();
+        b.configure_window(
+            child,
+            WindowConfig {
+                x: None,
+                y: None,
+                width: Some(40),
+                height: Some(30),
+                border_width: None,
+                stack_mode: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(px(&b, child, 35, 5), Some(0x0000ff));
+        assert_eq!(px(&b, child, 1, 0), Some(0x00ff00));
     }
 
     #[test]

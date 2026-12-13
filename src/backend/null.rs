@@ -219,12 +219,16 @@ impl Backend for NullBackend {
 
     fn clear_area(
         &mut self,
-        _window: BackendWindow,
-        _x: i16,
-        _y: i16,
-        _width: u16,
-        _height: u16,
+        window: BackendWindow,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
     ) -> BackendResult<()> {
+        self.record(format!(
+            "clear {} {} {} {} {}",
+            window.0, x, y, width, height
+        ));
         Ok(())
     }
 
@@ -553,6 +557,15 @@ impl Backend for NullBackend {
         pixel: Option<u32>,
     ) -> BackendResult<()> {
         self.record(format!("border {} {} {:?}", window.0, width, pixel));
+        Ok(())
+    }
+
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        self.record(format!("background {} {:?}", window.0, background));
         Ok(())
     }
 

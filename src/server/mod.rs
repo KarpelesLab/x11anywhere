@@ -110,6 +110,8 @@ pub struct WindowInfo {
     /// border-pixmap attribute: the pixmap the border tile was copied from
     /// (None = pixel border)
     pub border_pixmap: Option<u32>,
+    /// background-pixel / background-pixmap attribute
+    pub background: border::BackgroundAttr,
 }
 
 impl WindowInfo {
@@ -136,6 +138,7 @@ impl WindowInfo {
             colormap: 0x20,
             border_pixel: None,
             border_pixmap: None,
+            background: border::BackgroundAttr::None,
         }
     }
 
@@ -1065,7 +1068,10 @@ impl Server {
         (self.focused_window, self.focus_revert_to)
     }
 
-    /// Clear an area of a window
+    /// Clear an area of a window (ClearArea): paint it with the window
+    /// background (the backend leaves it alone for background None) and,
+    /// with `exposures`, send Expose for it. A zero width / height extends
+    /// the area to the window's right / bottom edge.
     pub fn clear_area(
         &mut self,
         window: Window,
@@ -1073,20 +1079,30 @@ impl Server {
         y: i16,
         width: u16,
         height: u16,
+        exposures: bool,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let Some(info) = self.window_info.get(&window) else {
+            return Ok(());
+        };
+        let (ww, wh) = (info.width as i32, info.height as i32);
+        let (x0, y0) = (x as i32, y as i32);
+        let x1 = if width == 0 { ww } else { x0 + width as i32 };
+        let y1 = if height == 0 { wh } else { y0 + height as i32 };
+        // Limit to the window interior
+        let (cx0, cy0) = (x0.max(0), y0.max(0));
+        let (cx1, cy1) = (x1.min(ww), y1.min(wh));
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return Ok(());
+        }
+        let (w, h) = ((cx1 - cx0) as u16, (cy1 - cy0) as u16);
         if let Some(&backend_window) = self.windows.get(&window) {
-            // If width/height are 0, use the window dimensions
-            let (w, h) = if width == 0 && height == 0 {
-                if let Some(info) = self.window_info.get(&window) {
-                    (info.width, info.height)
-                } else {
-                    return Ok(());
-                }
-            } else {
-                (width, height)
-            };
-            self.backend.clear_area(backend_window, x, y, w, h)?;
+            self.backend
+                .clear_area(backend_window, cx0 as i16, cy0 as i16, w, h)?;
             self.backend.flush()?;
+        }
+        if exposures && self.is_viewable(window) {
+            let event = dispatch::encode_expose_event(window, cx0 as u16, cy0 as u16, w, h, 0);
+            self.deliver_to_selectors(window, dispatch::event_mask::EXPOSURE, event);
         }
         Ok(())
     }

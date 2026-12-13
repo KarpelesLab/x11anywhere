@@ -624,8 +624,20 @@ struct WindowData {
     border_pixel: u32,
     /// Copy of the border pixmap tiling the border (0 = pixel border)
     border_tile: HBITMAP,
+    /// Background painted by ClearArea, resizes and new windows
+    background: WinBackground,
     /// SHAPE regions (bounding and clip become the window region)
     shapes: super::softraster::WindowShapes,
+}
+
+/// Window background (CWBackPixel / CWBackPixmap)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WinBackground {
+    None,
+    ParentRelative,
+    Pixel(u32),
+    /// Copy of the background pixmap (owned), tiled from the window origin
+    Tile(HBITMAP),
 }
 
 /// Text drawn with one font (font fallback)
@@ -1059,6 +1071,78 @@ impl WindowsBackend {
             RedrawWindow(hwnd, ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
         }
         Ok(())
+    }
+
+    /// Paint a rectangle (interior coordinates) of a window's backing
+    /// store with its background, following ParentRelative up the tree.
+    /// Background None leaves it alone; returns whether it painted.
+    unsafe fn paint_background(&self, id: usize, x: i32, y: i32, w: i32, h: i32) -> bool {
+        let Some(data) = self.windows.get(&id) else {
+            return false;
+        };
+        if w <= 0 || h <= 0 {
+            return false;
+        }
+        let (mut cur, mut ox, mut oy) = (data, 0i32, 0i32);
+        let brush = loop {
+            match cur.background {
+                WinBackground::None => return false,
+                WinBackground::Pixel(pixel) => {
+                    let (r, g, b) = color_to_rgb(pixel);
+                    break CreateSolidBrush(rgb(r, g, b));
+                }
+                WinBackground::Tile(tile) => {
+                    let mut bm: BITMAP = mem::zeroed();
+                    GetObjectW(
+                        tile,
+                        mem::size_of::<BITMAP>() as i32,
+                        &mut bm as *mut BITMAP as *mut _,
+                    );
+                    let (tw, th) = (bm.bmWidth.max(1), bm.bmHeight.max(1));
+                    SetBrushOrgEx(
+                        data.mem_dc,
+                        ox.rem_euclid(tw),
+                        oy.rem_euclid(th),
+                        ptr::null_mut(),
+                    );
+                    break CreatePatternBrush(tile);
+                }
+                WinBackground::ParentRelative => {
+                    // The parent's tile origin, in this window's coordinates
+                    let Some(parent) = cur.parent.and_then(|p| self.windows.get(&p)) else {
+                        return false;
+                    };
+                    ox -= cur.x + cur.border_width as i32;
+                    oy -= cur.y + cur.border_width as i32;
+                    cur = parent;
+                }
+            }
+        };
+        if brush == 0 {
+            return false;
+        }
+        let rect = RECT {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
+        FillRect(data.mem_dc, &rect, brush);
+        DeleteObject(brush);
+        true
+    }
+
+    /// Paint the area a window's backing store gained when it grew from
+    /// `old` to `new` (width, height) with its background
+    unsafe fn paint_grown_area(&self, id: usize, old: (u16, u16), new: (u16, u16)) {
+        let (ow, oh) = (old.0 as i32, old.1 as i32);
+        let (nw, nh) = (new.0 as i32, new.1 as i32);
+        if nw > ow {
+            self.paint_background(id, ow, 0, nw - ow, nh);
+        }
+        if nh > oh {
+            self.paint_background(id, 0, oh, ow.min(nw), nh - oh);
+        }
     }
 
     /// Get size of a pixmap's bitmap
@@ -2250,8 +2334,10 @@ impl WindowsBackend {
         SelectObject(data.mem_dc, new_bitmap);
         DeleteObject(data.mem_bitmap);
         data.mem_bitmap = new_bitmap;
+        let old = (data.width, data.height);
         data.width = width;
         data.height = height;
+        self.paint_grown_area(window.0, old, (width, height));
     }
 
     /// Point every window using `old` at `new` (after a cursor is rebuilt)
@@ -2430,14 +2516,17 @@ impl Backend for WindowsBackend {
             }
             let old_bitmap = SelectObject(mem_dc, mem_bitmap as isize);
 
-            // Fill backing store with white background
+            // Fill backing store with the background pixel (white without)
             let bg_rect = RECT {
                 left: 0,
                 top: 0,
                 right: params.width as i32,
                 bottom: params.height as i32,
             };
-            FillRect(mem_dc, &bg_rect, GetStockObject(WHITE_BRUSH) as HBRUSH);
+            let (r, g, b) = color_to_rgb(params.background_pixel.unwrap_or(0xff_ffff));
+            let bg_brush = CreateSolidBrush(rgb(r, g, b));
+            FillRect(mem_dc, &bg_rect, bg_brush);
+            DeleteObject(bg_brush);
 
             // Store mem_dc in GWLP_USERDATA so wnd_proc can access it for WM_PAINT
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, mem_dc as isize);
@@ -2466,6 +2555,9 @@ impl Backend for WindowsBackend {
                     border_width: params.border_width,
                     border_pixel,
                     border_tile: 0,
+                    background: params
+                        .background_pixel
+                        .map_or(WinBackground::None, WinBackground::Pixel),
                     shapes: Default::default(),
                 },
             );
@@ -2488,6 +2580,9 @@ impl Backend for WindowsBackend {
                 set_input_shape_entry(data.hwnd, &Default::default(), false);
                 if data.border_tile != 0 {
                     DeleteObject(data.border_tile);
+                }
+                if let WinBackground::Tile(tile) = data.background {
+                    DeleteObject(tile);
                 }
                 ReleaseDC(data.hwnd, data.hdc);
                 DestroyWindow(data.hwnd);
@@ -2627,18 +2722,17 @@ impl Backend for WindowsBackend {
     ) -> BackendResult<()> {
         unsafe {
             let data = self.get_window_data(window)?;
-            let hdc = data.mem_dc;
-
-            let rect = RECT {
-                left: x as i32,
-                top: y as i32,
-                right: x as i32 + width as i32,
-                bottom: y as i32 + height as i32,
+            let w = if width == 0 {
+                data.width as i32 - x as i32
+            } else {
+                width as i32
             };
-
-            let brush = GetStockObject(WHITE_BRUSH) as HBRUSH;
-            FillRect(hdc, &rect, brush);
-
+            let h = if height == 0 {
+                data.height as i32 - y as i32
+            } else {
+                height as i32
+            };
+            self.paint_background(window.0, x as i32, y as i32, w, h);
             Ok(())
         }
     }
@@ -3372,11 +3466,14 @@ impl Backend for WindowsBackend {
                                 }
                             }
 
+                            let old = (data.width, data.height);
                             data.width = width;
                             data.height = height;
+                            let id = *id;
+                            self.paint_grown_area(id, old, (width, height));
 
                             self.event_queue.push(BackendEvent::Configure {
-                                window: BackendWindow(*id),
+                                window: BackendWindow(id),
                                 x: 0,
                                 y: 0,
                                 width,
@@ -3821,6 +3918,41 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        unsafe {
+            let background = match background {
+                WindowBackground::None => WinBackground::None,
+                WindowBackground::ParentRelative => WinBackground::ParentRelative,
+                WindowBackground::Pixel(p) => WinBackground::Pixel(p & 0xff_ffff),
+                WindowBackground::Pixmap(pixmap) => {
+                    let (w, h) = self.pixmap_size(pixmap).ok_or("Pixmap not found")?;
+                    let &(src_dc, _) = self.pixmaps.get(&pixmap).ok_or("Pixmap not found")?;
+                    let tile = copy_bitmap_from_dc(src_dc, w, h);
+                    if tile == 0 {
+                        return Err("Failed to copy the background pixmap".into());
+                    }
+                    WinBackground::Tile(tile)
+                }
+            };
+            let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
+            let old = std::mem::replace(&mut data.background, background);
+            if let WinBackground::Tile(tile) = old {
+                DeleteObject(tile);
+            }
+            let (hwnd, w, h) = (data.hwnd, data.width, data.height);
+            if IsWindowVisible(hwnd) == 0 {
+                // Contents of an unmapped window are undefined: show the
+                // new background when it gets mapped
+                self.paint_background(window.0, 0, 0, w as i32, h as i32);
+            }
+            Ok(())
+        }
+    }
+
     fn set_window_border_pixmap(
         &mut self,
         window: BackendWindow,
@@ -3991,11 +4123,14 @@ impl Backend for WindowsBackend {
                                 }
                             }
 
+                            let old = (data.width, data.height);
                             data.width = width;
                             data.height = height;
+                            let id = *id;
+                            self.paint_grown_area(id, old, (width, height));
 
                             return Ok(BackendEvent::Configure {
-                                window: BackendWindow(*id),
+                                window: BackendWindow(id),
                                 x: 0,
                                 y: 0,
                                 width,

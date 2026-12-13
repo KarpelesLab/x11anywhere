@@ -642,6 +642,25 @@ impl CursorColor {
     }
 }
 
+/// Background of a window (CWBackPixel / CWBackPixmap), used to paint
+/// ClearArea and exposed areas
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowBackground {
+    /// No background (the default): ClearArea and exposures leave the
+    /// window contents alone
+    #[default]
+    None,
+    /// The parent's background, with the tile origin at the parent's
+    /// origin (None if the parent has none)
+    ParentRelative,
+    /// A solid pixel
+    Pixel(u32),
+    /// Tiled with a backend pixmap, the tile origin at the window's
+    /// origin. The pixmap contents are copied when set (the pixmap may be
+    /// freed or changed afterwards).
+    Pixmap(usize),
+}
+
 /// Window creation parameters
 #[derive(Debug, Clone)]
 pub struct WindowParams {
@@ -918,7 +937,9 @@ pub trait Backend: Send {
 
     // Drawing operations
 
-    /// Clear an area of a window
+    /// Clear an area of a window: paint it with the window background
+    /// (see `set_window_background`; nothing for background None). A zero
+    /// width / height extends to the window's right / bottom edge.
     fn clear_area(
         &mut self,
         window: BackendWindow,
@@ -1440,6 +1461,20 @@ pub trait Backend: Send {
         pixel: Option<u32>,
     ) -> BackendResult<()> {
         let _ = (window, width, pixel);
+        Ok(())
+    }
+
+    /// Set the background of `window` (ChangeWindowAttributes /
+    /// CreateWindow CWBackPixel, CWBackPixmap). Nothing is repainted:
+    /// the background is used by later `clear_area` calls and exposures.
+    /// Backends that keep window contents themselves may fill an unmapped
+    /// window with it (its contents are undefined until it is mapped).
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        let _ = (window, background);
         Ok(())
     }
 

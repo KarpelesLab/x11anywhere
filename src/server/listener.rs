@@ -976,6 +976,11 @@ fn handle_create_window<S: Write>(
     if server.window_limit_reached(client_id) {
         return send_x_error(stream, error_code::BAD_ALLOC, sequence, 0, 1);
     }
+    if let Err((code, value)) =
+        server.check_new_window_attributes(Window::new(parent), window_class, &attrs)
+    {
+        return send_x_error(stream, code, sequence, value, 1);
+    }
     server.create_window(
         client_id,
         Window::new(wid),
@@ -2565,6 +2570,9 @@ fn handle_change_window_attributes<S: Write>(
     if !server.window_exists(window) {
         return send_x_error(stream, error_code::BAD_WINDOW, sequence, window_id, 2);
     }
+    if let Err((code, value)) = server.check_window_attribute_change(window, &attrs) {
+        return send_x_error(stream, code, sequence, value, 2);
+    }
     if let Some(mask) = attrs.event_mask {
         if !server.check_event_mask_access(window, client_id, mask) {
             return send_x_error(stream, error_code::BAD_ACCESS, sequence, 0, 2);
@@ -3482,7 +3490,7 @@ fn handle_clear_area<S: Write>(
         return Ok(());
     }
 
-    let _exposures = header[1] != 0;
+    let exposures = header[1] != 0;
     let window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let x = i16::from_le_bytes([data[4], data[5]]);
     let y = i16::from_le_bytes([data[6], data[7]]);
@@ -3496,11 +3504,18 @@ fn handle_clear_area<S: Write>(
         y,
         width,
         height,
-        _exposures
+        exposures
     );
 
     let mut server = server.lock().unwrap();
-    server.clear_area(crate::protocol::Window::new(window), x, y, width, height)?;
+    server.clear_area(
+        crate::protocol::Window::new(window),
+        x,
+        y,
+        width,
+        height,
+        exposures,
+    )?;
 
     // No reply for ClearArea
     Ok(())

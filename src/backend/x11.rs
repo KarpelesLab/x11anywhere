@@ -138,6 +138,18 @@ fn change_window_attribute_request(window: u32, mask: u32, value: u32) -> Vec<u8
     req
 }
 
+/// Build a ClearArea request (opcode 61) without exposures
+fn clear_area_request(window: u32, x: i16, y: i16, width: u16, height: u16) -> Vec<u8> {
+    let mut req = vec![61, 0];
+    req.extend_from_slice(&4u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req.extend_from_slice(&width.to_le_bytes());
+    req.extend_from_slice(&height.to_le_bytes());
+    req
+}
+
 /// Build a CopyPlane request (opcode 63)
 #[allow(clippy::too_many_arguments)]
 fn copy_plane_request(
@@ -1463,13 +1475,15 @@ impl Backend for X11Backend {
 
     fn clear_area(
         &mut self,
-        _window: BackendWindow,
-        _x: i16,
-        _y: i16,
-        _width: u16,
-        _height: u16,
+        window: BackendWindow,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
     ) -> BackendResult<()> {
-        Ok(())
+        // The upstream window has the same background: let it paint
+        let server_wid = self.server_window(window)?;
+        self.send_request(&clear_area_request(server_wid, x, y, width, height))
     }
 
     fn draw_rectangle(
@@ -2968,6 +2982,28 @@ impl Backend for X11Backend {
             self.send_request(&change_window_attribute_request(server_wid, 0x8, pixel))?;
         }
         self.send_request(&border_width_request(server_wid, width))?;
+        self.flush()
+    }
+
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        // CWBackPixmap (None = 0, ParentRelative = 1, or a pixmap: the
+        // upstream server keeps the pixmap alive) or CWBackPixel
+        let (mask, value) = match background {
+            WindowBackground::None => (0x1, 0),
+            WindowBackground::ParentRelative => (0x1, 1),
+            WindowBackground::Pixel(pixel) => (0x2, pixel),
+            WindowBackground::Pixmap(pixmap) => (
+                0x1,
+                self.server_pixmap_id(Some(pixmap))
+                    .ok_or("Unknown background pixmap")?,
+            ),
+        };
+        self.send_request(&change_window_attribute_request(server_wid, mask, value))?;
         self.flush()
     }
 

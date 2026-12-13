@@ -368,6 +368,8 @@ struct Crossing {
 /// Window attributes from a CreateWindow / ChangeWindowAttributes value list
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowAttributes {
+    /// background-pixmap (0 = None, 1 = ParentRelative)
+    pub background_pixmap: Option<u32>,
     pub background_pixel: Option<u32>,
     pub border_pixel: Option<u32>,
     /// border-pixmap (0 = CopyFromParent)
@@ -403,6 +405,7 @@ impl WindowAttributes {
             ]);
             offset += 4;
             match bit {
+                0 => attrs.background_pixmap = Some(v),
                 1 => attrs.background_pixel = Some(v),
                 2 => attrs.border_pixmap = Some(v),
                 3 => attrs.border_pixel = Some(v),
@@ -415,7 +418,7 @@ impl WindowAttributes {
                 12 => attrs.do_not_propagate_mask = Some(v),
                 13 => attrs.colormap = Some(v),
                 14 => attrs.cursor = Some(v),
-                _ => {} // background-pixmap, backing-planes/pixel
+                _ => {} // backing-planes/pixel
             }
         }
         attrs
@@ -1386,6 +1389,7 @@ impl Server {
         if let (Some(pixmap), None) = (attrs.border_pixmap, attrs.border_pixel) {
             self.set_border_pixmap(window, pixmap)?;
         }
+        self.apply_window_background(window, attrs)?;
         if let Some(mask) = attrs.event_mask {
             self.set_client_event_mask(window, client, mask);
         }

@@ -326,6 +326,27 @@ impl Canvas {
         self.paint(&mut spans, function, pixel);
     }
 
+    /// Fill a rectangle with copies of `tile` (a window background
+    /// pixmap), the tile origin at `origin` in canvas coordinates.
+    pub fn tile_rect(&mut self, x: i32, y: i32, w: i32, h: i32, tile: &Canvas, origin: (i32, i32)) {
+        let (ox, oy) = origin;
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = x.saturating_add(w).min(self.width);
+        let y1 = y.saturating_add(h).min(self.height);
+        let (tw, th) = (tile.width, tile.height);
+        let tile_mask = tile.value_mask();
+        for yy in y0..y1 {
+            let trow = ((yy - oy).rem_euclid(th) * tw) as usize;
+            let row = (yy * self.width) as usize;
+            for xx in x0..x1 {
+                let tx = (xx - ox).rem_euclid(tw) as usize;
+                let value = tile.data[trow + tx] & tile_mask;
+                self.data[row + xx as usize] = self.store(value);
+            }
+        }
+    }
+
     /// Fill a rectangle with the raw stored value 0 ("unpainted").
     pub fn clear_rect(&mut self, x: i32, y: i32, w: i32, h: i32) {
         let x0 = x.max(0);
@@ -2104,6 +2125,26 @@ mod tests {
         assert!(covered(&mut st.on, 5, 3));
         assert!(covered(&mut st.off, 5, 4));
         assert_eq!(st.on.pixel_count() + st.off.pixel_count(), 11);
+    }
+
+    #[test]
+    fn tile_rect_uses_tile_origin() {
+        let mut tile = Canvas::new(2, 2, 24);
+        tile.fill_rect(0, 0, 1, 1, GCFunction::Copy, 0x111111);
+        tile.fill_rect(1, 0, 1, 1, GCFunction::Copy, 0x222222);
+        tile.fill_rect(0, 1, 1, 1, GCFunction::Copy, 0x333333);
+        tile.fill_rect(1, 1, 1, 1, GCFunction::Copy, 0x444444);
+        let mut c = Canvas::new(5, 5, 24);
+        // Origin at (1, 1): (1, 1) is the tile's (0, 0)
+        c.tile_rect(1, 0, 10, 3, &tile, (1, 1));
+        assert_eq!(c.get_pixel(1, 1), Some(0x111111));
+        assert_eq!(c.get_pixel(2, 1), Some(0x222222));
+        assert_eq!(c.get_pixel(2, 2), Some(0x444444));
+        assert_eq!(c.get_pixel(3, 2), Some(0x333333));
+        assert_eq!(c.get_pixel(1, 0), Some(0x333333));
+        assert!(c.is_painted(4, 2));
+        assert!(!c.is_painted(0, 0));
+        assert!(!c.is_painted(1, 3));
     }
 
     #[test]

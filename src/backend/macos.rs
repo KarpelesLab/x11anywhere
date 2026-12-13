@@ -509,8 +509,8 @@ struct WindowData {
     /// Copy of the border pixmap tiling the border (backend pixmap handle,
     /// owned by the window); replaces the pixel
     border_tile: Option<usize>,
-    /// Background pixel (None: not set)
-    background: Option<u32>,
+    /// Background (CWBackPixel / CWBackPixmap)
+    background: MacBackground,
     /// InputOnly windows neither draw nor obscure their siblings
     input_only: bool,
     /// Stacking position among siblings (higher = above)
@@ -527,6 +527,25 @@ struct WindowData {
 struct ShapeMasks {
     bounding: Option<Vec<Rect>>,
     clip: Option<Vec<Rect>>,
+}
+
+/// Window background
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacBackground {
+    None,
+    ParentRelative,
+    Pixel(u32),
+    /// Copy of the background pixmap (backend pixmap handle, owned by the
+    /// window), tiled from the window origin
+    Tile(usize),
+}
+
+impl MacBackground {
+    fn from_pixel(pixel: Option<u32>) -> Self {
+        pixel.map_or(MacBackground::None, |p| {
+            MacBackground::Pixel(p & 0x00ff_ffff)
+        })
+    }
 }
 
 /// The child windows sharing a top-level buffer, as a clip tree
@@ -840,19 +859,57 @@ impl MacOSBackend {
         Ok(())
     }
 
-    /// Fill `rect` (window coordinates) of a window with its background
-    /// (white when it has none), clipped like any drawing (ClipByChildren)
-    fn paint_background(&mut self, id: usize, rect: Rect) -> BackendResult<()> {
+    /// Fill `rect` (window coordinates) of a window with its background,
+    /// clipped like any drawing (ClipByChildren). ParentRelative uses the
+    /// parent's background, tiled from the parent's origin. Background None
+    /// paints white when `none_white` (exposures of a shared buffer, whose
+    /// old contents are gone) and nothing otherwise (ClearArea).
+    fn paint_background(&mut self, id: usize, rect: Rect, none_white: bool) -> BackendResult<()> {
         let Some(data) = self.windows.get(&id) else {
             return Ok(());
         };
         if data.input_only || rect.is_empty() {
             return Ok(());
         }
-        let gc = BackendGC {
-            foreground: data.background.unwrap_or(0x00ff_ffff) & 0x00ff_ffff,
-            ..Default::default()
-        };
+        let mut gc = BackendGC::default();
+        let (mut cur, mut ox, mut oy) = (data, 0i32, 0i32);
+        loop {
+            match cur.background {
+                MacBackground::Pixel(p) => {
+                    gc.foreground = p;
+                    break;
+                }
+                MacBackground::Tile(tile) => {
+                    gc.fill_style = FillStyle::Tiled;
+                    gc.tile = Some(tile);
+                    gc.ts_x_origin = ox.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    gc.ts_y_origin = oy.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                    break;
+                }
+                MacBackground::ParentRelative => {
+                    let parent = cur.parent_backend_id.and_then(|p| self.windows.get(&p));
+                    match parent {
+                        Some(parent) => {
+                            // The parent's tile origin, in this window's
+                            // coordinates
+                            ox -= cur.x as i32 + cur.border_width as i32;
+                            oy -= cur.y as i32 + cur.border_width as i32;
+                            cur = parent;
+                        }
+                        None if none_white => {
+                            gc.foreground = 0x00ff_ffff;
+                            break;
+                        }
+                        None => return Ok(()),
+                    }
+                }
+                MacBackground::None if none_white => {
+                    gc.foreground = 0x00ff_ffff;
+                    break;
+                }
+                MacBackground::None => return Ok(()),
+            }
+        }
         let t = self.set_gc(BackendDrawable::Window(BackendWindow(id)), &gc)?;
         unsafe {
             macos_backend_fill_rectangle(
@@ -882,7 +939,7 @@ impl MacOSBackend {
         let Some(rect) = rect.intersect(&interior) else {
             return Ok(());
         };
-        self.paint_background(id, rect)?;
+        self.paint_background(id, rect, true)?;
         if expose_self {
             self.event_queue.push(BackendEvent::Expose {
                 window: BackendWindow(id),
@@ -927,9 +984,9 @@ impl MacOSBackend {
         if data.parent_backend_id.is_none() {
             return Ok(());
         }
-        if data.background.is_some() {
+        if data.background != MacBackground::None {
             let rect = Rect::new(0, 0, data.width as i32, data.height as i32);
-            self.paint_background(id, rect)?;
+            self.paint_background(id, rect, false)?;
         }
         self.draw_border(id)?;
         let children: Vec<usize> = self
@@ -1259,7 +1316,7 @@ impl Backend for MacOSBackend {
                     border_width: params.border_width,
                     border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
                     border_tile: None,
-                    background: params.background_pixel,
+                    background: MacBackground::from_pixel(params.background_pixel),
                     input_only: params.class == WindowClass::InputOnly,
                     stack,
                     mapped: false,
@@ -1308,7 +1365,7 @@ impl Backend for MacOSBackend {
                     border_width: params.border_width,
                     border_pixel: params.border_pixel.unwrap_or(0) & 0xff_ffff,
                     border_tile: None,
-                    background: params.background_pixel,
+                    background: MacBackground::from_pixel(params.background_pixel),
                     input_only: params.class == WindowClass::InputOnly,
                     stack: 0,
                     mapped: false,
@@ -1332,6 +1389,9 @@ impl Backend for MacOSBackend {
                 }
             }
             if let Some(tile) = data.border_tile {
+                self.free_pixmap(tile)?;
+            }
+            if let MacBackground::Tile(tile) = data.background {
                 self.free_pixmap(tile)?;
             }
         }
@@ -1497,7 +1557,7 @@ impl Backend for MacOSBackend {
         } else {
             height as i32
         };
-        self.paint_background(window.0, Rect::new(x as i32, y as i32, w, h))
+        self.paint_background(window.0, Rect::new(x as i32, y as i32, w, h), false)
     }
 
     fn draw_rectangle(
@@ -2156,6 +2216,36 @@ impl Backend for MacOSBackend {
             }
         }
         self.draw_border(window.0)
+    }
+
+    fn set_window_background(
+        &mut self,
+        window: BackendWindow,
+        background: WindowBackground,
+    ) -> BackendResult<()> {
+        if !self.windows.contains_key(&window.0) {
+            return Err("Window not found".into());
+        }
+        let background = match background {
+            WindowBackground::None => MacBackground::None,
+            WindowBackground::ParentRelative => MacBackground::ParentRelative,
+            WindowBackground::Pixel(p) => MacBackground::Pixel(p & 0x00ff_ffff),
+            WindowBackground::Pixmap(pixmap) => MacBackground::Tile(self.copy_pixmap(pixmap)?),
+        };
+        let Some(data) = self.windows.get_mut(&window.0) else {
+            return Ok(());
+        };
+        let old = std::mem::replace(&mut data.background, background);
+        let (mapped, w, h) = (data.mapped, data.width as i32, data.height as i32);
+        if let MacBackground::Tile(tile) = old {
+            self.free_pixmap(tile)?;
+        }
+        if !mapped {
+            // Contents of an unmapped window are undefined: show the new
+            // background when it gets mapped
+            self.paint_background(window.0, Rect::new(0, 0, w, h), false)?;
+        }
+        Ok(())
     }
 
     fn set_window_border_pixmap(
