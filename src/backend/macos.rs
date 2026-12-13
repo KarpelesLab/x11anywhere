@@ -4,7 +4,7 @@
 //! around native Cocoa and Core Graphics APIs. The Swift code handles all
 //! Cocoa interactions and exposes a C API that Rust calls via FFI.
 
-use super::region::{self, Area, ClipNode, ClipTree, Rect};
+use super::region::{self, Area, ClipNode, ClipTree, Rect, ShapeRegion};
 use super::xlfd::{parse_font_name, FontRequest, FontTable};
 use super::*;
 use crate::protocol::*;
@@ -519,10 +519,33 @@ struct WindowData {
     mapped: bool,
 }
 
+/// SHAPE bounding and clip regions of a window (interior-relative,
+/// disjoint rectangles; None = not shaped). Kept for every window: child
+/// windows are masked by `backend::region`, top-levels natively (Swift),
+/// and the regions stay valid when a window is reparented.
+#[derive(Debug, Default, PartialEq)]
+struct ShapeMasks {
+    bounding: Option<Vec<Rect>>,
+    clip: Option<Vec<Rect>>,
+}
+
 /// The child windows sharing a top-level buffer, as a clip tree
-impl ClipTree for HashMap<usize, WindowData> {
+struct ClipView<'a> {
+    windows: &'a HashMap<usize, WindowData>,
+    shapes: &'a HashMap<usize, ShapeMasks>,
+}
+
+impl ClipTree for ClipView<'_> {
+    fn clip_shape(&self, id: usize, kind: ShapeRegion) -> Option<&[Rect]> {
+        let s = self.shapes.get(&id)?;
+        match kind {
+            ShapeRegion::Bounding => s.bounding.as_deref(),
+            ShapeRegion::Clip => s.clip.as_deref(),
+        }
+    }
+
     fn clip_node(&self, id: usize) -> Option<ClipNode> {
-        let d = self.get(&id)?;
+        let d = self.windows.get(&id)?;
         Some(ClipNode {
             parent: d.parent_backend_id,
             x: d.x as i32,
@@ -537,7 +560,8 @@ impl ClipTree for HashMap<usize, WindowData> {
     }
 
     fn clip_children(&self, id: usize) -> Vec<usize> {
-        self.iter()
+        self.windows
+            .iter()
             .filter(|(_, d)| d.parent_backend_id == Some(id))
             .map(|(&k, _)| k)
             .collect()
@@ -592,6 +616,9 @@ pub struct MacOSBackend {
     /// Stacking counter for child windows (raise: +, lower: -)
     stack_seq: i64,
 
+    /// SHAPE bounding/clip regions per window (see ShapeMasks)
+    shapes: HashMap<usize, ShapeMasks>,
+
     /// Clip regions of windows (see backend::region), cleared whenever the
     /// window tree changes
     clip_cache: RefCell<HashMap<(usize, u8), Vec<Rect>>>,
@@ -618,6 +645,7 @@ impl MacOSBackend {
             debug: false,
             cursor_hidden: false,
             stack_seq: 0,
+            shapes: HashMap::new(),
             clip_cache: RefCell::new(HashMap::new()),
         }
     }
@@ -718,7 +746,11 @@ impl MacOSBackend {
         if let Some(r) = self.clip_cache.borrow().get(&key) {
             return r.clone();
         }
-        let r = region::visible_region(&self.windows, id, what);
+        let view = ClipView {
+            windows: &self.windows,
+            shapes: &self.shapes,
+        };
+        let r = region::visible_region(&view, id, what);
         self.clip_cache.borrow_mut().insert(key, r.clone());
         r
     }
@@ -930,6 +962,27 @@ impl MacOSBackend {
                 d.height as i32 + 2 * bw,
             ),
         ))
+    }
+
+    /// Repaint after the bounding or clip shape of a child window changed
+    /// (the clip regions were already invalidated). Bounding: the parent
+    /// area under the window's outer rectangle is repainted and exposed,
+    /// which repaints and exposes the window inside its new shape (and
+    /// siblings it uncovered). Clip: the window's border (now covering
+    /// interior - clip) and its interior (exposed) are repainted.
+    fn repaint_child_shape(&mut self, id: usize, kind: ShapeKind) -> BackendResult<()> {
+        let Some((parent, outer)) = self.mapped_child_outer(id) else {
+            return Ok(());
+        };
+        if kind == ShapeKind::Bounding {
+            return self.repaint_area(parent, outer, true);
+        }
+        let Some(d) = self.windows.get(&id) else {
+            return Ok(());
+        };
+        let interior = Rect::new(0, 0, d.width as i32, d.height as i32);
+        self.draw_border(id)?;
+        self.repaint_area(id, interior, true)
     }
 
     /// Raise (or lower, with `below`) a window among its siblings
@@ -1269,6 +1322,7 @@ impl Backend for MacOSBackend {
 
     fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
         let uncovered = self.mapped_child_outer(window.0);
+        self.shapes.remove(&window.0);
         if let Some(data) = self.windows.remove(&window.0) {
             self.invalidate_clip();
             // Only destroy the NSWindow for top-level windows
@@ -2149,9 +2203,38 @@ impl Backend for MacOSBackend {
         rects: Option<&[Rectangle]>,
     ) -> BackendResult<()> {
         let data = self.windows.get(&window.0).ok_or("Window not found")?;
-        // Child windows are drawn into their top-level's buffer: their
-        // shapes only affect pointer hit-testing, which the server does
-        if data.parent_backend_id.is_some() {
+        let (toplevel, swift_id) = (data.parent_backend_id.is_none(), data.swift_id);
+        // Bounding and clip shapes are stored for every window: child
+        // windows (drawn into their top-level's buffer) are masked by the
+        // clip regions of backend::region; input shapes of child windows
+        // only affect pointer hit-testing, which the server does
+        if kind != ShapeKind::Input {
+            let stored = rects.map(|r| {
+                let rects: Vec<Rect> = r
+                    .iter()
+                    .map(|r| Rect::new(r.x as i32, r.y as i32, r.width as i32, r.height as i32))
+                    .collect();
+                region::normalize(&rects)
+            });
+            let masks = self.shapes.entry(window.0).or_default();
+            let slot = if kind == ShapeKind::Bounding {
+                &mut masks.bounding
+            } else {
+                &mut masks.clip
+            };
+            let changed = *slot != stored;
+            *slot = stored;
+            if *masks == ShapeMasks::default() {
+                self.shapes.remove(&window.0);
+            }
+            if changed {
+                self.invalidate_clip();
+                if !toplevel {
+                    self.repaint_child_shape(window.0, kind)?;
+                }
+            }
+        }
+        if !toplevel {
             return Ok(());
         }
         let flat: Vec<i32> = rects
@@ -2166,7 +2249,7 @@ impl Backend for MacOSBackend {
             ShapeKind::Input => 2,
         };
         let result = unsafe {
-            macos_backend_set_window_shape(self.handle, data.swift_id, kind, flat.as_ptr(), count)
+            macos_backend_set_window_shape(self.handle, swift_id, kind, flat.as_ptr(), count)
         };
         if result != 0 {
             return Err("Failed to shape window".into());
