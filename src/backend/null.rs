@@ -525,6 +525,22 @@ impl Backend for NullBackend {
         Ok(())
     }
 
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let rects = rects.map(|r| {
+            r.iter()
+                .map(|r| format!("{},{},{}x{}", r.x, r.y, r.width, r.height))
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        self.record(format!("shape {} {:?} {:?}", window.0, kind, rects));
+        Ok(())
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         self.record(format!("cursor_visible {}", visible));
         Ok(())

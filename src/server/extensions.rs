@@ -90,6 +90,17 @@ impl ExtState {
     pub fn cursor_hidden(&self) -> bool {
         self.xfixes.cursor_hidden()
     }
+
+    /// Whether pointer input at (x, y), relative to the window's interior
+    /// origin, is inside the window's SHAPE bounding and input regions
+    pub fn shape_contains_input(&self, window: u32, x: i32, y: i32) -> bool {
+        self.shape.contains_input(window, x, y)
+    }
+}
+
+/// A window was mapped or reparented: re-apply its native shapes
+pub fn window_shape_reapply(server: &mut Server, window: Window) {
+    shape::reapply(server, window.id().get());
 }
 
 impl Server {
@@ -2689,6 +2700,78 @@ mod tests {
         // The last hider disconnects: the cursor comes back
         s.lock().unwrap().disconnect_client(2);
         assert_eq!(log.lock().unwrap().last().unwrap(), "cursor_visible true");
+    }
+
+    #[test]
+    fn shape_reaches_backend_and_hit_testing() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let mut srv = Server::new(Box::new(NullBackend::new().with_log(log.clone()))).unwrap();
+        srv.register_client();
+        srv.register_client();
+        let s = Arc::new(Mutex::new(srv));
+        window(&s, 0x200, ROOT, 0, 0, 100, 50, 0);
+        window(&s, 0x201, 0x200, 10, 10, 20, 20, 0);
+        let native = |w: u32| s.lock().unwrap().windows[&Window::new(w)].0;
+        let (n200, n201) = (native(0x200), native(0x201));
+        let shapes = || {
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|l| l.starts_with("shape"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let rects = |kind: u8, w: u32, r: &[u8]| {
+            let body = le(&[&[0, kind, 0, 0], &w.to_le_bytes(), &[0; 4], r]);
+            assert!(req(&s, SHAPE_MAJOR, 1, 1, &body).is_empty());
+        };
+        // Bounding shape: the left half of 0x200
+        rects(0, 0x200, &[0, 0, 0, 0, 50, 0, 50, 0]);
+        assert_eq!(
+            shapes(),
+            vec![format!("shape {} Bounding Some(\"0,0,50x50\")", n200)]
+        );
+        let at = |x, y| {
+            let g = s.lock().unwrap();
+            g.deepest_window_at(g.root_window(), x, y).id().get()
+        };
+        assert_eq!(at(20, 5), 0x200);
+        assert_eq!(at(70, 5), ROOT);
+        assert_eq!(at(15, 15), 0x201);
+        // Empty input shape: the child no longer takes pointer input
+        rects(2, 0x201, &[]);
+        assert_eq!(
+            shapes().last().unwrap(),
+            &format!("shape {} Input Some(\"\")", n201)
+        );
+        assert_eq!(at(15, 15), 0x200);
+        // Shapes are re-applied when the window is mapped again
+        log.lock().unwrap().clear();
+        s.lock().unwrap().unmap_window(Window::new(0x200)).unwrap();
+        s.lock().unwrap().map_window(Window::new(0x200), 1).unwrap();
+        assert_eq!(
+            shapes(),
+            vec![format!("shape {} Bounding Some(\"0,0,50x50\")", n200)]
+        );
+        // Offset moves the native shape; Mask None removes it
+        let off = le(&[
+            &[0, 0, 0, 0],
+            &0x200u32.to_le_bytes(),
+            &5i16.to_le_bytes(),
+            &[0, 0],
+        ]);
+        assert!(req(&s, SHAPE_MAJOR, 4, 1, &off).is_empty());
+        assert_eq!(
+            shapes().last().unwrap(),
+            &format!("shape {} Bounding Some(\"5,0,50x50\")", n200)
+        );
+        let mask = le(&[&[0, 0, 0, 0], &0x200u32.to_le_bytes(), &[0; 4], &[0; 4]]);
+        assert!(req(&s, SHAPE_MAJOR, 2, 1, &mask).is_empty());
+        assert_eq!(
+            shapes().last().unwrap(),
+            &format!("shape {} Bounding None", n200)
+        );
+        assert_eq!(at(70, 5), 0x200);
     }
 
     /// (major, extension) of every extension validated by the dispatcher

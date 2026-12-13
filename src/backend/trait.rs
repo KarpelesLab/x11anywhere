@@ -24,6 +24,19 @@ impl BackendCursor {
     pub const NONE: BackendCursor = BackendCursor(0);
 }
 
+/// Kind of a SHAPE extension region
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShapeKind {
+    /// Bounding region: the window (including its border) is only drawn
+    /// and only exists inside it
+    Bounding,
+    /// Clip region: the interior is only drawn inside it (the border is
+    /// not affected)
+    Clip,
+    /// Input region: the window only receives pointer input inside it
+    Input,
+}
+
 /// Standard X11 cursor shapes (from cursor font glyph indices)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
@@ -1453,6 +1466,22 @@ pub trait Backend: Send {
         parent: BackendWindow,
     ) -> BackendResult<()> {
         let _ = (window, parent);
+        Ok(())
+    }
+
+    /// Shape a native window (SHAPE extension). `rects` are relative to the
+    /// window's interior origin (a bounding shape may extend into the border,
+    /// i.e. have negative coordinates); None removes the shape of that kind.
+    /// The server calls this whenever a shape changes, and again for every
+    /// shaped kind after the window is mapped or reparented (backends that
+    /// re-create native windows can rely on that).
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let _ = (window, kind, rects);
         Ok(())
     }
 

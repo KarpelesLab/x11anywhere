@@ -1,13 +1,16 @@
-//! SHAPE extension (version 1.1): server-side region bookkeeping.
+//! SHAPE extension (version 1.1).
 //!
 //! Window shapes are tracked per window and kind (Bounding, Clip, Input).
-//! Backends are not asked to shape native windows; the extension only keeps
-//! consistent state so that queries and ShapeNotify events are correct.
+//! Every change is pushed to the backend (`Backend::set_window_shape`), and
+//! again when a shaped window is mapped or reparented, so that native windows
+//! are shaped. Pointer hit-testing (`Server::deepest_window_at`) honours the
+//! bounding and input shapes through `ShapeState::contains_input`.
 
 use super::region::{Rect, Region};
 use super::wire::{err, error, r16, r32, r8, ri16, Buf};
 use super::{queue_to, window_geometry, SHAPE_EVENT_BASE, SHAPE_MAJOR};
-use crate::protocol::{Drawable, Pixmap};
+use crate::backend::ShapeKind;
+use crate::protocol::{Drawable, Pixmap, Rectangle, Window};
 use crate::server::Server;
 use std::collections::{HashMap, HashSet};
 
@@ -49,6 +52,56 @@ impl ShapeState {
 
     pub fn explicit(&self, window: u32, kind: u8) -> Option<&Region> {
         self.regions.get(&(window, kind))
+    }
+
+    /// Whether pointer input at (x, y), relative to the window's interior
+    /// origin, falls inside the window's bounding and input shapes (the
+    /// caller has already checked the window's outer rectangle).
+    pub fn contains_input(&self, window: u32, x: i32, y: i32) -> bool {
+        [KIND_BOUNDING, KIND_INPUT].iter().all(|&k| {
+            self.explicit(window, k)
+                .is_none_or(|r| r.contains_point(x, y))
+        })
+    }
+}
+
+fn backend_kind(kind: u8) -> ShapeKind {
+    match kind {
+        KIND_BOUNDING => ShapeKind::Bounding,
+        KIND_CLIP => ShapeKind::Clip,
+        _ => ShapeKind::Input,
+    }
+}
+
+/// Push the shape of one kind of a window to its native window
+fn push_to_backend(server: &mut Server, window: u32, kind: u8) {
+    let Some(&native) = server.windows.get(&Window::new(window)) else {
+        return;
+    };
+    let rects: Option<Vec<Rectangle>> = server.ext.shape.explicit(window, kind).map(|r| {
+        r.rects()
+            .iter()
+            .map(|r| {
+                let (x, y, w, h) = r.to_wire();
+                Rectangle::new(x, y, w, h)
+            })
+            .collect()
+    });
+    if let Err(e) = server
+        .backend
+        .set_window_shape(native, backend_kind(kind), rects.as_deref())
+    {
+        log::warn!("Backend failed to shape window 0x{:x}: {}", window, e);
+    }
+}
+
+/// Re-apply the explicit shapes of a window to its native window (after it
+/// was mapped or reparented: backends may have re-created it)
+pub fn reapply(server: &mut Server, window: u32) {
+    for kind in [KIND_BOUNDING, KIND_CLIP, KIND_INPUT] {
+        if server.ext.shape.is_shaped(window, kind) {
+            push_to_backend(server, window, kind);
+        }
     }
 }
 
@@ -101,6 +154,7 @@ pub fn apply(server: &mut Server, window: u32, kind: u8, op: u8, src: Option<Reg
             server.ext.shape.regions.remove(&key);
         }
     }
+    push_to_backend(server, window, kind);
     send_notify(server, window, kind);
 }
 
@@ -284,6 +338,7 @@ pub fn handle(
             let (dx, dy) = (ri16(data, 8) as i32, ri16(data, 10) as i32);
             if let Some(r) = server.ext.shape.regions.get_mut(&(window, kind)) {
                 r.translate(dx, dy);
+                push_to_backend(server, window, kind);
                 send_notify(server, window, kind);
             }
         }

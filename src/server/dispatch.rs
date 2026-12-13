@@ -1104,11 +1104,17 @@ impl Server {
             self.window_info.get(child).is_some_and(|info| {
                 let w = info.width as i32 + 2 * info.border_width as i32;
                 let h = info.height as i32 + 2 * info.border_width as i32;
+                let bw = info.border_width as i32;
                 info.mapped
                     && x >= info.x as i32
                     && y >= info.y as i32
                     && x < info.x as i32 + w
                     && y < info.y as i32 + h
+                    && self.ext.shape_contains_input(
+                        child.id().get(),
+                        x - info.x as i32 - bw,
+                        y - info.y as i32 - bw,
+                    )
             })
         })
     }
@@ -1449,6 +1455,7 @@ impl Server {
         if let Some(info) = self.window_info.get_mut(&window) {
             info.mapped = true;
         }
+        super::extensions::window_shape_reapply(self, window);
         self.notify_structure(window, |ev| {
             encode_map_notify(ev, window, override_redirect)
         });
@@ -1682,6 +1689,7 @@ impl Server {
             self.backend
                 .reparent_window(backend_window, parent_backend, x, y)?;
         }
+        super::extensions::window_shape_reapply(self, window);
         log::debug!(
             "Reparented window 0x{:x} to parent 0x{:x} at ({}, {})",
             window.id().get(),
