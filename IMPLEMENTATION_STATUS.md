@@ -266,7 +266,7 @@ This document tracks the implementation status of X11 protocol features across d
 | DRI2 | ❌ Not Implemented | - | Direct Rendering Infrastructure 2 |
 | DRI3 | ❌ Not Implemented | - | Direct Rendering Infrastructure 3 |
 | GLX | ❌ Not Implemented | - | OpenGL for X11 |
-| MIT-SHM | ✅ Implemented (Unix) | 1.2 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage; shared pixmaps (CreatePixmap): segment uploaded before requests that use the pixmap, drawing read back into the segment after (shadow copy skips unchanged uploads; RENDER pictures not synced); AttachFd/CreateSegment with SCM_RIGHTS fd passing on the Unix socket (memfd on Linux). Not registered on non-Unix |
+| MIT-SHM | ✅ Implemented (Unix) | 1.2 | SysV Attach (read-only honoured, perms checked)/Detach/PutImage (sub-image, ShmCompletion)/GetImage; shared pixmaps (CreatePixmap): segment uploaded before requests that use the pixmap, drawing read back into the segment after (shadow copy skips unchanged uploads; RENDER alpha shadow kept in sync both ways); AttachFd/CreateSegment with SCM_RIGHTS fd passing on the Unix socket (memfd on Linux). Not registered on non-Unix |
 | Present | ❌ Not Implemented | - | Vsynced presentation |
 | RANDR | 🟡 Partial | 1.5 | QueryVersion, GetScreenResources, GetOutputInfo, GetCrtcInfo, Gamma, Providers |
 | Record | ❌ Not Implemented | - | Input recording/playback |
