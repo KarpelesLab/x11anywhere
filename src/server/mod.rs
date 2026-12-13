@@ -1886,28 +1886,49 @@ impl Server {
         }
     }
 
-    /// Open a font. Fonts the backend does not know are drawn (and
-    /// measured) with its default font.
-    pub fn open_font(&mut self, font_id: u32, font_name: &str) {
-        log::debug!("Opening font: id=0x{:x}, name={}", font_id, font_name);
-        let _ = self.backend.open_font(font_id, font_name);
-        let metrics = match self.load_font_metrics(font_name) {
+    /// The name font `name` opens as: `name` itself if a font of that
+    /// name exists, the first ListFonts match for a pattern with
+    /// wildcards, `None` if no font matches (BadName)
+    pub fn resolve_font_name(&mut self, name: &str) -> Option<String> {
+        if !crate::backend::xlfd::has_wildcards(name) && self.fonts.cached(name).is_some() {
+            return Some(name.to_string());
+        }
+        let first = self.list_fonts(name, 1).into_iter().next()?;
+        if crate::backend::xlfd::has_wildcards(name) {
+            Some(first)
+        } else {
+            Some(name.to_string())
+        }
+    }
+
+    /// Open a font. Returns false, creating nothing, if no font matches
+    /// `font_name` (BadName). A pattern opens its first ListFonts match.
+    /// Fonts listed but unknown to the backend (an alias missing upstream)
+    /// are drawn (and measured) with its default font.
+    pub fn open_font(&mut self, font_id: u32, font_name: &str) -> bool {
+        let Some(name) = self.resolve_font_name(font_name) else {
+            log::debug!("OpenFont: no font matches {:?}", font_name);
+            return false;
+        };
+        log::debug!(
+            "Opening font: id=0x{:x}, name={:?} as {:?}",
+            font_id,
+            font_name,
+            name
+        );
+        let _ = self.backend.open_font(font_id, &name);
+        let metrics = match self.load_font_metrics(&name) {
             Some(m) => m,
             None => {
                 log::debug!(
                     "Font {:?} unknown to the backend; using the default font",
-                    font_name
+                    name
                 );
                 self.default_font_metrics()
             }
         };
-        self.fonts.insert(
-            font_id,
-            FontInfo {
-                name: font_name.to_string(),
-                metrics,
-            },
-        );
+        self.fonts.insert(font_id, FontInfo { name, metrics });
+        true
     }
 
     /// Close a font
@@ -1985,37 +2006,48 @@ impl Server {
     }
 
     /// List fonts matching a pattern (X11 syntax: case-insensitive, `*`
-    /// matches any sequence, `?` any one character). Backends with their
-    /// own font catalogue (the X11 backend) answer; otherwise the built-in
-    /// names, which every backend maps to a native font, are matched.
+    /// matches any sequence, `?` any one character).
+    ///
+    /// Backends with their own font catalogue (the X11 backend: the
+    /// upstream server's fonts) answer, completed with the standard
+    /// aliases (`fixed`, `cursor`, `9x15`, ...) the upstream server lacks.
+    /// Otherwise the catalogue is the built-in names plus scalable names
+    /// for the backend's native fonts ([`Backend::list_system_fonts`]),
+    /// all of which every backend maps to a native font.
     pub fn list_fonts(&mut self, pattern: &str, max_names: u16) -> Vec<String> {
-        if let Ok(Some(names)) = self.backend.list_font_names(pattern, max_names) {
+        use crate::backend::xlfd;
+        if let Ok(Some(mut names)) = self.backend.list_font_names(pattern, max_names) {
+            for alias in xlfd::standard_font_names() {
+                if names.len() >= max_names as usize {
+                    break;
+                }
+                if xlfd::font_pattern_matches(pattern, &alias)
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case(&alias))
+                {
+                    names.push(alias);
+                }
+            }
             return names;
         }
-        const BUILTIN_FONTS: &[&str] = &[
-            "fixed",
-            "6x10",
-            "6x12",
-            "6x13",
-            "7x13",
-            "7x14",
-            "8x13",
-            "8x16",
-            "9x15",
-            "9x18",
-            "10x20",
-            "cursor",
-            "-misc-fixed-medium-r-normal--13-120-75-75-c-80-iso8859-1",
-            "-misc-fixed-medium-r-normal--15-140-75-75-c-90-iso8859-1",
-            "-misc-fixed-bold-r-normal--13-120-75-75-c-80-iso8859-1",
-            "-misc-fixed-bold-r-normal--15-140-75-75-c-90-iso8859-1",
-        ];
-        BUILTIN_FONTS
-            .iter()
-            .filter(|font| text::font_pattern_matches(pattern, font))
-            .take(max_names as usize)
-            .map(|s| s.to_string())
-            .collect()
+        let catalogue = self.font_catalogue();
+        xlfd::match_font_catalogue(pattern, &catalogue, max_names)
+    }
+
+    /// Font names of backends without their own catalogue (see
+    /// [`Self::list_fonts`])
+    fn font_catalogue(&mut self) -> std::sync::Arc<Vec<String>> {
+        use crate::backend::xlfd;
+        if let Some(c) = &self.fonts.catalogue {
+            return c.clone();
+        }
+        let mut names = xlfd::builtin_font_names();
+        match self.backend.list_system_fonts() {
+            Ok(fonts) => names.extend(fonts.iter().flat_map(xlfd::native_font_names)),
+            Err(e) => log::debug!("Native font enumeration failed: {}", e),
+        }
+        let catalogue = std::sync::Arc::new(xlfd::dedup_names(names));
+        self.fonts.catalogue = Some(catalogue.clone());
+        catalogue
     }
 
     /// Convert RGB values (0-65535 range) to a pixel value

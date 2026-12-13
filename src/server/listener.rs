@@ -442,15 +442,10 @@ fn handle_client<S: TimeoutStream>(
                 43 => handle_get_input_focus(&mut stream, &header, &request_data, &server)?,
                 44 => handle_query_keymap(&mut stream, &header, &request_data, &server)?,
                 45 => {
-                    handle_open_font(&mut stream, &header, &request_data, &server)?;
-                    // Track font for cleanup on disconnect
-                    if request_data.len() >= 4 {
-                        let fid = u32::from_le_bytes([
-                            request_data[0],
-                            request_data[1],
-                            request_data[2],
-                            request_data[3],
-                        ]);
+                    // Track the font for cleanup on disconnect
+                    if let Some(fid) =
+                        handle_open_font(&mut stream, &header, &request_data, &server)?
+                    {
                         let mut server = server.lock().unwrap();
                         server.track_font(client_id, fid);
                     }
@@ -1956,30 +1951,35 @@ fn handle_put_image<S: Write>(
 }
 
 fn handle_open_font<S: Write>(
-    _stream: &mut S,
-    _header: &[u8],
+    stream: &mut S,
+    header: &[u8],
     data: &[u8],
     server: &Arc<Mutex<Server>>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+) -> Result<Option<u32>, Box<dyn Error + Send + Sync>> {
     // Parse OpenFont request: fid(4), name_length(2), pad(2), name
-    if data.len() < 4 {
+    if data.len() < 8 {
         log::warn!("OpenFont request too short");
-        return Ok(());
+        return Ok(None);
     }
 
     let font_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let name_length = u16::from_le_bytes([data[4], data[5]]) as usize;
     let name_end = (8 + name_length).min(data.len());
     let font_name = String::from_utf8_lossy(&data[8..name_end]).to_string();
+    let sequence = u16::from_le_bytes([header[2], header[3]]);
 
     log::debug!("OpenFont: id=0x{:x}, name={:?}", font_id, font_name);
 
-    // Store the font reference in the server
-    let mut server = server.lock().unwrap();
-    server.open_font(font_id, &font_name);
-
-    Ok(())
+    if !server.lock().unwrap().open_font(font_id, &font_name) {
+        // No font matches the name: BadName, no font is created
+        send_x_error(stream, BAD_NAME, sequence, 0, 45)?;
+        return Ok(None);
+    }
+    Ok(Some(font_id))
 }
+
+/// BadName error code
+const BAD_NAME: u8 = 15;
 
 fn handle_close_font<S: Write>(
     _stream: &mut S,
@@ -5874,5 +5874,132 @@ mod text_request_tests {
         out.clear();
         handle_query_font(&mut out, &[47, 0, 7, 0], &words(&[0x999]), &server).unwrap();
         assert_eq!((out[0], out[1]), (0, BAD_FONT));
+    }
+
+    fn open_font_request(fid: u32, name: &str) -> Vec<u8> {
+        let mut req = fid.to_le_bytes().to_vec();
+        req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        req.extend_from_slice(&[0, 0]);
+        req.extend_from_slice(name.as_bytes());
+        while !req.len().is_multiple_of(4) {
+            req.push(0);
+        }
+        req
+    }
+
+    fn list_fonts(server: &Arc<Mutex<Server>>, pattern: &str, max: u16) -> Vec<String> {
+        let mut req = max.to_le_bytes().to_vec();
+        req.extend_from_slice(&(pattern.len() as u16).to_le_bytes());
+        req.extend_from_slice(pattern.as_bytes());
+        let mut out = Vec::new();
+        handle_list_fonts(&mut out, &[49, 0, 3, 0], &req, server).unwrap();
+        assert_eq!(out[0], 1);
+        let count = u16::from_le_bytes([out[8], out[9]]) as usize;
+        let mut names = Vec::new();
+        let mut o = 32;
+        for _ in 0..count {
+            let len = out[o] as usize;
+            names.push(String::from_utf8(out[o + 1..o + 1 + len].to_vec()).unwrap());
+            o += 1 + len;
+        }
+        names
+    }
+
+    #[test]
+    fn open_font_unknown_name_is_bad_name() {
+        let (server, _) = test_server();
+        let mut out = Vec::new();
+        let opened = handle_open_font(
+            &mut out,
+            &[45, 0, 9, 0],
+            &open_font_request(0x30, "nosuchfont"),
+            &server,
+        )
+        .unwrap();
+        assert_eq!(opened, None);
+        assert_eq!((out[0], out[1], out[2], out[10]), (0, BAD_NAME, 9, 45));
+        // No font was created
+        assert!(!server.lock().unwrap().font_exists(0x30));
+        out.clear();
+        handle_query_font(&mut out, &[47, 0, 10, 0], &words(&[0x30]), &server).unwrap();
+        assert_eq!((out[0], out[1]), (0, BAD_FONT));
+        // A pattern matching nothing is BadName too
+        out.clear();
+        let opened = handle_open_font(
+            &mut out,
+            &[45, 0, 11, 0],
+            &open_font_request(0x31, "-*-nosuchfamily-*"),
+            &server,
+        )
+        .unwrap();
+        assert_eq!(opened, None);
+        assert_eq!(out[1], BAD_NAME);
+    }
+
+    #[test]
+    fn open_font_standard_aliases_and_patterns() {
+        let (server, _) = test_server();
+        let names = [
+            "fixed",
+            "FIXED",
+            "cursor",
+            "variable",
+            "6x13",
+            "8x13",
+            "9x15",
+            "9x15bold",
+            "10x20",
+            "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
+            "-misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1",
+            "-*-*-*-R-*-*-*-120-*-*-*-*-ISO8859-1",
+            "-*-helvetica-bold-r-normal--14-*",
+            "*-times-medium-i-*-*-*-180-*",
+            "-*-courier-medium-r-normal--33-*-*-*-*-*-iso10646-1",
+            "*",
+        ];
+        for (i, name) in names.iter().enumerate() {
+            let fid = 0x40 + i as u32;
+            let mut out = Vec::new();
+            let opened = handle_open_font(
+                &mut out,
+                &[45, 0, 1, 0],
+                &open_font_request(fid, name),
+                &server,
+            )
+            .unwrap();
+            assert_eq!(opened, Some(fid), "{name}");
+            assert!(out.is_empty(), "{name}");
+            assert!(server.lock().unwrap().font_exists(fid));
+        }
+        // Wildcard patterns open their first ListFonts match
+        let s = server.lock().unwrap();
+        assert_eq!(s.fonts.get(0x40 + 15).unwrap().name, "fixed");
+        assert_eq!(
+            s.fonts.get(0x40 + 12).unwrap().name,
+            "-adobe-helvetica-bold-r-normal--14-140-75-75-p-77-iso8859-1"
+        );
+        assert_eq!(
+            s.fonts.get(0x40 + 14).unwrap().name,
+            "-adobe-courier-medium-r-normal--33-317-75-75-m-0-iso10646-1"
+        );
+        // Plain names keep the name they were opened with
+        assert_eq!(s.fonts.get(0x41).unwrap().name, "FIXED");
+    }
+
+    #[test]
+    fn list_fonts_catalogue() {
+        let (server, _) = test_server();
+        let all = list_fonts(&server, "*", u16::MAX);
+        assert_eq!(all[0], "fixed");
+        for alias in ["cursor", "variable", "6x13", "8x13", "9x15", "10x20"] {
+            assert!(all.iter().any(|n| n == alias), "missing {alias}");
+        }
+        // Native fonts of the backend are offered as scalable fonts
+        assert!(all
+            .iter()
+            .any(|n| n == "-misc-fixed-bold-r-normal--0-0-0-0-m-0-iso10646-1"));
+        assert_eq!(list_fonts(&server, "*", 3).len(), 3);
+        assert_eq!(list_fonts(&server, "9x15*", 10), vec!["9x15", "9x15bold"]);
+        assert!(list_fonts(&server, "nosuchfont", 10).is_empty());
     }
 }

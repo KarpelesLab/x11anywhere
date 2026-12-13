@@ -27,6 +27,9 @@ pub struct FontRegistry {
     cache: HashMap<String, Arc<FontMetrics>>,
     /// Metrics of the font text is drawn with when a GC has none
     pub default: Option<Arc<FontMetrics>>,
+    /// Font names ListFonts offers on backends without their own font
+    /// catalogue (built once: native font enumeration can be slow)
+    pub catalogue: Option<Arc<Vec<String>>>,
 }
 
 impl FontRegistry {
@@ -98,32 +101,6 @@ pub fn codes_to_string(codes: &[u16]) -> String {
         .collect()
 }
 
-/// X11 font name pattern matching: case-insensitive, `*` matches any
-/// sequence of characters, `?` any single character
-pub fn font_pattern_matches(pattern: &str, name: &str) -> bool {
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let n: Vec<char> = name.to_lowercase().chars().collect();
-    // Iterative wildcard match with single-star backtracking
-    let (mut pi, mut ni) = (0, 0);
-    let mut star: Option<(usize, usize)> = None;
-    while ni < n.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == n[ni]) {
-            pi += 1;
-            ni += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = Some((pi, ni));
-            pi += 1;
-        } else if let Some((sp, sn)) = star {
-            pi = sp + 1;
-            ni = sn + 1;
-            star = Some((sp, sn + 1));
-        } else {
-            return false;
-        }
-    }
-    p[pi..].iter().all(|&c| c == '*')
-}
-
 /// Parse the item list of a PolyText request. `wide` selects PolyText16
 /// (two bytes per character). Parsing stops at the end of the data or at
 /// the padding: fewer bytes than an item needs.
@@ -162,6 +139,7 @@ pub fn parse_text_items(items: &[u8], wide: bool) -> Vec<TextItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::xlfd::font_pattern_matches;
     use crate::backend::{CharInfo, FontMetrics};
 
     fn font(name: &str) -> FontInfo {
