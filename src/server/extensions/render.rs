@@ -22,7 +22,7 @@ use super::region::{Rect, Region};
 use super::wire::{err, error, pad4, r16, r32, r8, ri16, Buf};
 use super::{damage, RENDER_MAJOR};
 use crate::backend::{BackendCursor, BackendDrawable, BackendGC, CursorColor, StandardCursor};
-use crate::protocol::{Drawable, Window};
+use crate::protocol::{Drawable, Window, WindowClass};
 use crate::server::Server;
 use raster::{fixed, Coverage, Line, Trap};
 use soft::{
@@ -239,44 +239,26 @@ pub(crate) fn observe_core_drawing(server: &mut Server, header: &[u8], data: &[u
     let Some(info) = server.pixmap_info.get(&dst).cloned() else {
         return;
     };
-    let format = match info.depth {
-        32 => Format::Argb32,
-        8 => Format::A8,
-        _ => return,
-    };
+    if !matches!(info.depth, 32 | 8) {
+        return;
+    }
     let has_shadow = server.render.shadows.contains_key(&backend);
     match opcode {
         72 if header[1] == 2 => {
             // PutImage ZPixmap: decode the client data into the shadow
-            let (w, h) = (r16(data, 8), r16(data, 10));
-            let (x, y) = (ri16(data, 12) as i32, ri16(data, 14) as i32);
-            let depth = r8(data, 17);
-            let whole = x == 0 && y == 0 && w == info.width && h == info.height;
-            if !has_shadow && !whole {
-                return;
-            }
-            let Some(pixels) = crate::backend::ximage::decode_image(
-                w,
-                h,
-                depth,
-                2,
+            let rect = (
+                ri16(data, 12) as i32,
+                ri16(data, 14) as i32,
+                r16(data, 8),
+                r16(data, 10),
+            );
+            shadow_put(
+                server,
+                dst,
+                rect,
+                r8(data, 17),
                 data.get(20..).unwrap_or(&[]),
-                0,
-                0,
-            ) else {
-                server.render.shadows.remove(&backend);
-                return;
-            };
-            let mut img = Image::new(w as i32, h as i32);
-            for (d, p) in img.data.iter_mut().zip(pixels) {
-                *d = decode_pixel(format, depth, p);
-            }
-            let shadow = server
-                .render
-                .shadows
-                .entry(backend)
-                .or_insert_with(|| Image::new(info.width as i32, info.height as i32));
-            shadow.blit(&img, x, y);
+            );
         }
         62 if has_shadow => {
             // CopyArea between shadowed pixmaps of the same depth
@@ -306,6 +288,156 @@ pub(crate) fn observe_core_drawing(server: &mut Server, header: &[u8], data: &[u
         _ => {
             server.render.shadows.remove(&backend);
         }
+    }
+    // MIT-SHM wrote the pixmap back to its segment before this hook ran,
+    // with the shadow as it was before the request: write it again.
+    sync_out(server, dst);
+}
+
+/// Format of the shadow of a pixmap of `depth` (None: not shadowed).
+fn shadow_format(depth: u8) -> Option<Format> {
+    match depth {
+        32 => Some(Format::Argb32),
+        8 => Some(Format::A8),
+        _ => None,
+    }
+}
+
+/// ZPixmap data of `depth` was put at `rect` (x, y, width, height) of a
+/// pixmap: decode it into the pixmap's shadow. Without a shadow, one is
+/// created only when the whole pixmap is covered.
+fn shadow_put(
+    server: &mut Server,
+    pixmap: u32,
+    rect: (i32, i32, u16, u16),
+    depth: u8,
+    data: &[u8],
+) {
+    let Some(&backend) = server.pixmaps.get(&pixmap) else {
+        return;
+    };
+    let Some(info) = server.pixmap_info.get(&pixmap).cloned() else {
+        return;
+    };
+    let Some(format) = shadow_format(info.depth) else {
+        return;
+    };
+    let (x, y, w, h) = rect;
+    let whole = x == 0 && y == 0 && w == info.width && h == info.height;
+    if !server.render.shadows.contains_key(&backend) && !whole {
+        return;
+    }
+    let Some(pixels) = crate::backend::ximage::decode_image(w, h, depth, 2, data, 0, 0) else {
+        server.render.shadows.remove(&backend);
+        return;
+    };
+    let mut img = Image::new(w as i32, h as i32);
+    for (d, p) in img.data.iter_mut().zip(pixels) {
+        *d = decode_pixel(format, depth, p);
+    }
+    let shadow = server
+        .render
+        .shadows
+        .entry(backend)
+        .or_insert_with(|| Image::new(info.width as i32, info.height as i32));
+    shadow.blit(&img, x, y);
+}
+
+/// MIT-SHM hook: ShmPutImage (request `data`) put the sub-image `image`
+/// into a drawable. Keeps the shadow of a depth-32 / depth-8 pixmap up to
+/// date.
+pub(crate) fn shm_put_image(server: &mut Server, data: &[u8], image: &[u8]) {
+    let drawable = r32(data, 0);
+    let rect = (
+        ri16(data, 20) as i32,
+        ri16(data, 22) as i32,
+        r16(data, 16),
+        r16(data, 18),
+    );
+    let (depth, format) = (r8(data, 24), r8(data, 25));
+    if format == 2 {
+        shadow_put(server, drawable, rect, depth, image);
+    } else if let Some(backend) = server.pixmaps.get(&drawable) {
+        // XY formats: read the pixmap back from the backend when needed
+        server.render.shadows.remove(backend);
+    }
+}
+
+/// MIT-SHM hook: the segment contents of a shared pixmap (ZPixmap, whole
+/// pixmap) were uploaded to the backend.
+pub(crate) fn shm_uploaded(server: &mut Server, pixmap: u32, data: &[u8]) {
+    let Some(info) = server.pixmap_info.get(&pixmap).cloned() else {
+        return;
+    };
+    shadow_put(
+        server,
+        pixmap,
+        (0, 0, info.width, info.height),
+        info.depth,
+        data,
+    );
+}
+
+/// MIT-SHM hook: a shared pixmap is being written back to its segment;
+/// `pixels` (ZPixmap) were read from the backend, which may not keep alpha.
+/// Returns the contents of the pixmap's shadow instead when it has one.
+pub(crate) fn shm_readback(server: &Server, pixmap: u32, pixels: Vec<u8>) -> Vec<u8> {
+    let shadow = server
+        .pixmaps
+        .get(&pixmap)
+        .and_then(|b| server.render.shadows.get(b));
+    let format = server
+        .pixmap_info
+        .get(&pixmap)
+        .and_then(|i| shadow_format(i.depth));
+    match (shadow, format) {
+        (Some(img), Some(format)) => {
+            let (_, bytes) = encode_rows(format, img, 0, img.height);
+            if bytes.len() == pixels.len() {
+                bytes
+            } else {
+                pixels
+            }
+        }
+        _ => pixels,
+    }
+}
+
+/// XFIXES SetPictureClipRegion (`data`: picture, x origin, y origin,
+/// region): sets a picture's clip from an XFIXES region (None: unclipped).
+pub(crate) fn xfixes_set_picture_clip_region(
+    server: &mut Server,
+    seq: u16,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) {
+    const MINOR: u16 = 22;
+    if data.len() < 12 {
+        return out.extend(error(err::BAD_LENGTH, seq, 0, MINOR, super::XFIXES_MAJOR));
+    }
+    let (id, region) = (r32(data, 0), r32(data, 8));
+    let origin = (ri16(data, 4) as i32, ri16(data, 6) as i32);
+    if !server.render.pictures.contains_key(&id) {
+        return out.extend(error(BAD_PICTURE, seq, id, MINOR, super::XFIXES_MAJOR));
+    }
+    let clip = match region {
+        0 => None,
+        r => match super::xfixes::region(server, r) {
+            Some(r) => Some(r.clone()),
+            None => {
+                return out.extend(error(
+                    super::XFIXES_ERROR_BASE,
+                    seq,
+                    r,
+                    MINOR,
+                    super::XFIXES_MAJOR,
+                ))
+            }
+        },
+    };
+    if let Some(pic) = server.render.pictures.get_mut(&id) {
+        pic.clip_origin = origin;
+        pic.clip = clip;
     }
 }
 
@@ -584,7 +716,12 @@ fn prepare(server: &mut Server, id: u32, need: Rect) -> Result<Prepared, (u8, u3
         .get(&id)
         .cloned()
         .ok_or((BAD_PICTURE, id))?;
-    let Kind::Drawable { target, format, .. } = pic.kind.clone() else {
+    let Kind::Drawable {
+        target,
+        format,
+        drawable,
+    } = pic.kind.clone()
+    else {
         return Ok(Prepared {
             pic,
             img: None,
@@ -601,11 +738,25 @@ fn prepare(server: &mut Server, id: u32, need: Rect) -> Result<Prepared, (u8, u3
     if pic.transform.is_none() && pic.repeat == Repeat::None {
         area = area.intersect(&need);
     }
-    let img = if area.is_empty() {
+    let mut img = if area.is_empty() {
         Image::new(0, 0)
     } else {
+        sync_in(server, drawable);
         read_target(server, &target, format, area).unwrap_or_else(|| Image::new(0, 0))
     };
+    let mut format = format;
+    if let Some(am) = alpha_map_of(server, &pic) {
+        let (alpha, alpha_at) = read_alpha_map(server, &am, area);
+        merge_alpha(
+            &mut img,
+            format,
+            (area.x1, area.y1),
+            &alpha,
+            am.format,
+            alpha_at,
+        );
+        format = with_alpha(format);
+    }
     Ok(Prepared {
         pic,
         img: Some(img),
@@ -615,26 +766,216 @@ fn prepare(server: &mut Server, id: u32, need: Rect) -> Result<Prepared, (u8, u3
     })
 }
 
+// ---------------------------------------------------------------------------
+// Alpha maps, source clips, subwindow mode
+
+/// Upload the segment of an MIT-SHM shared pixmap before RENDER reads it.
+fn sync_in(server: &mut Server, drawable: u32) {
+    if server.ext.shm.is_shared_pixmap(drawable) {
+        super::shm::sync_in(server, drawable);
+    }
+}
+
+/// Write an MIT-SHM shared pixmap back to its segment after RENDER drew it.
+fn sync_out(server: &mut Server, drawable: u32) {
+    if server.ext.shm.is_shared_pixmap(drawable) {
+        super::shm::sync_out(server, drawable);
+    }
+}
+
+/// The alpha map of a picture (CPAlphaMap), resolved.
+#[derive(Clone, Debug)]
+struct AlphaMap {
+    drawable: u32,
+    target: Target,
+    format: Format,
+    /// Picture coordinates of the alpha map's (0, 0)
+    origin: (i32, i32),
+}
+
+fn alpha_map_of(server: &Server, pic: &Picture) -> Option<AlphaMap> {
+    if pic.alpha_map == 0 {
+        return None;
+    }
+    let Kind::Drawable {
+        target,
+        drawable,
+        format,
+    } = &server.render.pictures.get(&pic.alpha_map)?.kind
+    else {
+        return None;
+    };
+    Some(AlphaMap {
+        drawable: *drawable,
+        target: target.clone(),
+        format: *format,
+        origin: (pic.alpha_origin.0 as i32, pic.alpha_origin.1 as i32),
+    })
+}
+
+/// Area of the alpha map covering `area` (picture coordinates), in alpha
+/// map coordinates.
+fn alpha_map_area(server: &Server, am: &AlphaMap, area: Rect) -> Rect {
+    let (w, h) = target_size(server, &am.target).unwrap_or((0, 0));
+    Rect::new(
+        area.x1 - am.origin.0,
+        area.y1 - am.origin.1,
+        area.width(),
+        area.height(),
+    )
+    .intersect(&Rect::new(0, 0, w, h))
+}
+
+/// Read the part of an alpha map covering `area` (picture coordinates).
+/// Returns the pixels and the picture coordinates of their top-left.
+fn read_alpha_map(server: &mut Server, am: &AlphaMap, area: Rect) -> (Image, (i32, i32)) {
+    let r = alpha_map_area(server, am, area);
+    let at = (r.x1 + am.origin.0, r.y1 + am.origin.1);
+    if r.is_empty() {
+        return (Image::new(0, 0), at);
+    }
+    sync_in(server, am.drawable);
+    let img = read_target(server, &am.target, am.format, r)
+        .unwrap_or_else(|| Image::new(r.width(), r.height()));
+    (img, at)
+}
+
+/// Format able to hold the colour of `format` plus an alpha channel.
+fn with_alpha(format: Format) -> Format {
+    if format.has_rgb() {
+        Format::Argb32
+    } else {
+        Format::A8
+    }
+}
+
+/// Replace the alpha channel of `img` (pixels of a `format` picture, top-
+/// left at picture coordinates `at`) with the alpha of `alpha` (pixels of a
+/// `alpha_format` alpha map, top-left at picture coordinates `alpha_at`).
+/// Pixels outside the alpha map get alpha 0. Like pixman, the colour
+/// channels are kept as they are.
+fn merge_alpha(
+    img: &mut Image,
+    format: Format,
+    at: (i32, i32),
+    alpha: &Image,
+    alpha_format: Format,
+    alpha_at: (i32, i32),
+) {
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let a = alpha_format.normalize(alpha.get(x + at.0 - alpha_at.0, y + at.1 - alpha_at.1));
+            let i = (y * img.width + x) as usize;
+            img.data[i] = (format.normalize(img.data[i]) & 0x00ff_ffff) | (a & 0xff00_0000);
+        }
+    }
+}
+
+/// Client clip of a drawable source or mask picture, moved to destination
+/// coordinates (destination = picture + `offset`). Like the X.Org server
+/// (pixman "source clipping"), pixels whose source or mask position is
+/// outside that clip are not drawn.
+fn source_clip(server: &Server, id: u32, offset: (i32, i32)) -> Option<Region> {
+    let pic = server.render.pictures.get(&id)?;
+    if !matches!(pic.kind, Kind::Drawable { .. }) {
+        return None;
+    }
+    let clip = pic.clip.as_ref()?;
+    Some(clip.translated(pic.clip_origin.0 + offset.0, pic.clip_origin.1 + offset.1))
+}
+
+/// Intersection of optional clip regions (None: unclipped).
+fn intersect_clips(a: Option<Region>, b: Option<Region>) -> Option<Region> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.intersect(&b)),
+        (a, None) => a,
+        (None, b) => b,
+    }
+}
+
+/// Mapped InputOutput children of a window with their outer rectangle
+/// (border included) in the window's coordinates.
+fn mapped_children(server: &Server, window: u32) -> Vec<(u32, Rect)> {
+    server
+        .get_children(Window::new(window))
+        .into_iter()
+        .filter_map(|c| {
+            let i = server.window_info.get(&c)?;
+            if !i.mapped || i.class == WindowClass::InputOnly {
+                return None;
+            }
+            let bw = i.border_width as i32;
+            Some((
+                c.id().get(),
+                Rect::new(
+                    i.x as i32,
+                    i.y as i32,
+                    i.width as i32 + 2 * bw,
+                    i.height as i32 + 2 * bw,
+                ),
+            ))
+        })
+        .collect()
+}
+
+/// Mapped InputOutput descendants of a window with the position of their
+/// interior in the window's coordinates and their interior size.
+fn mapped_descendants(server: &Server, window: u32) -> Vec<(u32, Rect)> {
+    let mut out = Vec::new();
+    let mut stack = vec![(window, 0i32, 0i32)];
+    while let Some((w, ox, oy)) = stack.pop() {
+        for (c, outer) in mapped_children(server, w) {
+            let Some(i) = server.window_info.get(&Window::new(c)) else {
+                continue;
+            };
+            let bw = i.border_width as i32;
+            let (x, y) = (ox + outer.x1 + bw, oy + outer.y1 + bw);
+            out.push((c, Rect::new(x, y, i.width as i32, i.height as i32)));
+            if out.len() < 4096 {
+                stack.push((c, x, y));
+            }
+        }
+    }
+    out
+}
+
 /// A destination area read into memory.
 struct DstBuf {
     drawable: u32,
     target: Target,
+    /// Storage format of the drawable
     format: Format,
+    /// Format the compositing runs in (with alpha when there is an alpha map)
+    comp: Format,
     area: Rect,
     img: Image,
     clip: Option<Vec<bool>>,
+    /// Part of `area` that may be drawn (None: all of it)
+    clip_region: Option<Region>,
+    alpha_map: Option<AlphaMap>,
+    /// IncludeInferiors window picture: drawing also goes to the mapped
+    /// descendants
+    inferiors: bool,
 }
 
 /// Open the part `want` (destination coordinates) of a destination picture.
 /// `read`: whether existing pixels may survive the operation (otherwise
-/// every pixel of `want` is overwritten). Ok(None): nothing to draw.
+/// every pixel of `want` is overwritten). `extra_clip` (destination
+/// coordinates) restricts the drawing further (source and mask clips).
+/// Ok(None): nothing to draw.
 fn begin_dst(
     server: &mut Server,
     dst: u32,
     want: Rect,
     read: bool,
+    extra_clip: Option<Region>,
 ) -> Result<Option<DstBuf>, (u8, u32)> {
-    let pic = server.render.pictures.get(&dst).ok_or((BAD_PICTURE, dst))?;
+    let pic = server
+        .render
+        .pictures
+        .get(&dst)
+        .cloned()
+        .ok_or((BAD_PICTURE, dst))?;
     let Kind::Drawable {
         target,
         drawable,
@@ -643,13 +984,27 @@ fn begin_dst(
     else {
         return Err((err::BAD_MATCH, dst));
     };
-    let clip = pic
+    let mut clip = pic
         .clip
         .as_ref()
         .map(|r| r.translated(pic.clip_origin.0, pic.clip_origin.1));
+    clip = intersect_clips(clip, extra_clip);
     let Some(bounds) = target_bounds(server, &target) else {
         return Ok(None);
     };
+    // Subwindow mode: ClipByChildren (0) leaves mapped children alone;
+    // IncludeInferiors (1) draws through them.
+    let inferiors = matches!(target, Target::Window(_)) && pic.subwindow_mode == 1;
+    if let (Target::Window(w), false) = (&target, inferiors) {
+        let children = mapped_children(server, *w);
+        if !children.is_empty() {
+            let kids = Region::from_rects(children.into_iter().map(|c| c.1));
+            clip = Some(
+                clip.unwrap_or_else(|| Region::from_rect(bounds))
+                    .subtract(&kids),
+            );
+        }
+    }
     let mut area = want.intersect(&bounds);
     if let Some(c) = &clip {
         area = area.intersect(&c.extents());
@@ -657,15 +1012,13 @@ fn begin_dst(
     if area.is_empty() {
         return Ok(None);
     }
-    let clip_mask = clip.and_then(|c| {
-        let inside = c.intersect(&Region::from_rect(area));
-        if inside == Region::from_rect(area) {
-            return None;
-        }
-        Some(inside)
-    });
-    let read = read || clip_mask.is_some();
+    let partial = |c: &Option<Region>, area: Rect| {
+        c.as_ref()
+            .is_some_and(|c| c.intersect(&Region::from_rect(area)) != Region::from_rect(area))
+    };
+    let read = read || partial(&clip, area);
     let img = if read {
+        sync_in(server, drawable);
         match read_target(server, &target, format, area) {
             Some(img) => img,
             None => {
@@ -687,10 +1040,30 @@ fn begin_dst(
     } else {
         Image::new(area.width(), area.height())
     };
-    let clip = clip_mask.map(|r| {
+    let alpha_map = alpha_map_of(server, &pic);
+    let mut img = img;
+    let mut comp = format;
+    if let Some(am) = &alpha_map {
+        if read {
+            let (alpha, alpha_at) = read_alpha_map(server, am, area);
+            merge_alpha(
+                &mut img,
+                format,
+                (area.x1, area.y1),
+                &alpha,
+                am.format,
+                alpha_at,
+            );
+        }
+        comp = with_alpha(format);
+    }
+    let clip_region = clip
+        .map(|c| c.intersect(&Region::from_rect(area)))
+        .filter(|c| *c != Region::from_rect(area));
+    let clip = clip_region.as_ref().map(|r| {
         let w = area.width();
         let mut v = vec![false; (w * area.height()) as usize];
-        for rect in r.intersect(&Region::from_rect(area)).rects() {
+        for rect in r.rects() {
             for y in rect.y1..rect.y2 {
                 for x in rect.x1..rect.x2 {
                     v[((y - area.y1) * w + (x - area.x1)) as usize] = true;
@@ -703,10 +1076,24 @@ fn begin_dst(
         drawable,
         target,
         format,
+        comp,
         area,
         img,
         clip,
+        clip_region,
+        alpha_map,
+        inferiors,
     }))
+}
+
+/// Rectangles to write back: the clip rectangles when there are few of
+/// them, otherwise the whole area (pixels outside the clip hold what was
+/// read, so rewriting them is harmless).
+fn write_rects(area: Rect, clip: Option<&Region>) -> Vec<Rect> {
+    match clip {
+        Some(c) if c.rects().len() <= 32 => c.rects().to_vec(),
+        _ => vec![area],
+    }
 }
 
 impl DstBuf {
@@ -736,7 +1123,7 @@ impl DstBuf {
             (src_at.0 + dx, src_at.1 + dy),
             mask.as_ref(),
             &mut self.img,
-            self.format,
+            self.comp,
             (
                 r.x1 - self.area.x1,
                 r.y1 - self.area.y1,
@@ -747,20 +1134,109 @@ impl DstBuf {
         );
     }
 
+    /// Part of the buffer covering `r` (destination coordinates).
+    fn part(&self, r: Rect) -> Image {
+        self.img.sub(
+            r.x1 - self.area.x1,
+            r.y1 - self.area.y1,
+            r.width(),
+            r.height(),
+        )
+    }
+
     /// Write the result back and report damage.
     fn finish(self, server: &mut Server) {
-        write_target(
-            server,
-            &self.target,
-            self.format,
-            self.area.x1,
-            self.area.y1,
-            &self.img,
-        );
+        let rects = write_rects(self.area, self.clip_region.as_ref());
+        if rects.len() == 1 && rects[0] == self.area {
+            write_target(
+                server,
+                &self.target,
+                self.format,
+                self.area.x1,
+                self.area.y1,
+                &self.img,
+            );
+        } else {
+            for r in &rects {
+                write_target(
+                    server,
+                    &self.target,
+                    self.format,
+                    r.x1,
+                    r.y1,
+                    &self.part(*r),
+                );
+            }
+        }
+        let drawn = self
+            .clip_region
+            .clone()
+            .unwrap_or_else(|| Region::from_rect(self.area));
+        // Alpha map: receives the result too (only its alpha matters for
+        // an a8 map)
+        if let Some(am) = &self.alpha_map {
+            let mut damaged = Vec::new();
+            for r in &rects {
+                let ar = alpha_map_area(server, am, *r);
+                if ar.is_empty() {
+                    continue;
+                }
+                let mut part = self.part(Rect::new(
+                    ar.x1 + am.origin.0,
+                    ar.y1 + am.origin.1,
+                    ar.width(),
+                    ar.height(),
+                ));
+                for p in part.data.iter_mut() {
+                    *p = am.format.normalize(*p);
+                }
+                write_target(server, &am.target, am.format, ar.x1, ar.y1, &part);
+                damaged.push(ar);
+            }
+            let alpha_drawn = drawn
+                .translated(-am.origin.0, -am.origin.1)
+                .intersect(&Region::from_rects(damaged));
+            damage::add_damage(server, am.drawable, &alpha_drawn);
+            sync_out(server, am.drawable);
+        }
+        // IncludeInferiors: draw into the mapped descendants as well
+        if let (true, Target::Window(w)) = (self.inferiors, &self.target) {
+            for (child, r) in mapped_descendants(server, *w) {
+                let depth = server
+                    .drawable_geometry(Drawable::Window(Window::new(child)))
+                    .map(|g| g.2);
+                let Some(&bw) = server.windows.get(&Window::new(child)) else {
+                    continue;
+                };
+                if depth != Some(self.format.depth()) {
+                    continue;
+                }
+                for wr in &rects {
+                    let x = wr.intersect(&r);
+                    if x.is_empty() {
+                        continue;
+                    }
+                    let part = self.part(x);
+                    put_pixels(
+                        server,
+                        BackendDrawable::Window(bw),
+                        self.format,
+                        x.x1 - r.x1,
+                        x.y1 - r.y1,
+                        &part,
+                    );
+                }
+                let child_drawn = drawn
+                    .intersect(&Region::from_rect(r))
+                    .translated(-r.x1, -r.y1);
+                damage::add_damage(server, child, &child_drawn);
+            }
+        }
         if let Err(e) = server.backend.flush() {
             log::debug!("RENDER: flush failed: {}", e);
         }
-        damage::add_damage(server, self.drawable, &Region::from_rect(self.area));
+        damage::add_damage(server, self.drawable, &drawn);
+        sync_out(server, self.drawable);
     }
 }
 
@@ -798,11 +1274,11 @@ pub fn handle(
             out.extend(encode_query_pict_formats(server, seq));
             Ok(())
         }
-        // QueryPictIndexValues: only direct formats exist
-        2 => match format_from_id(r32(data, 0)) {
-            Some(_) => Err((err::BAD_MATCH, r32(data, 0))),
-            None => Err((BAD_PICT_FORMAT, r32(data, 0))),
-        },
+        2 => query_pict_index_values(data),
+        // QueryDithers, Scale, ColorTrapezoids, ColorTriangles, Transform and
+        // AddGlyphsFromPicture are listed by the 0.11 opcode table but have
+        // no defined semantics (the X.Org server rejects them the same way)
+        3 | 9 | 14 | 15 | 16 | 21 => Err((err::BAD_IMPLEMENTATION, 0)),
         4 => create_picture(server, client, data),
         5 => {
             let id = r32(data, 0);
@@ -851,6 +1327,19 @@ pub fn handle(
             value
         );
         out.extend(error(code, seq, value, minor as u16, RENDER_MAJOR));
+    }
+}
+
+/// QueryPictIndexValues: every announced format is a direct one, so the
+/// request always fails (BadMatch for a direct format, as for X.Org).
+fn query_pict_index_values(data: &[u8]) -> ReqResult {
+    if data.len() < 4 {
+        return Err((err::BAD_LENGTH, 0));
+    }
+    let id = r32(data, 0);
+    match format_from_id(id) {
+        Some(_) => Err((err::BAD_MATCH, id)),
+        None => Err((BAD_PICT_FORMAT, id)),
     }
 }
 
@@ -921,8 +1410,14 @@ fn change_picture(server: &mut Server, id: u32, mask: u32, values: &[u8]) -> Req
         match bit {
             0 => pic.repeat = Repeat::from_u32(v).ok_or((err::BAD_VALUE, v))?,
             1 => {
-                if v != 0 && !server.render.pictures.contains_key(&v) {
-                    return Err((BAD_PICTURE, v));
+                // The alpha map must be a pixmap picture (as for X.Org)
+                match server.render.pictures.get(&v) {
+                    _ if v == 0 => {}
+                    None => return Err((BAD_PICTURE, v)),
+                    Some(am) if v == id || am.backend_pixmap().is_none() => {
+                        return Err((err::BAD_MATCH, v))
+                    }
+                    Some(_) => {}
                 }
                 pic.alpha_map = v;
             }
@@ -966,6 +1461,7 @@ fn clip_mask_region(server: &mut Server, pixmap: u32) -> Result<Option<Region>, 
         width: info.width,
         height: info.height,
     };
+    sync_in(server, pixmap);
     let img = backend_read(
         server,
         &target,
@@ -1179,7 +1675,15 @@ fn composite_request(server: &mut Server, data: &[u8]) -> ReqResult {
         op = soft::OP_SRC;
     }
     let read = !(overwrites(op) && mask.is_none());
-    let Some(mut buf) = begin_dst(server, dst_id, rect, read)? else {
+    let clip = intersect_clips(
+        source_clip(server, src_id, (dst_at.0 - src_at.0, dst_at.1 - src_at.1)),
+        source_clip(
+            server,
+            mask_id,
+            (dst_at.0 - mask_at.0, dst_at.1 - mask_at.1),
+        ),
+    );
+    let Some(mut buf) = begin_dst(server, dst_id, rect, read, clip)? else {
         return Ok(());
     };
     let s = src.source();
@@ -1225,7 +1729,7 @@ fn fill_rectangles(server: &mut Server, data: &[u8]) -> ReqResult {
         x2: b.2,
         y2: b.3,
     };
-    let Some(mut buf) = begin_dst(server, dst, bounds, read)? else {
+    let Some(mut buf) = begin_dst(server, dst, bounds, read, None)? else {
         return Ok(());
     };
     let src = Source::solid(color);
@@ -1291,7 +1795,8 @@ fn composite_shapes(
             bounds.height(),
         ),
     )?;
-    let Some(mut buf) = begin_dst(server, dst_id, bounds, true)? else {
+    let clip = source_clip(server, src_id, (dst_ref.0 - src_xy.0, dst_ref.1 - src_xy.1));
+    let Some(mut buf) = begin_dst(server, dst_id, bounds, true, clip)? else {
         return Ok(());
     };
     let s = src.source();
@@ -1437,7 +1942,7 @@ fn add_traps(server: &mut Server, data: &[u8]) -> ReqResult {
         x2: b.2,
         y2: b.3,
     };
-    let Some(mut buf) = begin_dst(server, id, bounds, true)? else {
+    let Some(mut buf) = begin_dst(server, id, bounds, true, None)? else {
         return Ok(());
     };
     let area = buf.area;
@@ -1720,7 +2225,8 @@ fn composite_glyphs(server: &mut Server, minor: u8, data: &[u8]) -> ReqResult {
         src_id,
         Rect::new(ext_src.0, ext_src.1, extents.width(), extents.height()),
     )?;
-    let Some(mut buf) = begin_dst(server, dst_id, extents, true)? else {
+    let clip = source_clip(server, src_id, (dst_ref.0 - src_xy.0, dst_ref.1 - src_xy.1));
+    let Some(mut buf) = begin_dst(server, dst_id, extents, true, clip)? else {
         return Ok(());
     };
     let s = src.source();
@@ -1778,10 +2284,16 @@ fn picture_image(server: &mut Server, id: u32) -> Result<Image, (u8, u32)> {
         .get(&id)
         .cloned()
         .ok_or((BAD_PICTURE, id))?;
-    let Kind::Drawable { target, format, .. } = pic.kind else {
+    let Kind::Drawable {
+        target,
+        format,
+        drawable,
+    } = pic.kind
+    else {
         return Err((err::BAD_MATCH, id));
     };
     let (w, h) = target_size(server, &target).ok_or((BAD_PICTURE, id))?;
+    sync_in(server, drawable);
     Ok(read_target(server, &target, format, Rect::new(0, 0, w, h))
         .unwrap_or_else(|| Image::new(w, h)))
 }
@@ -2164,6 +2676,478 @@ mod tests {
         assert_eq!(bytes, vec![0b011, 0, 0, 0]);
         assert_eq!(decode_pixel(Format::Rgb24, 24, 0x112233), 0xff11_2233);
         assert_eq!(decode_pixel(Format::A8, 8, 0x80), 0x8000_0000);
+    }
+
+    // -----------------------------------------------------------------
+    // Server-level tests (null backend)
+
+    fn server() -> Server {
+        Server::new(Box::new(crate::backend::null::NullBackend::new())).unwrap()
+    }
+
+    fn req(server: &mut Server, minor: u8, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        handle(server, 1, minor, 1, data, &mut out);
+        out
+    }
+
+    fn le(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    fn color(a: u16, r: u16, g: u16, b: u16) -> Vec<u8> {
+        le(&[
+            &r.to_le_bytes(),
+            &g.to_le_bytes(),
+            &b.to_le_bytes(),
+            &a.to_le_bytes(),
+        ])
+    }
+
+    fn rect(x: i16, y: i16, w: u16, h: u16) -> Vec<u8> {
+        le(&[
+            &x.to_le_bytes(),
+            &y.to_le_bytes(),
+            &w.to_le_bytes(),
+            &h.to_le_bytes(),
+        ])
+    }
+
+    /// Pixmap `pixmap` of `depth` with a picture `pic` of the matching format
+    fn pixmap_picture(server: &mut Server, pixmap: u32, pic: u32, w: u16, h: u16, depth: u8) {
+        server.create_pixmap(pixmap, w, h, depth).unwrap();
+        let fmt = FORMATS.iter().find(|f| f.1.depth() == depth).unwrap().0;
+        let data = le(&[
+            &pic.to_le_bytes(),
+            &drawable_bytes(pixmap),
+            &fmt.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(server, 4, &data).is_empty());
+    }
+
+    fn drawable_bytes(d: u32) -> [u8; 4] {
+        d.to_le_bytes()
+    }
+
+    fn fill(server: &mut Server, op: u8, pic: u32, c: &[u8], r: &[u8]) -> Vec<u8> {
+        req(server, 26, &le(&[&[op, 0, 0, 0], &pic.to_le_bytes(), c, r]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite(
+        server: &mut Server,
+        op: u8,
+        src: u32,
+        mask: u32,
+        dst: u32,
+        src_at: (i16, i16),
+        dst_at: (i16, i16),
+        size: (u16, u16),
+    ) -> Vec<u8> {
+        req(
+            server,
+            8,
+            &le(&[
+                &[op, 0, 0, 0],
+                &src.to_le_bytes(),
+                &mask.to_le_bytes(),
+                &dst.to_le_bytes(),
+                &rect(src_at.0, src_at.1, 0, 0)[..4],
+                &[0, 0, 0, 0],
+                &rect(dst_at.0, dst_at.1, size.0, size.1),
+            ]),
+        )
+    }
+
+    fn shadow_of(server: &Server, pixmap: u32) -> Vec<u32> {
+        let b = server.pixmaps[&pixmap];
+        server.render.shadows[&b].data.clone()
+    }
+
+    #[test]
+    fn merge_alpha_replaces_alpha() {
+        let mut img = Image::new(3, 1);
+        img.data = vec![0xffff_0000, 0x0000_ff00, 0x8000_0080];
+        let mut alpha = Image::new(2, 1);
+        alpha.data = vec![0x4000_0000, 0xff12_3456];
+        // Picture pixels 0..3 at x = 5; alpha map pixels at x = 6..8
+        merge_alpha(&mut img, Format::Rgb24, (5, 0), &alpha, Format::A8, (6, 0));
+        assert_eq!(img.data, vec![0x00ff_0000, 0x4000_ff00, 0xff00_0080]);
+        assert_eq!(with_alpha(Format::Rgb24), Format::Argb32);
+        assert_eq!(with_alpha(Format::A1), Format::A8);
+    }
+
+    #[test]
+    fn alpha_map_write_and_read() {
+        let mut s = server();
+        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        pixmap_picture(&mut s, 0x11, 0x21, 4, 1, 8);
+        pixmap_picture(&mut s, 0x12, 0x22, 4, 1, 32);
+        // A window picture or the picture itself is not a valid alpha map
+        let bad = le(&[
+            &0x20u32.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &0x20u32.to_le_bytes(),
+        ]);
+        assert_eq!(req(&mut s, 5, &bad)[1], err::BAD_MATCH);
+        let bad = le(&[
+            &0x20u32.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &0x99u32.to_le_bytes(),
+        ]);
+        assert_eq!(req(&mut s, 5, &bad)[1], BAD_PICTURE);
+        // Clear the alpha map, then attach it at alpha origin (1, 0)
+        assert!(fill(&mut s, 1, 0x21, &color(0, 0, 0, 0), &rect(0, 0, 4, 1)).is_empty());
+        let set = le(&[
+            &0x20u32.to_le_bytes(),
+            &0b1110u32.to_le_bytes(),
+            &0x21u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&mut s, 5, &set).is_empty());
+        // Writing: the alpha goes to the alpha map (dst x -> map x - 1)
+        assert!(fill(
+            &mut s,
+            1,
+            0x20,
+            &color(0xffff, 0xffff, 0, 0),
+            &rect(0, 0, 4, 1)
+        )
+        .is_empty());
+        assert_eq!(
+            shadow_of(&s, 0x11),
+            vec![0xff00_0000, 0xff00_0000, 0xff00_0000, 0]
+        );
+        // Change one alpha map pixel to 0x80
+        assert!(fill(&mut s, 1, 0x21, &color(0x8080, 0, 0, 0), &rect(1, 0, 1, 1)).is_empty());
+        // Reading: alpha from the map, 0 outside it, colour kept
+        assert!(composite(&mut s, 1, 0x20, 0, 0x22, (0, 0), (0, 0), (4, 1)).is_empty());
+        assert_eq!(
+            shadow_of(&s, 0x12),
+            vec![0x00ff_0000, 0xffff_0000, 0x80ff_0000, 0xffff_0000]
+        );
+    }
+
+    #[test]
+    fn source_clip_limits_drawing() {
+        let mut s = server();
+        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        pixmap_picture(&mut s, 0x11, 0x21, 4, 1, 32);
+        let green = color(0xffff, 0, 0xffff, 0);
+        let black = color(0xffff, 0, 0, 0);
+        assert!(fill(&mut s, 1, 0x20, &green, &rect(0, 0, 4, 1)).is_empty());
+        // Source clip: x in [1, 3)
+        let clip = le(&[&0x20u32.to_le_bytes(), &[0, 0, 0, 0], &rect(1, 0, 2, 1)]);
+        assert!(req(&mut s, 6, &clip).is_empty());
+        assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
+        assert!(composite(&mut s, 1, 0x20, 0, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
+        let (k, g) = (0xff00_0000, 0xff00_ff00);
+        assert_eq!(shadow_of(&s, 0x11), vec![k, g, g, k]);
+        // Source offset by one: destination x = source x - 1
+        assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
+        assert!(composite(&mut s, 1, 0x20, 0, 0x21, (1, 0), (0, 0), (3, 1)).is_empty());
+        assert_eq!(shadow_of(&s, 0x11), vec![g, g, k, k]);
+        // The mask clip applies the same way
+        assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
+        pixmap_picture(&mut s, 0x12, 0x22, 4, 1, 32);
+        assert!(fill(&mut s, 1, 0x22, &green, &rect(0, 0, 4, 1)).is_empty());
+        assert!(composite(&mut s, 3, 0x22, 0x20, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
+        assert_eq!(shadow_of(&s, 0x11), vec![k, g, g, k]);
+    }
+
+    #[test]
+    fn subwindow_mode_clips_children() {
+        use crate::protocol::VisualID;
+        use crate::server::dispatch::WindowAttributes;
+        let mut s = server();
+        let root = s.root_window();
+        let attrs = WindowAttributes::default();
+        let (parent, child) = (Window::new(0x300), Window::new(0x301));
+        s.create_window(
+            1,
+            parent,
+            root,
+            0,
+            0,
+            10,
+            4,
+            0,
+            WindowClass::InputOutput,
+            VisualID::new(0x21),
+            &attrs,
+        )
+        .unwrap();
+        s.create_window(
+            1,
+            child,
+            parent,
+            2,
+            1,
+            3,
+            2,
+            1,
+            WindowClass::InputOutput,
+            VisualID::new(0x21),
+            &attrs,
+        )
+        .unwrap();
+        s.map_window(parent, 1).unwrap();
+        s.map_window(child, 1).unwrap();
+        let data = le(&[
+            &0x20u32.to_le_bytes(),
+            &0x300u32.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&mut s, 4, &data).is_empty());
+        let mut out = Vec::new();
+        let dmg = |id: u32, d: u32| le(&[&id.to_le_bytes(), &d.to_le_bytes(), &[0, 0, 0, 0]]);
+        damage::handle(&mut s, 1, 1, 1, &dmg(0x400, 0x300), &mut out);
+        damage::handle(&mut s, 1, 1, 1, &dmg(0x401, 0x301), &mut out);
+        assert!(out.is_empty());
+        let red = color(0xffff, 0xffff, 0, 0);
+        // ClipByChildren: the child's outer area (2,1)-(7,5) is left alone
+        assert!(fill(&mut s, 1, 0x20, &red, &rect(0, 0, 10, 4)).is_empty());
+        let full = Region::from_rect(Rect::new(0, 0, 10, 4));
+        let kids = Region::from_rect(Rect::new(2, 1, 5, 4));
+        assert_eq!(s.ext.damage.objs[&0x400].region, full.subtract(&kids));
+        assert!(s.ext.damage.objs[&0x401].region.is_empty());
+        // IncludeInferiors: drawn through the child (interior at (3, 2))
+        s.ext.damage.objs.get_mut(&0x400).unwrap().region = Region::empty();
+        let mode = le(&[
+            &0x20u32.to_le_bytes(),
+            &0x100u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+        ]);
+        assert!(req(&mut s, 5, &mode).is_empty());
+        assert!(fill(&mut s, 1, 0x20, &red, &rect(0, 0, 10, 4)).is_empty());
+        assert!(s.ext.damage.objs[&0x400].region.contains_point(4, 2));
+        assert_eq!(
+            s.ext.damage.objs[&0x401].region.extents(),
+            Rect::new(0, 0, 3, 2)
+        );
+    }
+
+    #[test]
+    fn deprecated_requests_are_rejected_explicitly() {
+        let mut s = server();
+        for minor in [3u8, 9, 14, 15, 16, 21] {
+            let out = req(&mut s, minor, &[0; 32]);
+            assert_eq!(
+                (out[0], out[1]),
+                (0, err::BAD_IMPLEMENTATION),
+                "minor {minor}"
+            );
+            assert_eq!((r16(&out, 8), out[10]), (minor as u16, RENDER_MAJOR));
+        }
+        // QueryPictIndexValues: every format is direct
+        for (id, _) in FORMATS {
+            assert_eq!(req(&mut s, 2, &id.to_le_bytes())[1], err::BAD_MATCH);
+        }
+        assert_eq!(req(&mut s, 2, &77u32.to_le_bytes())[1], BAD_PICT_FORMAT);
+        assert_eq!(req(&mut s, 2, &[])[1], err::BAD_LENGTH);
+        // QueryPictFormats announces direct formats only
+        let r = encode_query_pict_formats(&s, 1);
+        for i in 0..FORMATS.len() {
+            assert_eq!(r[32 + i * 28 + 4], 1);
+        }
+    }
+
+    #[test]
+    fn xfixes_region_becomes_picture_clip() {
+        let mut s = server();
+        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        // XFIXES CreateRegion 0x500 = (1,0) 2x1
+        let mut out = Vec::new();
+        let create = le(&[&0x500u32.to_le_bytes(), &rect(1, 0, 2, 1)]);
+        assert!(super::super::xfixes::handle(
+            &mut s, 1, 5, 1, &create, &mut out
+        ));
+        let set =
+            |pic: u32, region: u32| le(&[&pic.to_le_bytes(), &[2, 0, 0, 0], &region.to_le_bytes()]);
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x500), &mut out);
+        assert!(out.is_empty());
+        let pic = &s.render.pictures[&0x20];
+        assert_eq!(pic.clip_origin, (2, 0));
+        assert_eq!(pic.clip, Some(Region::from_rect(Rect::new(1, 0, 2, 1))));
+        // Drawing is clipped to (3,0)-(5,1)
+        assert!(fill(
+            &mut s,
+            1,
+            0x20,
+            &color(0xffff, 0, 0, 0xffff),
+            &rect(0, 0, 4, 1)
+        )
+        .is_empty());
+        assert_eq!(shadow_of(&s, 0x10)[3], 0xff00_00ff);
+        assert_eq!(shadow_of(&s, 0x10)[2], 0xff00_0000);
+        // Errors: BadRegion, BadPicture (with the XFIXES opcodes)
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x501), &mut out);
+        assert_eq!(
+            (out[1], out[10]),
+            (super::super::XFIXES_ERROR_BASE, super::super::XFIXES_MAJOR)
+        );
+        out.clear();
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x99, 0x500), &mut out);
+        assert_eq!(out[1], BAD_PICTURE);
+        // None removes the clip
+        out.clear();
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0), &mut out);
+        assert!(out.is_empty());
+        assert!(s.render.pictures[&0x20].clip.is_none());
+    }
+
+    #[test]
+    fn shm_hooks_keep_the_shadow() {
+        let mut s = server();
+        pixmap_picture(&mut s, 0x10, 0x20, 2, 1, 32);
+        // A segment upload (whole pixmap, ZPixmap) creates the shadow
+        let pixels = le(&[&0x8011_2233u32.to_le_bytes(), &0xff44_5566u32.to_le_bytes()]);
+        shm_uploaded(&mut s, 0x10, &pixels);
+        assert_eq!(shadow_of(&s, 0x10), vec![0x8011_2233, 0xff44_5566]);
+        // ShmPutImage of one pixel at (1, 0)
+        let mut put = vec![0u8; 40];
+        put[0..4].copy_from_slice(&0x10u32.to_le_bytes());
+        put[16..18].copy_from_slice(&1u16.to_le_bytes());
+        put[18..20].copy_from_slice(&1u16.to_le_bytes());
+        put[20..22].copy_from_slice(&1i16.to_le_bytes());
+        put[24] = 32;
+        put[25] = 2;
+        shm_put_image(&mut s, &put, &0x4000_0040u32.to_le_bytes());
+        assert_eq!(shadow_of(&s, 0x10), vec![0x8011_2233, 0x4000_0040]);
+        // Read back: the shadow (with alpha) replaces the backend pixels
+        let back = shm_readback(&s, 0x10, vec![0; 8]);
+        assert_eq!(
+            back,
+            le(&[&0x8011_2233u32.to_le_bytes(), &0x4000_0040u32.to_le_bytes()])
+        );
+        // Mismatched sizes leave the backend pixels alone
+        assert_eq!(shm_readback(&s, 0x10, vec![1; 4]), vec![1; 4]);
+        // XY formats invalidate the shadow
+        put[25] = 1;
+        shm_put_image(&mut s, &put, &[0; 4]);
+        assert!(!s.render.shadows.contains_key(&s.pixmaps[&0x10]));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn render_drawing_syncs_shm_pixmaps() {
+        use std::os::unix::fs::FileExt;
+        let mut s = server();
+        let shm = |s: &mut Server, minor: u8, data: &[u8]| {
+            let mut out = Vec::new();
+            super::super::shm::handle(s, 1, minor, 1, data, &mut out);
+            out
+        };
+        // CreateSegment 0x500 (16 bytes), ShmCreatePixmap 0x10: 2x1 depth 32
+        let cs = le(&[&0x500u32.to_le_bytes(), &16u32.to_le_bytes(), &[0, 0, 0, 0]]);
+        assert_eq!(shm(&mut s, 7, &cs)[0], 1);
+        let fd = s.take_outgoing_fds(1).pop().unwrap();
+        let file = std::fs::File::from(fd);
+        let seg = le(&[&0x4000_0040u32.to_le_bytes(), &0x8080_0000u32.to_le_bytes()]);
+        file.write_all_at(&seg, 0).unwrap();
+        let root = s.root_window().id().get();
+        let cp = le(&[
+            &0x10u32.to_le_bytes(),
+            &root.to_le_bytes(),
+            &[2, 0, 1, 0, 32, 0, 0, 0],
+            &0x500u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(shm(&mut s, 5, &cp).is_empty());
+        // The segment contents (with alpha) are RENDER's view of the pixmap
+        assert_eq!(shadow_of(&s, 0x10), vec![0x4000_0040, 0x8080_0000]);
+        let data = le(&[
+            &0x20u32.to_le_bytes(),
+            &0x10u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+        ]);
+        assert!(req(&mut s, 4, &data).is_empty());
+        // The client changes the segment: RENDER reads the new contents
+        file.write_all_at(&0x2000_0020u32.to_le_bytes(), 0).unwrap();
+        assert!(fill(&mut s, 12, 0x20, &color(0, 0, 0, 0), &rect(1, 0, 1, 1)).is_empty());
+        assert_eq!(shadow_of(&s, 0x10)[0], 0x2000_0020);
+        // RENDER drawing is written back to the segment, alpha included
+        // (the null backend itself keeps nothing)
+        assert!(fill(
+            &mut s,
+            1,
+            0x20,
+            &color(0x4040, 0, 0x4040, 0),
+            &rect(1, 0, 1, 1)
+        )
+        .is_empty());
+        let mut back = vec![0u8; 8];
+        file.read_exact_at(&mut back, 0).unwrap();
+        assert_eq!(
+            back,
+            le(&[&0x2000_0020u32.to_le_bytes(), &0x4000_4000u32.to_le_bytes()])
+        );
+    }
+
+    #[test]
+    fn all_drawing_reports_damage() {
+        let mut s = server();
+        pixmap_picture(&mut s, 0x10, 0x20, 8, 8, 32);
+        pixmap_picture(&mut s, 0x11, 0x21, 8, 8, 32);
+        let mut out = Vec::new();
+        let create = le(&[
+            &0x400u32.to_le_bytes(),
+            &0x10u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+        ]);
+        damage::handle(&mut s, 1, 1, 1, &create, &mut out);
+        assert!(out.is_empty());
+        let take = |s: &mut Server| {
+            std::mem::replace(
+                &mut s.ext.damage.objs.get_mut(&0x400).unwrap().region,
+                Region::empty(),
+            )
+        };
+        assert!(fill(
+            &mut s,
+            3,
+            0x20,
+            &color(0x8000, 0x8000, 0, 0),
+            &rect(1, 1, 2, 2)
+        )
+        .is_empty());
+        assert_eq!(take(&mut s).extents(), Rect::new(1, 1, 2, 2));
+        assert!(composite(&mut s, 3, 0x21, 0, 0x20, (0, 0), (4, 4), (3, 3)).is_empty());
+        assert_eq!(take(&mut s).extents(), Rect::new(4, 4, 3, 3));
+        // Triangles: one triangle (0,0) (4,0) (0,4), no mask format
+        let fx = |v: i32| (v << 16).to_le_bytes();
+        let tri = le(&[
+            &[3, 0, 0, 0],
+            &0x21u32.to_le_bytes(),
+            &0x20u32.to_le_bytes(),
+            &0u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+            &fx(0),
+            &fx(0),
+            &fx(4),
+            &fx(0),
+            &fx(0),
+            &fx(4),
+        ]);
+        assert!(req(&mut s, 11, &tri).is_empty());
+        assert!(!take(&mut s).is_empty());
+        // AddTraps
+        let traps = le(&[
+            &0x20u32.to_le_bytes(),
+            &[0, 0, 0, 0],
+            &fx(0),
+            &fx(2),
+            &fx(0),
+            &fx(0),
+            &fx(2),
+            &fx(2),
+        ]);
+        assert!(req(&mut s, 32, &traps).is_empty());
+        assert!(!take(&mut s).is_empty());
     }
 
     #[test]

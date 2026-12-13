@@ -199,6 +199,7 @@ pub fn handle(
             };
             shape::apply(server, window, kind, 0, src);
         }
+        22 => super::render::xfixes_set_picture_clip_region(server, seq, data, out),
         28 => {
             // ExpandRegion: source, destination, left, right, top, bottom
             let s = src!(r32(data, 0));

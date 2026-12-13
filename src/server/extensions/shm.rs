@@ -352,6 +352,7 @@ pub fn sync_in(server: &mut Server, pixmap: u32) {
         log::warn!("MIT-SHM: shared pixmap upload failed: {}", e);
         return;
     }
+    super::render::shm_uploaded(server, pixmap, &pixels);
     if let Some(sp) = server.ext.shm.pixmaps.get_mut(&pixmap) {
         sp.shadow = pixels;
     }
@@ -383,6 +384,7 @@ pub fn sync_out(server: &mut Server, pixmap: u32) {
             return;
         }
     };
+    let pixels = super::render::shm_readback(server, pixmap, pixels);
     let sp = server.ext.shm.pixmaps.get_mut(&pixmap).unwrap();
     if !sp.seg.read_only {
         sp.seg.write(sp.offset, &pixels);
@@ -722,6 +724,7 @@ fn put_image(server: &mut Server, client: u32, minor: u8, seq: u16, d: &[u8], ou
             log::warn!("MIT-SHM: PutImage failed: {}", e);
             return out.extend(bad(err::BAD_MATCH, gc));
         }
+        super::render::shm_put_image(server, d, &buf);
         sync_out(server, drawable);
         damage::add_damage_rect(
             server,
