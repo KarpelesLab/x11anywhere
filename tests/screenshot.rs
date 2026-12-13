@@ -51,6 +51,32 @@ pub fn capture_window(window_id: u32) -> Result<Screenshot, Box<dyn std::error::
     Ok(screenshot)
 }
 
+/// Put the top-level window titled `title` above every other window (CI
+/// runners can show a console on top of it). SetWindowPos with HWND_TOPMOST
+/// works from a background process, unlike SetForegroundWindow.
+#[cfg(target_os = "windows")]
+pub fn bring_to_top(title: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    };
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+        if hwnd == 0 {
+            return false;
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        ) != 0
+    }
+}
+
 /// Capture a screenshot of the entire screen
 #[cfg(target_os = "windows")]
 pub fn capture_screen() -> Result<Screenshot, Box<dyn std::error::Error>> {

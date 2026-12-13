@@ -77,6 +77,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::sleep(std::time::Duration::from_millis(1000));
 
     // Capture screenshot (full screen since window IDs don't match between client and server)
+    #[cfg(target_os = "windows")]
+    {
+        let raised = screenshot::bring_to_top("X11 Window");
+        println!("Raised X11 window above other windows: {}", raised);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+
     println!("Capturing screenshot...");
     let screenshot = screenshot::capture_screen()?;
     println!(
