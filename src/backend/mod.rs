@@ -39,6 +39,10 @@ pub mod ximage;
 // Clip regions of child windows drawn into their top-level's buffer
 pub mod region;
 
+// Font fallback runs for native text (Windows GDI)
+#[cfg(any(all(feature = "backend-windows", target_os = "windows"), test))]
+pub mod textfallback;
+
 #[cfg(all(feature = "backend-wayland", unix, not(target_os = "macos")))]
 pub mod wayland;
 

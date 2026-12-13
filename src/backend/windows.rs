@@ -4,6 +4,9 @@
 //! Win32 APIs and GDI for drawing. It translates X11 window operations
 //! and drawing commands to their Windows equivalents.
 
+use super::textfallback::{
+    face_may_have_supplementary, fallback_eligible, split_runs, FALLBACK_FACES,
+};
 use super::xlfd::{parse_font_name, FontRequest, FontTable, GenericFamily};
 use super::*;
 use crate::protocol::*;
@@ -491,6 +494,12 @@ struct WindowData {
     border_tile: HBITMAP,
 }
 
+/// Text drawn with one font (font fallback)
+struct TextRun {
+    font: HFONT,
+    text: Vec<u16>,
+}
+
 pub struct WindowsBackend {
     /// Whether the backend has been initialized
     initialized: bool,
@@ -530,6 +539,10 @@ pub struct WindowsBackend {
     /// created on first use (0 = not yet)
     default_font: HFONT,
 
+    /// Fallback fonts by (index in `FALLBACK_FACES`, height, weight,
+    /// italic); 0 = the face is not installed
+    fallback_fonts: HashMap<(usize, i32, i32, u8), HFONT>,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -560,6 +573,7 @@ impl WindowsBackend {
             orphan_cursors: Vec::new(),
             fonts: FontTable::default(),
             default_font: 0,
+            fallback_fonts: HashMap::new(),
             next_resource_id: 1,
             event_queue: Vec::new(),
             debug: false,
@@ -1094,37 +1108,23 @@ impl WindowsBackend {
         &self,
         hdc: HDC,
         gc: &BackendGC,
-        font: HFONT,
         (x, y): (i32, i32),
-        text: &[u16],
+        runs: &[TextRun],
     ) {
-        let n = text.len() as i32;
         let tmp = CreateCompatibleDC(hdc);
-        let old_font = if font != 0 {
-            SelectObject(tmp, font)
-        } else {
-            0
-        };
-        let mut size: SIZE = mem::zeroed();
-        if GetTextExtentPoint32W(tmp, text.as_ptr(), n, &mut size) == 0
-            || size.cx <= 0
-            || size.cy <= 0
-        {
-            if old_font != 0 {
-                SelectObject(tmp, old_font);
+        let size = match Self::runs_extent(tmp, runs) {
+            Some(size) if size.cx > 0 && size.cy > 0 => size,
+            _ => {
+                DeleteDC(tmp);
+                return;
             }
-            DeleteDC(tmp);
-            return;
-        }
+        };
         // Room for the glyphs plus overhangs around the baseline origin
         // (rx, ry)
         let margin = size.cy / 2 + 2;
         let (rx, ry) = (size.cy + margin, size.cy + margin);
         let (w, h) = (size.cx + 2 * rx, 2 * ry);
         let Some((dib, bits)) = Self::create_dib_section(w, h) else {
-            if old_font != 0 {
-                SelectObject(tmp, old_font);
-            }
             DeleteDC(tmp);
             return;
         };
@@ -1132,7 +1132,7 @@ impl WindowsBackend {
         SetTextAlign(tmp, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
         SetTextColor(tmp, rgb(255, 255, 255));
         SetBkMode(tmp, TRANSPARENT as i32);
-        TextOutW(tmp, rx, ry, text.as_ptr(), n);
+        Self::draw_runs(tmp, rx, ry, runs);
         GdiFlush();
         let coverage: Vec<bool> = std::slice::from_raw_parts(bits, (w * h) as usize)
             .iter()
@@ -1141,9 +1141,6 @@ impl WindowsBackend {
                 r.max(g).max(b) >= 0x80
             })
             .collect();
-        if old_font != 0 {
-            SelectObject(tmp, old_font);
-        }
         SelectObject(tmp, old_bm);
         DeleteDC(tmp);
         DeleteObject(dib);
@@ -1351,6 +1348,20 @@ impl WindowsBackend {
                 return Ok(None);
             }
             let face = Self::realized_face(screen, font);
+            // Fallback fonts (what draw_text uses for characters the font
+            // lacks) with their metrics and the rows they cover
+            let fallbacks: Vec<(HFONT, TEXTMETRICW, [bool; 256])> = self
+                .fallback_fonts_for(font)
+                .into_iter()
+                .filter_map(|(f, _)| {
+                    let old = SelectObject(screen, f);
+                    let mut ftm: TEXTMETRICW = mem::zeroed();
+                    let ok = GetTextMetricsW(screen, &mut ftm) != 0;
+                    let rows = Self::covered_rows(screen);
+                    SelectObject(screen, old);
+                    ok.then_some((f, ftm, rows))
+                })
+                .collect();
             let old = SelectObject(screen, font);
             let mut tm: TEXTMETRICW = mem::zeroed();
             let ok = GetTextMetricsW(screen, &mut tm) != 0;
@@ -1358,12 +1369,33 @@ impl WindowsBackend {
             if ok {
                 let covered = Self::covered_rows(screen);
                 for row in 0..=last_row {
+                    let (first, last) = (row << 8, (row << 8) | 0xff);
                     // Row 0 always: control characters and the space
-                    if row == 0 || covered[row as usize] {
-                        infos.extend(Self::char_metrics(screen, &tm, row << 8, (row << 8) | 0xff));
+                    let mut row_infos = if row == 0 || covered[row as usize] {
+                        Self::char_metrics(screen, &tm, first, last)
                     } else {
-                        infos.resize(infos.len() + 256, CharInfo::default());
+                        vec![CharInfo::default(); 256]
+                    };
+                    let hole = |infos: &[CharInfo], i: usize| {
+                        !infos[i].exists() && fallback_eligible(first + i as u32)
+                    };
+                    for (f, ftm, rows) in &fallbacks {
+                        if !(0..256).any(|i| hole(&row_infos, i)) {
+                            break;
+                        }
+                        if !rows[row as usize] {
+                            continue;
+                        }
+                        SelectObject(screen, *f);
+                        let more = Self::char_metrics(screen, ftm, first, last);
+                        SelectObject(screen, font);
+                        for (i, c) in more.into_iter().enumerate() {
+                            if c.exists() && hole(&row_infos, i) {
+                                row_infos[i] = c;
+                            }
+                        }
                     }
+                    infos.extend(row_infos);
                 }
             }
             SelectObject(screen, old);
@@ -1472,6 +1504,198 @@ impl WindowsBackend {
             ReleaseDC(0, screen);
         }
         chosen
+    }
+
+    /// Glyph indices of `text` in `font` (0xffff: missing), None if GDI
+    /// cannot tell
+    unsafe fn glyph_indices(hdc: HDC, font: HFONT, text: &[u16]) -> Option<Vec<u16>> {
+        let old = if font != 0 {
+            SelectObject(hdc, font)
+        } else {
+            0
+        };
+        let mut glyphs = vec![0u16; text.len()];
+        let r = GetGlyphIndicesW(
+            hdc,
+            text.as_ptr(),
+            text.len() as i32,
+            glyphs.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        );
+        if old != 0 {
+            SelectObject(hdc, old);
+        }
+        (r != GDI_ERROR as u32).then_some(glyphs)
+    }
+
+    /// The character drawn for characters no font has: the font's
+    /// default character if it has it, else the space (as the metrics)
+    unsafe fn replacement_char(hdc: HDC, font: HFONT) -> u16 {
+        let old = if font != 0 {
+            SelectObject(hdc, font)
+        } else {
+            0
+        };
+        let mut tm: TEXTMETRICW = mem::zeroed();
+        let default = (GetTextMetricsW(hdc, &mut tm) != 0).then_some(tm.tmDefaultChar);
+        if old != 0 {
+            SelectObject(hdc, old);
+        }
+        match default {
+            Some(c) if Self::glyph_indices(hdc, font, &[c]).is_some_and(|g| g[0] != 0xffff) => c,
+            _ => b' ' as u16,
+        }
+    }
+
+    /// Create a font of face `face` with the size, weight and slant of
+    /// `lf`; 0 if the face is not installed (GDI would substitute another)
+    unsafe fn create_face_font(face: &str, lf: &LOGFONTW) -> HFONT {
+        let wide = to_wide_string(face);
+        let font = CreateFontW(
+            lf.lfHeight,
+            0,
+            0,
+            0,
+            lf.lfWeight,
+            lf.lfItalic as u32,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_PRECIS as u32,
+            CLIP_DEFAULT_PRECIS as u32,
+            NONANTIALIASED_QUALITY as u32,
+            DEFAULT_PITCH as u32,
+            wide.as_ptr(),
+        );
+        if font == 0 {
+            return 0;
+        }
+        let screen = GetDC(0);
+        let installed = screen != 0 && Self::realized_face(screen, font).eq_ignore_ascii_case(face);
+        if screen != 0 {
+            ReleaseDC(0, screen);
+        }
+        if !installed {
+            DeleteObject(font);
+            return 0;
+        }
+        font
+    }
+
+    /// Installed fallback fonts (with their face names) matching `font`'s
+    /// size, weight and slant, in `FALLBACK_FACES` order
+    unsafe fn fallback_fonts_for(&mut self, font: HFONT) -> Vec<(HFONT, &'static str)> {
+        let mut lf: LOGFONTW = mem::zeroed();
+        let size = mem::size_of::<LOGFONTW>() as i32;
+        if font == 0 || GetObjectW(font, size, &mut lf as *mut LOGFONTW as *mut _) != size {
+            lf.lfHeight = FontRequest::default().pixel_size as i32;
+            lf.lfWeight = FW_NORMAL as i32;
+        }
+        let mut out = Vec::new();
+        for (i, face) in FALLBACK_FACES.iter().enumerate() {
+            let key = (i, lf.lfHeight, lf.lfWeight, lf.lfItalic);
+            let f = *self
+                .fallback_fonts
+                .entry(key)
+                .or_insert_with(|| Self::create_face_font(face, &lf));
+            if f != 0 {
+                out.push((f, *face));
+            }
+        }
+        out
+    }
+
+    /// Split `text` into runs drawn with `font` or, for characters it
+    /// lacks, the first fallback font that has them; characters no font
+    /// has become the replacement character in `font`
+    unsafe fn text_runs(&mut self, hdc: HDC, font: HFONT, text: &[u16]) -> Vec<TextRun> {
+        let whole = || {
+            vec![TextRun {
+                font,
+                text: text.to_vec(),
+            }]
+        };
+        let primary = Self::glyph_indices(hdc, font, text);
+        match &primary {
+            None => return whole(),
+            Some(g) if !g.contains(&0xffff) => return whole(),
+            Some(_) => {}
+        }
+        let fallbacks = self.fallback_fonts_for(font);
+        let mut glyphs: Vec<Option<Option<Vec<u16>>>> = vec![None; fallbacks.len() + 1];
+        glyphs[0] = Some(primary);
+        let runs = split_runs(text, fallbacks.len() + 1, |f, unit, code| {
+            if code > 0xffff {
+                return f > 0 && face_may_have_supplementary(fallbacks[f - 1].1, code);
+            }
+            glyphs[f]
+                .get_or_insert_with(|| Self::glyph_indices(hdc, fallbacks[f - 1].0, text))
+                .as_ref()
+                .is_some_and(|g| g.get(unit).is_some_and(|&x| x != 0xffff))
+        });
+        let mut replacement = None;
+        runs.into_iter()
+            .map(|r| match r.font {
+                Some(f) => TextRun {
+                    font: if f == 0 { font } else { fallbacks[f - 1].0 },
+                    text: text[r.units].to_vec(),
+                },
+                None => {
+                    let c = *replacement.get_or_insert_with(|| Self::replacement_char(hdc, font));
+                    TextRun {
+                        font,
+                        text: vec![c; r.chars],
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Extent of text runs: total advance, tallest cell
+    unsafe fn runs_extent(hdc: HDC, runs: &[TextRun]) -> Option<SIZE> {
+        let mut total = SIZE { cx: 0, cy: 0 };
+        for run in runs {
+            let old = if run.font != 0 {
+                SelectObject(hdc, run.font)
+            } else {
+                0
+            };
+            let mut size: SIZE = mem::zeroed();
+            let ok =
+                GetTextExtentPoint32W(hdc, run.text.as_ptr(), run.text.len() as i32, &mut size)
+                    != 0;
+            if old != 0 {
+                SelectObject(hdc, old);
+            }
+            if !ok {
+                return None;
+            }
+            total.cx += size.cx;
+            total.cy = total.cy.max(size.cy);
+        }
+        Some(total)
+    }
+
+    /// Draw text runs one after the other from the origin `x`, `y` (with
+    /// the DC's text alignment, colour and background mode)
+    unsafe fn draw_runs(hdc: HDC, x: i32, y: i32, runs: &[TextRun]) {
+        let mut x = x;
+        for run in runs {
+            let old = if run.font != 0 {
+                SelectObject(hdc, run.font)
+            } else {
+                0
+            };
+            let n = run.text.len() as i32;
+            TextOutW(hdc, x, y, run.text.as_ptr(), n);
+            let mut size: SIZE = mem::zeroed();
+            if GetTextExtentPoint32W(hdc, run.text.as_ptr(), n, &mut size) != 0 {
+                x += size.cx;
+            }
+            if old != 0 {
+                SelectObject(hdc, old);
+            }
+        }
     }
 
     /// Font to draw `gc`'s text with: its font if open (or recently
@@ -2364,7 +2588,7 @@ impl Backend for WindowsBackend {
                 return Ok(());
             }
             let font = self.text_font(gc);
-            let n = text_wide.len() as i32;
+            let runs = self.text_runs(hdc, font, &text_wide);
             let (x, y) = (x as i32, y as i32);
 
             // Background box from the font metrics and the text extent
@@ -2374,16 +2598,13 @@ impl Backend for WindowsBackend {
                 0
             };
             let mut tm: TEXTMETRICW = mem::zeroed();
-            let mut size: SIZE = mem::zeroed();
-            let measured = GetTextMetricsW(hdc, &mut tm) != 0
-                && GetTextExtentPoint32W(hdc, text_wide.as_ptr(), n, &mut size) != 0;
+            let have_tm = GetTextMetricsW(hdc, &mut tm) != 0;
             if old_font != 0 {
                 SelectObject(hdc, old_font);
             }
-            let bg_box = if measured {
-                (x, y - tm.tmAscent, size.cx, tm.tmAscent + tm.tmDescent)
-            } else {
-                (x, y, 0, 0)
+            let bg_box = match Self::runs_extent(hdc, &runs) {
+                Some(size) if have_tm => (x, y - tm.tmAscent, size.cx, tm.tmAscent + tm.tmDescent),
+                _ => (x, y, 0, 0),
             };
 
             if gc.function != GCFunction::Copy || gc.plane_mask & PIXEL_PLANES != PIXEL_PLANES {
@@ -2393,7 +2614,7 @@ impl Backend for WindowsBackend {
                     let bg = vec![gc.background & PIXEL_PLANES; (bw * bh) as usize];
                     self.composite(hdc, gc, bg_box, &bg, None);
                 }
-                self.draw_text_composite(hdc, gc, font, (x, y), &text_wide);
+                self.draw_text_composite(hdc, gc, (x, y), &runs);
                 return Ok(());
             }
 
@@ -2411,14 +2632,11 @@ impl Backend for WindowsBackend {
                 FillRect(hdc, &rect, brush);
                 DeleteObject(brush);
             }
-            if font != 0 {
-                SelectObject(hdc, font);
-            }
             SetTextAlign(hdc, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
             let (r, g, b) = color_to_rgb(gc.foreground);
             SetTextColor(hdc, rgb(r, g, b));
             SetBkMode(hdc, TRANSPARENT as i32);
-            TextOutW(hdc, x, y, text_wide.as_ptr(), n);
+            Self::draw_runs(hdc, x, y, &runs);
             // RestoreDC also restores the font and text alignment
             Self::end_op(hdc, saved);
             Ok(())
@@ -2445,23 +2663,21 @@ impl Backend for WindowsBackend {
                 return Ok(());
             }
             let font = self.text_font(gc);
+            let runs = self.text_runs(hdc, font, &text_wide);
             let (x, y) = (x as i32, y as i32);
             if gc.function != GCFunction::Copy
                 || gc.plane_mask & PIXEL_PLANES != PIXEL_PLANES
                 || gc.fill_style != FillStyle::Solid
             {
-                self.draw_text_composite(hdc, gc, font, (x, y), &text_wide);
+                self.draw_text_composite(hdc, gc, (x, y), &runs);
                 return Ok(());
             }
             let saved = self.begin_op(hdc, gc);
-            if font != 0 {
-                SelectObject(hdc, font);
-            }
             SetTextAlign(hdc, TA_BASELINE | TA_LEFT | TA_NOUPDATECP);
             let (r, g, b) = color_to_rgb(gc.foreground);
             SetTextColor(hdc, rgb(r, g, b));
             SetBkMode(hdc, TRANSPARENT as i32);
-            TextOutW(hdc, x, y, text_wide.as_ptr(), text_wide.len() as i32);
+            Self::draw_runs(hdc, x, y, &runs);
             Self::end_op(hdc, saved);
             Ok(())
         }
