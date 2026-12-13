@@ -31,6 +31,74 @@ const WINDOW_CLASS_NAME: &str = "X11AnywhereWindow";
 /// `wnd_proc`, which keeps the border in the non-client area
 static BORDERS: std::sync::Mutex<Vec<(HWND, i32, u32)>> = std::sync::Mutex::new(Vec::new());
 
+/// Border tiles (border pixmaps), (hwnd, bitmap): `wnd_proc` fills the
+/// border of a window with an entry in `BORDERS` with this pattern instead
+/// of the pixel. The bitmaps are owned by the window data.
+static BORDER_TILES: std::sync::Mutex<Vec<(HWND, HBITMAP)>> = std::sync::Mutex::new(Vec::new());
+
+/// Border tile bitmap of a window, if any
+fn border_tile_of(hwnd: HWND) -> Option<HBITMAP> {
+    BORDER_TILES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|t| t.0 == hwnd)
+        .map(|t| t.1)
+}
+
+/// Set (or remove, with 0) the border tile `wnd_proc` uses for a window
+fn set_border_tile_entry(hwnd: HWND, tile: HBITMAP) {
+    let mut tiles = BORDER_TILES.lock().unwrap();
+    tiles.retain(|t| t.0 != hwnd);
+    if tile != 0 {
+        tiles.push((hwnd, tile));
+    }
+}
+
+/// Copy a `width` x `height` bitmap out of `src_dc`
+unsafe fn copy_bitmap_from_dc(src_dc: HDC, width: i32, height: i32) -> HBITMAP {
+    let dc = CreateCompatibleDC(src_dc);
+    let bitmap = CreateCompatibleBitmap(src_dc, width, height);
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 {
+            DeleteDC(dc);
+        }
+        if bitmap != 0 {
+            DeleteObject(bitmap);
+        }
+        return 0;
+    }
+    let old = SelectObject(dc, bitmap);
+    BitBlt(dc, 0, 0, width, height, src_dc, 0, 0, SRCCOPY);
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    bitmap
+}
+
+/// Copy a bitmap that is not selected into any DC
+unsafe fn copy_bitmap(src: HBITMAP) -> HBITMAP {
+    let mut bm: BITMAP = mem::zeroed();
+    if GetObjectW(
+        src,
+        mem::size_of::<BITMAP>() as i32,
+        &mut bm as *mut BITMAP as *mut _,
+    ) == 0
+    {
+        return 0;
+    }
+    let screen = GetDC(0);
+    let src_dc = CreateCompatibleDC(screen);
+    ReleaseDC(0, screen);
+    if src_dc == 0 {
+        return 0;
+    }
+    let old = SelectObject(src_dc, src);
+    let copy = copy_bitmap_from_dc(src_dc, bm.bmWidth, bm.bmHeight);
+    SelectObject(src_dc, old);
+    DeleteDC(src_dc);
+    copy
+}
+
 /// Pointer hidden (XFIXES HideCursor): `wnd_proc` sets a null cursor
 static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -419,6 +487,8 @@ struct WindowData {
     /// windows get the native frame)
     border_width: u16,
     border_pixel: u32,
+    /// Copy of the border pixmap tiling the border (0 = pixel border)
+    border_tile: HBITMAP,
 }
 
 pub struct WindowsBackend {
@@ -589,8 +659,17 @@ impl WindowsBackend {
                         };
                         let inner = inset_rect(full, bw);
                         ExcludeClipRect(dc, inner.left, inner.top, inner.right, inner.bottom);
-                        let (r, g, b) = color_to_rgb(pixel);
-                        let brush = CreateSolidBrush(rgb(r, g, b));
+                        let brush = match border_tile_of(hwnd) {
+                            Some(tile) => {
+                                // The tile origin is the interior origin
+                                SetBrushOrgEx(dc, bw, bw, ptr::null_mut());
+                                CreatePatternBrush(tile)
+                            }
+                            None => {
+                                let (r, g, b) = color_to_rgb(pixel);
+                                CreateSolidBrush(rgb(r, g, b))
+                            }
+                        };
                         FillRect(dc, &full, brush);
                         DeleteObject(brush);
                         ReleaseDC(hwnd, dc);
@@ -730,6 +809,26 @@ impl WindowsBackend {
             DeleteObject(pen);
         }
         SelectObject(hdc, old_brush);
+    }
+
+    /// Replace the border tile of a window (taking ownership of `tile`)
+    /// and repaint the border of child windows
+    unsafe fn set_border_tile(
+        &mut self,
+        window: BackendWindow,
+        tile: HBITMAP,
+    ) -> BackendResult<()> {
+        let hwnd = self.get_hwnd(window)?;
+        let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
+        if data.border_tile != 0 {
+            DeleteObject(data.border_tile);
+        }
+        data.border_tile = tile;
+        set_border_tile_entry(hwnd, tile);
+        if data.parent.is_some() && data.border_width > 0 {
+            RedrawWindow(hwnd, ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
+        }
+        Ok(())
     }
 
     /// Get size of a pixmap's bitmap
@@ -1891,6 +1990,7 @@ impl Backend for WindowsBackend {
                     y: params.y as i32,
                     border_width: params.border_width,
                     border_pixel,
+                    border_tile: 0,
                 },
             );
 
@@ -1908,6 +2008,10 @@ impl Backend for WindowsBackend {
                 // Clear GWLP_USERDATA before destroying
                 SetWindowLongPtrW(data.hwnd, GWLP_USERDATA, 0);
                 set_border_entry(data.hwnd, None);
+                set_border_tile_entry(data.hwnd, 0);
+                if data.border_tile != 0 {
+                    DeleteObject(data.border_tile);
+                }
                 ReleaseDC(data.hwnd, data.hdc);
                 DestroyWindow(data.hwnd);
             }
@@ -2969,6 +3073,11 @@ impl Backend for WindowsBackend {
                     selection: ClipboardSelection::Clipboard,
                 });
             }
+            if clipboard::take_render_request() {
+                self.event_queue.push(BackendEvent::ClipboardRequest {
+                    selection: ClipboardSelection::Clipboard,
+                });
+            }
 
             // Return accumulated events
             Ok(std::mem::take(&mut self.event_queue))
@@ -3187,6 +3296,11 @@ impl Backend for WindowsBackend {
             data.border_width = width;
             if let Some(p) = pixel {
                 data.border_pixel = p & 0xff_ffff;
+                if data.border_tile != 0 {
+                    set_border_tile_entry(hwnd, 0);
+                    DeleteObject(data.border_tile);
+                    data.border_tile = 0;
+                }
             }
             if data.parent.is_none() {
                 // Top-level windows keep the native frame
@@ -3205,6 +3319,44 @@ impl Backend for WindowsBackend {
             );
             RedrawWindow(hwnd, ptr::null(), 0, RDW_FRAME | RDW_INVALIDATE);
             Ok(())
+        }
+    }
+
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        unsafe {
+            let (w, h) = self.pixmap_size(pixmap).ok_or("Pixmap not found")?;
+            let &(src_dc, _) = self.pixmaps.get(&pixmap).ok_or("Pixmap not found")?;
+            let tile = copy_bitmap_from_dc(src_dc, w, h);
+            if tile == 0 {
+                return Err("Failed to copy the border pixmap".into());
+            }
+            self.set_border_tile(window, tile)
+        }
+    }
+
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        parent: BackendWindow,
+    ) -> BackendResult<()> {
+        unsafe {
+            let (parent_tile, parent_pixel) = {
+                let p = self.get_window_data(parent)?;
+                (p.border_tile, p.border_pixel)
+            };
+            if parent_tile == 0 {
+                let width = self.get_window_data(window)?.border_width;
+                return self.set_window_border(window, width, Some(parent_pixel));
+            }
+            let tile = copy_bitmap(parent_tile);
+            if tile == 0 {
+                return Err("Failed to copy the parent's border tile".into());
+            }
+            self.set_border_tile(window, tile)
         }
     }
 
@@ -3563,6 +3715,32 @@ impl Backend for WindowsBackend {
             return Ok(None);
         }
         clipboard::get_clipboard_text().map_err(|e| e.into())
+    }
+
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(false);
+        }
+        clipboard::offer_clipboard_text()?;
+        Ok(true)
+    }
+
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        if selection == ClipboardSelection::Clipboard {
+            clipboard::provide_text(text);
+        }
+        Ok(())
+    }
+
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        if selection != ClipboardSelection::Clipboard {
+            return Ok(());
+        }
+        clipboard::withdraw_offer().map_err(|e| e.into())
     }
 
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
