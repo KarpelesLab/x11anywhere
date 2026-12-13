@@ -406,6 +406,49 @@ pub fn native_unicode_font(
     )
 }
 
+/// Metrics of native fonts measured by a backend, by what they were
+/// measured for (`K`, e.g. the font request X11 names map to: many names
+/// map to the same native font) and the last row measured. Measuring a
+/// native font takes thousands of glyph lookups; each font is measured
+/// once.
+#[derive(Debug)]
+pub struct MeasuredFonts<K> {
+    fonts: std::collections::HashMap<(K, u8), FontMetrics>,
+}
+
+impl<K> Default for MeasuredFonts<K> {
+    fn default() -> Self {
+        MeasuredFonts {
+            fonts: std::collections::HashMap::new(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Clone> MeasuredFonts<K> {
+    /// Metrics of `key` measured up to row `last_row` (or beyond), from
+    /// the cache or `measure` (whose `None` is not cached: the font may
+    /// become available)
+    pub fn get_or_measure<E>(
+        &mut self,
+        key: &K,
+        last_row: u8,
+        measure: impl FnOnce() -> Result<Option<FontMetrics>, E>,
+    ) -> Result<Option<FontMetrics>, E> {
+        for row in [NATIVE_FONT_LAST_ROW, last_row] {
+            if row >= last_row {
+                if let Some(m) = self.fonts.get(&(key.clone(), row)) {
+                    return Ok(Some(m.clone()));
+                }
+            }
+        }
+        let measured = measure()?;
+        if let Some(m) = &measured {
+            self.fonts.insert((key.clone(), last_row), m.clone());
+        }
+        Ok(measured)
+    }
+}
+
 /// Description of a natively rendered font, from which the standard XLFD
 /// font properties are generated
 #[derive(Debug, Clone)]
@@ -627,6 +670,34 @@ mod tests {
         assert_eq!(m.card_property("PIXEL_SIZE"), Some(13));
         assert_eq!(m.card_property("FONT_DESCENT"), Some(3));
         assert!(is_atom_property("FONT") && !is_atom_property("PIXEL_SIZE"));
+    }
+
+    #[test]
+    fn measured_fonts_are_measured_once() {
+        let mut cache: MeasuredFonts<&str> = MeasuredFonts::default();
+        let mut calls = 0;
+        let font = FontMetrics::uniform(0, 255, CharInfo::new(0, 6, 7, 9, 2), 9, 2);
+        let mut measure = |key, row| {
+            cache.get_or_measure::<()>(&key, row, || {
+                calls += 1;
+                Ok((key != "missing").then(|| font.clone()))
+            })
+        };
+        assert_eq!(
+            measure("a", NATIVE_FONT_LAST_ROW).unwrap().as_ref(),
+            Some(&font)
+        );
+        assert!(measure("a", NATIVE_FONT_LAST_ROW).unwrap().is_some());
+        // Row 0 only: answered from the complete measurement
+        assert!(measure("a", 0).unwrap().is_some());
+        // Measured up to row 0 only: the complete metrics are measured
+        assert!(measure("b", 0).unwrap().is_some());
+        assert!(measure("b", 0).unwrap().is_some());
+        assert!(measure("b", NATIVE_FONT_LAST_ROW).unwrap().is_some());
+        // Unknown fonts are asked again
+        assert!(measure("missing", 0).unwrap().is_none());
+        assert!(measure("missing", 0).unwrap().is_none());
+        assert_eq!(calls, 5);
     }
 
     #[test]

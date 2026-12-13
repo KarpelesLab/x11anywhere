@@ -9,7 +9,7 @@
 
 /// Generic family class, used when the requested family is an X core bitmap
 /// family (or is missing on the host)
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GenericFamily {
     Monospace,
     SansSerif,
@@ -29,7 +29,7 @@ impl GenericFamily {
 }
 
 /// Native font wanted for an X11 font name
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct FontRequest {
     /// Specific family to try first (lowercase, as written in the name).
     /// `None` for X core families (fixed, helvetica, ...) that have no

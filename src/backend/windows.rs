@@ -573,6 +573,9 @@ pub struct WindowsBackend {
     /// GDI fonts opened by clients (X11 font id -> HFONT)
     fonts: FontTable<HFONT>,
 
+    /// Per-character metrics of the GDI fonts measured so far
+    measured: crate::backend::fontmetrics::MeasuredFonts<FontRequest>,
+
     /// Font for GCs without a (known) font: the `fixed` equivalent,
     /// created on first use (0 = not yet)
     default_font: HFONT,
@@ -610,6 +613,7 @@ impl WindowsBackend {
             bitmap_cursors: HashMap::new(),
             orphan_cursors: Vec::new(),
             fonts: FontTable::default(),
+            measured: Default::default(),
             default_font: 0,
             fallback_fonts: HashMap::new(),
             next_resource_id: 1,
@@ -1310,34 +1314,41 @@ impl WindowsBackend {
         (src, coverage)
     }
 
-    /// X11 per-character metrics of the font selected into `hdc` for
-    /// U+`first`..=U+`last` (BMP, no surrogates): advance from the ABC
-    /// widths (what TextOutW advances by), ink box from the glyph metrics;
-    /// glyphs the font lacks are all-zero (nonexistent)
-    unsafe fn char_metrics(hdc: HDC, tm: &TEXTMETRICW, first: u32, last: u32) -> Vec<CharInfo> {
-        let n = (last - first) as usize + 1;
+    /// X11 per-character metrics of the font selected into `hdc` for the
+    /// BMP characters `codes` (ascending, no surrogates): advance from the
+    /// ABC widths (what TextOutW advances by), ink box from the glyph
+    /// metrics; glyphs the font lacks are all-zero (nonexistent). Glyph
+    /// lookup and advances take one GDI call each for all of `codes`; only
+    /// the ink boxes of the glyphs the font has are asked one by one.
+    unsafe fn char_metrics(hdc: HDC, tm: &TEXTMETRICW, codes: &[u16]) -> Vec<CharInfo> {
+        let n = codes.len();
+        let (Some(&first), Some(&last)) = (codes.first(), codes.last()) else {
+            return Vec::new();
+        };
+        let (first, last) = (first as u32, last as u32);
+        let mut glyphs = vec![0u16; n];
+        let have_glyphs = GetGlyphIndicesW(
+            hdc,
+            codes.as_ptr(),
+            n as i32,
+            glyphs.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        ) != GDI_ERROR as u32;
+        // Advances over the span of `codes` (cheap: no per-glyph calls)
+        let span = (last - first) as usize + 1;
         let mut abc = vec![
             ABC {
                 abcA: 0,
                 abcB: 0,
                 abcC: 0
             };
-            n
+            span
         ];
         let have_abc = GetCharABCWidthsW(hdc, first, last, abc.as_mut_ptr()) != 0;
-        let mut widths = vec![tm.tmAveCharWidth; n];
+        let mut widths = vec![tm.tmAveCharWidth; span];
         if !have_abc {
             GetCharWidth32W(hdc, first, last, widths.as_mut_ptr());
         }
-        let chars: Vec<u16> = (first..=last).map(|c| c as u16).collect();
-        let mut glyphs = vec![0u16; n];
-        let have_glyphs = GetGlyphIndicesW(
-            hdc,
-            chars.as_ptr(),
-            n as i32,
-            glyphs.as_mut_ptr(),
-            GGI_MARK_NONEXISTING_GLYPHS,
-        ) != GDI_ERROR as u32;
         let one = FIXED { fract: 0, value: 1 };
         let zero = FIXED { fract: 0, value: 0 };
         let identity = MAT2 {
@@ -1347,17 +1358,20 @@ impl WindowsBackend {
             eM22: one,
         };
         let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        (0..n)
-            .map(|c| {
-                if have_glyphs && glyphs[c] == 0xffff {
+        codes
+            .iter()
+            .zip(glyphs)
+            .map(|(&code, glyph)| {
+                if have_glyphs && glyph == 0xffff {
                     return CharInfo::default();
                 }
+                let code = code as u32;
+                let k = (code - first) as usize;
                 let width = if have_abc {
-                    abc[c].abcA + abc[c].abcB as i32 + abc[c].abcC
+                    abc[k].abcA + abc[k].abcB as i32 + abc[k].abcC
                 } else {
-                    widths[c]
+                    widths[k]
                 };
-                let code = first + c as u32;
                 if char::from_u32(code).is_none_or(|ch| ch.is_whitespace() || ch.is_control()) {
                     return CharInfo::new(0, 0, clamp(width), 0, 0);
                 }
@@ -1426,6 +1440,21 @@ impl WindowsBackend {
         rows
     }
 
+    /// [`Self::measure_font`], measuring each GDI font once: X11 names
+    /// mapping to the same font request share its metrics
+    fn measured_font(
+        &mut self,
+        font_name: &str,
+        last_row: u8,
+    ) -> BackendResult<Option<FontMetrics>> {
+        let req = parse_font_name(font_name);
+        let mut measured = std::mem::take(&mut self.measured);
+        let result =
+            measured.get_or_measure(&req, last_row, || self.measure_font(font_name, last_row));
+        self.measured = measured;
+        result
+    }
+
     /// Per-character metrics of the GDI font `font_name` maps to (what
     /// draw_text renders) as a matrix font of BMP rows (see
     /// `NATIVE_FONT_LAST_ROW` for the declared range). Only rows the font
@@ -1469,35 +1498,45 @@ impl WindowsBackend {
             let ok = GetTextMetricsW(screen, &mut tm) != 0;
             let mut infos = Vec::new();
             if ok {
+                // The rows the font has glyphs in (row 0 always: control
+                // characters and the space), measured at once
                 let covered = Self::covered_rows(screen);
-                for row in 0..=last_row {
-                    let (first, last) = (row << 8, (row << 8) | 0xff);
-                    // Row 0 always: control characters and the space
-                    let mut row_infos = if row == 0 || covered[row as usize] {
-                        Self::char_metrics(screen, &tm, first, last)
-                    } else {
-                        vec![CharInfo::default(); 256]
-                    };
-                    let hole = |infos: &[CharInfo], i: usize| {
-                        !infos[i].exists() && fallback_eligible(first + i as u32)
-                    };
-                    for (f, ftm, rows) in &fallbacks {
-                        if !(0..256).any(|i| hole(&row_infos, i)) {
-                            break;
-                        }
-                        if !rows[row as usize] {
-                            continue;
-                        }
-                        SelectObject(screen, *f);
-                        let more = Self::char_metrics(screen, ftm, first, last);
-                        SelectObject(screen, font);
-                        for (i, c) in more.into_iter().enumerate() {
-                            if c.exists() && hole(&row_infos, i) {
-                                row_infos[i] = c;
-                            }
+                let codes: Vec<u16> = (0..=last_row)
+                    .filter(|&row| row == 0 || covered[row as usize])
+                    .flat_map(|row| (row << 8)..=((row << 8) | 0xff))
+                    .map(|c| c as u16)
+                    .collect();
+                infos = vec![CharInfo::default(); (last_row as usize + 1) * 256];
+                for (&c, info) in codes.iter().zip(Self::char_metrics(screen, &tm, &codes)) {
+                    infos[c as usize] = info;
+                }
+                // Characters it lacks: from the first fallback font having
+                // them, each fallback measuring the remaining ones at once
+                let mut holes: Vec<u16> = (0..infos.len())
+                    .filter(|&i| !infos[i].exists() && fallback_eligible(i as u32))
+                    .map(|i| i as u16)
+                    .collect();
+                for (f, ftm, rows) in &fallbacks {
+                    if holes.is_empty() {
+                        break;
+                    }
+                    let wanted: Vec<u16> = holes
+                        .iter()
+                        .copied()
+                        .filter(|&c| rows[(c >> 8) as usize])
+                        .collect();
+                    if wanted.is_empty() {
+                        continue;
+                    }
+                    SelectObject(screen, *f);
+                    let more = Self::char_metrics(screen, ftm, &wanted);
+                    SelectObject(screen, font);
+                    for (&c, info) in wanted.iter().zip(more) {
+                        if info.exists() {
+                            infos[c as usize] = info;
                         }
                     }
-                    infos.extend(row_infos);
+                    holes.retain(|&c| !infos[c as usize].exists());
                 }
             }
             SelectObject(screen, old);
@@ -4090,14 +4129,15 @@ impl Backend for WindowsBackend {
     }
 
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        self.measure_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
+        self.measured_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
     }
 
     /// Font info for ListFontsWithInfo: only row 0 (Latin-1) is
-    /// measured, which keeps listing many fonts fast; the bounds may thus
-    /// miss characters of other rows
+    /// measured (unless the font was measured completely before), which
+    /// keeps listing many fonts fast; the bounds may thus miss characters
+    /// of other rows
     fn query_font_info(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        self.measure_font(font_name, 0)
+        self.measured_font(font_name, 0)
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {

@@ -571,6 +571,9 @@ pub struct MacOSBackend {
     /// X11 font ids opened on the Swift side (value = the id itself)
     fonts: FontTable<u32>,
 
+    /// Per-character metrics of the Core Text fonts measured so far
+    measured: crate::backend::fontmetrics::MeasuredFonts<FontRequest>,
+
     /// Next resource ID to allocate
     next_resource_id: usize,
 
@@ -608,6 +611,7 @@ impl MacOSBackend {
             pixmaps: HashMap::new(),
             cursors: HashMap::new(),
             fonts: FontTable::default(),
+            measured: Default::default(),
             next_resource_id: 1,
             event_queue: Vec::new(),
             clipboard: clipboard::MacClipboard::default(),
@@ -2356,14 +2360,15 @@ impl Backend for MacOSBackend {
     }
 
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        self.measure_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
+        self.measured_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
     }
 
     /// Font info for ListFontsWithInfo: only row 0 (Latin-1) is
-    /// measured, which keeps listing many fonts fast; the bounds may thus
-    /// miss characters of other rows
+    /// measured (unless the font was measured completely before), which
+    /// keeps listing many fonts fast; the bounds may thus miss characters
+    /// of other rows
     fn query_font_info(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        self.measure_font(font_name, 0)
+        self.measured_font(font_name, 0)
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
@@ -2386,6 +2391,21 @@ impl Backend for MacOSBackend {
 }
 
 impl MacOSBackend {
+    /// [`Self::measure_font`], measuring each Core Text font once: X11
+    /// names mapping to the same font request share its metrics
+    fn measured_font(
+        &mut self,
+        font_name: &str,
+        last_row: u8,
+    ) -> BackendResult<Option<FontMetrics>> {
+        let req = parse_font_name(font_name);
+        let mut measured = std::mem::take(&mut self.measured);
+        let result =
+            measured.get_or_measure(&req, last_row, || self.measure_font(font_name, last_row));
+        self.measured = measured;
+        result
+    }
+
     /// Per-character metrics of the Core Text font `font_name` maps to
     /// and of its fallback fonts (what draw_text renders) as a matrix font
     /// of BMP rows (see `NATIVE_FONT_LAST_ROW` for the declared range).
