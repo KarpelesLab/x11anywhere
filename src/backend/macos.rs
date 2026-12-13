@@ -1876,18 +1876,55 @@ impl Backend for MacOSBackend {
         self.clip_get_text()
     }
 
+    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        self.measure_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
+    }
+
+    /// Font info for ListFontsWithInfo: only row 0 (Latin-1) is
+    /// measured, which keeps listing many fonts fast; the bounds may thus
+    /// miss characters of other rows
+    fn query_font_info(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        self.measure_font(font_name, 0)
+    }
+
+    fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
+        if self.handle.is_null() {
+            return Err("Backend not initialized".into());
+        }
+        let raw = unsafe { macos_backend_list_fonts(self.handle) };
+        if raw.is_null() {
+            return Err("CoreText font enumeration failed".into());
+        }
+        let text = unsafe { CStr::from_ptr(raw) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe { macos_backend_free_string(raw) };
+
+        let fonts: Vec<BackendFontInfo> = text.lines().filter_map(parse_font_line).collect();
+        log::debug!("macOS backend: enumerated {} fonts", fonts.len());
+        Ok(fonts)
+    }
+}
+
+impl MacOSBackend {
     /// Per-character metrics of the Core Text font `font_name` maps to
     /// and of its fallback fonts (what draw_text renders) as a matrix font
     /// of BMP rows (see `NATIVE_FONT_LAST_ROW` for the declared range).
     /// Characters no font of the cascade has are nonexistent.
-    fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+    /// Measuring stops after row `last_row`.
+    fn measure_font(
+        &mut self,
+        font_name: &str,
+        last_row: u8,
+    ) -> BackendResult<Option<FontMetrics>> {
         use crate::backend::fontmetrics::{native_unicode_font, NATIVE_FONT_CHARS};
         let Some(info) = self.query_font_metrics(font_name)? else {
             return Ok(None);
         };
         let req = parse_font_name(font_name);
         let family = font_family_cstring(&req);
-        let mut raw = vec![0i32; NATIVE_FONT_CHARS * 5];
+        let count = NATIVE_FONT_CHARS.min((last_row as usize + 1) * 256);
+        let mut raw = vec![0i32; count * 5];
         // One call: Core Text maps and measures glyphs in batches
         let result = unsafe {
             macos_backend_font_char_metrics(
@@ -1898,7 +1935,7 @@ impl Backend for MacOSBackend {
                 req.italic as i32,
                 req.pixel_size as i32,
                 0,
-                NATIVE_FONT_CHARS as i32,
+                count as i32,
                 raw.as_mut_ptr(),
             )
         };
@@ -1950,26 +1987,6 @@ impl Backend for MacOSBackend {
         )))
     }
 
-    fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {
-        if self.handle.is_null() {
-            return Err("Backend not initialized".into());
-        }
-        let raw = unsafe { macos_backend_list_fonts(self.handle) };
-        if raw.is_null() {
-            return Err("CoreText font enumeration failed".into());
-        }
-        let text = unsafe { CStr::from_ptr(raw) }
-            .to_string_lossy()
-            .into_owned();
-        unsafe { macos_backend_free_string(raw) };
-
-        let fonts: Vec<BackendFontInfo> = text.lines().filter_map(parse_font_line).collect();
-        log::debug!("macOS backend: enumerated {} fonts", fonts.len());
-        Ok(fonts)
-    }
-}
-
-impl MacOSBackend {
     /// Draw text with ImageText (`image`) or PolyText semantics
     fn draw_text_with(
         &mut self,

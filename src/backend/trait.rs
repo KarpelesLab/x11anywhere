@@ -1362,6 +1362,15 @@ pub trait Backend: Send {
         Ok(Some(metrics))
     }
 
+    /// Font info of `font_name` for ListFontsWithInfo (bounds, ranges,
+    /// properties; the per-character metrics are not sent), for listing
+    /// many fonts. Backends whose [`Backend::query_font`] is expensive may
+    /// answer from fewer characters (bounds then approximate). The
+    /// default is `query_font`.
+    fn query_font_info(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        self.query_font(font_name)
+    }
+
     /// Called when a client opens font `font_id` (its X11 XID) by `name`.
     /// [`BackendGC::font`] holds these ids, so backends that render text
     /// with real fonts can open a native counterpart here.

@@ -1228,6 +1228,76 @@ impl WindowsBackend {
         rows
     }
 
+    /// Per-character metrics of the GDI font `font_name` maps to (what
+    /// draw_text renders) as a matrix font of BMP rows (see
+    /// `NATIVE_FONT_LAST_ROW` for the declared range). Only rows the font
+    /// has glyphs in are measured; the others are nonexistent.
+    /// Measuring stops after row `last_row`.
+    fn measure_font(
+        &mut self,
+        font_name: &str,
+        last_row: u8,
+    ) -> BackendResult<Option<FontMetrics>> {
+        use crate::backend::fontmetrics::{native_unicode_font, NATIVE_FONT_LAST_ROW};
+        let last_row = last_row.min(NATIVE_FONT_LAST_ROW) as u32;
+        let req = parse_font_name(font_name);
+        unsafe {
+            let font = Self::create_font(&req);
+            if font == 0 {
+                return Ok(None);
+            }
+            let screen = GetDC(0);
+            if screen == 0 {
+                DeleteObject(font);
+                return Ok(None);
+            }
+            let face = Self::realized_face(screen, font);
+            let old = SelectObject(screen, font);
+            let mut tm: TEXTMETRICW = mem::zeroed();
+            let ok = GetTextMetricsW(screen, &mut tm) != 0;
+            let mut infos = Vec::new();
+            if ok {
+                let covered = Self::covered_rows(screen);
+                for row in 0..=last_row {
+                    // Row 0 always: control characters and the space
+                    if row == 0 || covered[row as usize] {
+                        infos.extend(Self::char_metrics(screen, &tm, row << 8, (row << 8) | 0xff));
+                    } else {
+                        infos.resize(infos.len() + 256, CharInfo::default());
+                    }
+                }
+            }
+            SelectObject(screen, old);
+            ReleaseDC(0, screen);
+            DeleteObject(font);
+            if !ok {
+                return Ok(None);
+            }
+            let (ascent, descent) = (tm.tmAscent as i16, tm.tmDescent as i16);
+            let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
+            let props = crate::backend::fontmetrics::FontDescription {
+                foundry: "microsoft",
+                family: &face,
+                weight: if req.is_bold() { "bold" } else { "medium" },
+                slant: if req.italic { "i" } else { "r" },
+                pixel_size: req.pixel_size as u32,
+                resolution: 96,
+                spacing: if monospace { 'm' } else { 'p' },
+                average_width: tm.tmAveCharWidth.max(1) as u32,
+                registry: "iso10646",
+                encoding: "1",
+            }
+            .properties(ascent, descent);
+            Ok(Some(native_unicode_font(
+                infos,
+                tm.tmDefaultChar,
+                ascent,
+                descent,
+                props,
+            )))
+        }
+    }
+
     /// Installed faces tried for a generic family, best first
     fn generic_faces(generic: GenericFamily) -> &'static [&'static str] {
         match generic {
@@ -3495,68 +3565,15 @@ impl Backend for WindowsBackend {
         clipboard::get_clipboard_text().map_err(|e| e.into())
     }
 
-    /// Per-character metrics of the GDI font `font_name` maps to (what
-    /// draw_text renders) as a matrix font of BMP rows (see
-    /// `NATIVE_FONT_LAST_ROW` for the declared range). Only rows the font
-    /// has glyphs in are measured; the others are nonexistent.
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        use crate::backend::fontmetrics::{native_unicode_font, NATIVE_FONT_LAST_ROW};
-        let req = parse_font_name(font_name);
-        unsafe {
-            let font = Self::create_font(&req);
-            if font == 0 {
-                return Ok(None);
-            }
-            let screen = GetDC(0);
-            if screen == 0 {
-                DeleteObject(font);
-                return Ok(None);
-            }
-            let face = Self::realized_face(screen, font);
-            let old = SelectObject(screen, font);
-            let mut tm: TEXTMETRICW = mem::zeroed();
-            let ok = GetTextMetricsW(screen, &mut tm) != 0;
-            let mut infos = Vec::new();
-            if ok {
-                let covered = Self::covered_rows(screen);
-                for row in 0..=NATIVE_FONT_LAST_ROW as u32 {
-                    // Row 0 always: control characters and the space
-                    if row == 0 || covered[row as usize] {
-                        infos.extend(Self::char_metrics(screen, &tm, row << 8, (row << 8) | 0xff));
-                    } else {
-                        infos.resize(infos.len() + 256, CharInfo::default());
-                    }
-                }
-            }
-            SelectObject(screen, old);
-            ReleaseDC(0, screen);
-            DeleteObject(font);
-            if !ok {
-                return Ok(None);
-            }
-            let (ascent, descent) = (tm.tmAscent as i16, tm.tmDescent as i16);
-            let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
-            let props = crate::backend::fontmetrics::FontDescription {
-                foundry: "microsoft",
-                family: &face,
-                weight: if req.is_bold() { "bold" } else { "medium" },
-                slant: if req.italic { "i" } else { "r" },
-                pixel_size: req.pixel_size as u32,
-                resolution: 96,
-                spacing: if monospace { 'm' } else { 'p' },
-                average_width: tm.tmAveCharWidth.max(1) as u32,
-                registry: "iso10646",
-                encoding: "1",
-            }
-            .properties(ascent, descent);
-            Ok(Some(native_unicode_font(
-                infos,
-                tm.tmDefaultChar,
-                ascent,
-                descent,
-                props,
-            )))
-        }
+        self.measure_font(font_name, crate::backend::fontmetrics::NATIVE_FONT_LAST_ROW)
+    }
+
+    /// Font info for ListFontsWithInfo: only row 0 (Latin-1) is
+    /// measured, which keeps listing many fonts fast; the bounds may thus
+    /// miss characters of other rows
+    fn query_font_info(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
+        self.measure_font(font_name, 0)
     }
 
     fn list_system_fonts(&mut self) -> BackendResult<Vec<BackendFontInfo>> {

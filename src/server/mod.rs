@@ -1997,8 +1997,14 @@ impl Server {
         names
             .into_iter()
             .map(|name| {
+                // Font info only: not cached, as it may lack characters
                 let metrics = self
-                    .load_font_metrics(&name)
+                    .fonts
+                    .cached(&name)
+                    .or_else(|| match self.backend.query_font_info(&name) {
+                        Ok(Some(m)) => Some(std::sync::Arc::new(m)),
+                        _ => None,
+                    })
                     .unwrap_or_else(|| self.default_font_metrics());
                 (name, metrics)
             })
