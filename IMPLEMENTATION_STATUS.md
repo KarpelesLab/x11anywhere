@@ -470,6 +470,8 @@ through XTEST with `xdotool` on `:72`):
 | zenity 4 (`--info`, `--entry`) | GTK 4 / libadwaita | ✅ Renders, typing and clicks work, exit status/output correct. Needs `GSK_RENDERER=cairo`: without GLX, GTK 4 tries Vulkan and the NVIDIA Vulkan driver crashes (same segfault on Xvfb started with `-extension GLX`) |
 | gedit 49 | GTK 3 | ✅ Renders (client-side decorations), typing, popover menu, unsaved-changes dialog, quit |
 | mousepad | GTK 3 | ✅ Renders, typing, menus, unsaved-changes dialog, quit (`dbus-run-session`: it waits ~25 s for an unavailable portal service, unrelated to X) |
+| xfce4-terminal | GTK 3 / VTE | ✅ Renders, shell output, typing through XTEST, exits with the shell |
+| xcalc, xclock, xlogo, xeyes | Xaw / Xt | ✅ Render; xeyes follows the pointer |
 | xedit, xmessage | Xaw | ✅ Render (fonts, borders), typing, buttons; Xaw command buttons are not rounded (SHAPE is not applied to backend windows) |
 | xev | Xlib | ✅ Key/button/motion/crossing/expose/property events from upstream input and XTEST |
 | xprop, xwininfo | Xlib | ✅ With `-security permissive` (the default window isolation hides other clients' windows, by design) |
