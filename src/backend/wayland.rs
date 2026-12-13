@@ -761,8 +761,7 @@ impl WlState {
             stride,
             area,
             &saved,
-            (ax, ay),
-            (cw, ch),
+            (ax, ay, cw, ch),
             &win.shapes,
             border,
         );
@@ -1068,7 +1067,7 @@ impl WlState {
         let Some(shell) = win.shell.as_ref() else {
             return;
         };
-        let rects = |r: &Option<Vec<(i32, i32, i32, i32)>>| {
+        let rects = |r: &Option<super::softraster::ShapeRects>| {
             r.as_ref().map(|r| {
                 r.iter()
                     .map(|&(x, y, w, h)| super::region::Rect::new(x, y, w, h))

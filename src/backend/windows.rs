@@ -102,6 +102,42 @@ unsafe fn copy_bitmap(src: HBITMAP) -> HBITMAP {
     copy
 }
 
+/// SHAPE input regions, (hwnd, rectangles in client coordinates):
+/// `wnd_proc` answers WM_NCHITTEST with HTTRANSPARENT outside them (the
+/// bounding shape is the window region, which Windows hit-tests itself)
+static INPUT_SHAPES: std::sync::Mutex<Vec<(HWND, super::softraster::ShapeRects)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether a client-area point of a window is outside its input shape
+fn outside_input_shape(hwnd: HWND, x: i32, y: i32) -> bool {
+    INPUT_SHAPES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.0 == hwnd)
+        .is_some_and(|e| !super::softraster::region_contains(Some(&e.1), x, y))
+}
+
+/// Set (or remove, with None) the input shape `wnd_proc` uses for a window
+fn set_input_shape_entry(hwnd: HWND, rects: Option<super::softraster::ShapeRects>) {
+    let mut shapes = INPUT_SHAPES.lock().unwrap();
+    shapes.retain(|e| e.0 != hwnd);
+    if let Some(rects) = rects {
+        shapes.push((hwnd, rects));
+    }
+}
+
+/// GDI region (union of rectangles, offset by (dx, dy)); the caller owns it
+unsafe fn rects_to_region(rects: &[(i32, i32, i32, i32)], dx: i32, dy: i32) -> HRGN {
+    let region = CreateRectRgn(0, 0, 0, 0);
+    for &(x, y, w, h) in rects {
+        let r = CreateRectRgn(x + dx, y + dy, x + dx + w, y + dy + h);
+        CombineRgn(region, region, r, RGN_OR);
+        DeleteObject(r);
+    }
+    region
+}
+
 /// Pointer hidden (XFIXES HideCursor): `wnd_proc` sets a null cursor
 static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -492,6 +528,8 @@ struct WindowData {
     border_pixel: u32,
     /// Copy of the border pixmap tiling the border (0 = pixel border)
     border_tile: HBITMAP,
+    /// SHAPE regions (bounding and clip become the window region)
+    shapes: super::softraster::WindowShapes,
 }
 
 /// Text drawn with one font (font fallback)
@@ -611,6 +649,55 @@ impl WindowsBackend {
         self
     }
 
+    /// Apply a window's bounding and clip shapes as its window region:
+    /// bounding ∩ (clip ∪ X11 border) for child windows (the border is
+    /// their non-client area), bounding ∩ clip below the native title bar
+    /// for top-level windows (the title bar stays usable)
+    unsafe fn apply_window_region(&self, window: BackendWindow) -> BackendResult<()> {
+        let data = self.get_window_data(window)?;
+        let hwnd = data.hwnd;
+        let shapes = &data.shapes;
+        if !shapes.masks_drawing() {
+            SetWindowRgn(hwnd, 0, 1);
+            return Ok(());
+        }
+        // Interior (client) origin within the window rectangle
+        let mut wr: RECT = mem::zeroed();
+        GetWindowRect(hwnd, &mut wr);
+        let mut origin = POINT { x: 0, y: 0 };
+        ClientToScreen(hwnd, &mut origin);
+        let (dx, dy) = (origin.x - wr.left, origin.y - wr.top);
+        const ALL: (i32, i32, i32, i32) = (-0x4000, -0x4000, 0x8000, 0x8000);
+        let region = rects_to_region(shapes.bounding.as_deref().unwrap_or(&[ALL]), dx, dy);
+        if let Some(clip) = shapes.clip.as_deref() {
+            let visible = rects_to_region(clip, dx, dy);
+            if data.parent.is_some() {
+                // The border (window minus interior) is not clipped
+                let bw = data.border_width as i32;
+                let outer = CreateRectRgn(0, 0, wr.right - wr.left, wr.bottom - wr.top);
+                let inner = CreateRectRgn(bw, bw, bw + data.width as i32, bw + data.height as i32);
+                CombineRgn(outer, outer, inner, RGN_DIFF);
+                CombineRgn(visible, visible, outer, RGN_OR);
+                DeleteObject(outer);
+                DeleteObject(inner);
+            }
+            CombineRgn(region, region, visible, RGN_AND);
+            DeleteObject(visible);
+        }
+        if data.parent.is_none() && dy > 0 {
+            // Keep the native frame's title bar
+            let caption = CreateRectRgn(0, 0, 0x8000, dy);
+            CombineRgn(region, region, caption, RGN_OR);
+            DeleteObject(caption);
+        }
+        // The system owns the region from now on
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+            return Err("SetWindowRgn failed".into());
+        }
+        Ok(())
+    }
+
     /// Window procedure for handling messages
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
@@ -692,6 +779,21 @@ impl WindowsBackend {
                 }
                 None => DefWindowProcW(hwnd, msg, wparam, lparam),
             },
+            // SHAPE input region: let the pointer through outside it
+            WM_NCHITTEST => {
+                let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
+                if hit == HTCLIENT as LRESULT {
+                    let mut pt = POINT {
+                        x: (lparam & 0xffff) as i16 as i32,
+                        y: ((lparam >> 16) & 0xffff) as i16 as i32,
+                    };
+                    ScreenToClient(hwnd, &mut pt);
+                    if outside_input_shape(hwnd, pt.x, pt.y) {
+                        return HTTRANSPARENT as LRESULT;
+                    }
+                }
+                hit
+            }
             WM_SETCURSOR
                 if CURSOR_HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
                     && (lparam & 0xffff) as u32 == HTCLIENT =>
@@ -2215,6 +2317,7 @@ impl Backend for WindowsBackend {
                     border_width: params.border_width,
                     border_pixel,
                     border_tile: 0,
+                    shapes: Default::default(),
                 },
             );
 
@@ -2233,6 +2336,7 @@ impl Backend for WindowsBackend {
                 SetWindowLongPtrW(data.hwnd, GWLP_USERDATA, 0);
                 set_border_entry(data.hwnd, None);
                 set_border_tile_entry(data.hwnd, 0);
+                set_input_shape_entry(data.hwnd, None);
                 if data.border_tile != 0 {
                     DeleteObject(data.border_tile);
                 }
@@ -2325,6 +2429,14 @@ impl Backend for WindowsBackend {
                     data.y = y;
                 }
                 data.border_width = bw as u16;
+            }
+            // The region of a clip-shaped child depends on its size
+            if self
+                .windows
+                .get(&window.0)
+                .is_some_and(|d| d.shapes.clip.is_some())
+            {
+                self.apply_window_region(window)?;
             }
 
             Ok(())
@@ -3497,6 +3609,24 @@ impl Backend for WindowsBackend {
                 data.y = y;
             }
             Ok(())
+        }
+    }
+
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let data = self.windows.get_mut(&window.0).ok_or("Window not found")?;
+        data.shapes.set(kind, rects);
+        let hwnd = data.hwnd;
+        match kind {
+            ShapeKind::Input => {
+                set_input_shape_entry(hwnd, data.shapes.input.clone());
+                Ok(())
+            }
+            _ => unsafe { self.apply_window_region(window) },
         }
     }
 

@@ -626,13 +626,16 @@ fn draw_frame_with(
     }
 }
 
+/// Rectangles (x, y, width, height) of a SHAPE region
+pub type ShapeRects = Vec<(i32, i32, i32, i32)>;
+
 /// SHAPE extension regions of a window, as rectangles (x, y, width,
 /// height) relative to the window's interior origin. None = not shaped.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WindowShapes {
-    pub bounding: Option<Vec<(i32, i32, i32, i32)>>,
-    pub clip: Option<Vec<(i32, i32, i32, i32)>>,
-    pub input: Option<Vec<(i32, i32, i32, i32)>>,
+    pub bounding: Option<ShapeRects>,
+    pub clip: Option<ShapeRects>,
+    pub input: Option<ShapeRects>,
 }
 
 impl WindowShapes {
@@ -708,19 +711,19 @@ pub fn row_coverage(rects: Option<&[(i32, i32, i32, i32)]>, y: i32, x0: i32, x1:
 /// drawn over `saved` (the previous contents of `area` = (x0, y0, x1, y1)).
 /// Outside the bounding region the previous pixels come back; inside it
 /// but outside the clip region the interior shows the border (`border`
-/// gives the border pixel at an `out` position). `origin` is the window's
-/// interior origin in `out` and `size` its interior size.
+/// gives the border pixel at an `out` position). `interior` is the
+/// window's interior (x, y, width, height) in `out`.
 pub fn mask_composited_child(
     out: &mut [u32],
     stride: i32,
     area: (i32, i32, i32, i32),
     saved: &[u32],
-    origin: (i32, i32),
-    size: (i32, i32),
+    interior: (i32, i32, i32, i32),
     shapes: &WindowShapes,
     border: impl Fn(i32, i32) -> u32,
 ) {
     let (x0, y0, x1, y1) = area;
+    let (origin, size) = ((interior.0, interior.1), (interior.2, interior.3));
     let aw = (x1 - x0).max(0) as usize;
     for y in y0..y1 {
         let ly = y - origin.1;
@@ -1685,8 +1688,7 @@ mod tests {
             5,
             (0, 0, 5, 5),
             &saved,
-            (2, 2),
-            (2, 2),
+            (2, 2, 2, 2),
             &sh,
             |_, _| 9,
         );
