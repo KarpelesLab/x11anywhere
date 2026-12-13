@@ -259,6 +259,7 @@ pub(crate) fn after_device_event(server: &mut Server, ev: &DeviceInput, origin: 
 /// XFIXES pointer barriers constrain its position. Returns the window to
 /// look for the pointer window from.
 pub(crate) fn constrain_pointer(server: &mut Server, base: Window, ev: &mut DeviceInput) -> Window {
+    let base = composite::input_base(server, base);
     xfixes::constrain_pointer(server, base, &mut ev.root_x, &mut ev.root_y)
 }
 
@@ -376,7 +377,7 @@ pub fn observe_core_request(
                 xfixes::window_cursor_set(server, window, cursor);
             }
             if let Some(values) = data.get(mask_off + 4..) {
-                composite::window_attributes(server, window, mask, values);
+                composite::window_attributes(server, window, opcode == 1, mask, values);
             }
         }
         // Map/Unmap/Configure, pointer grabs, cursors: the cursor shown at

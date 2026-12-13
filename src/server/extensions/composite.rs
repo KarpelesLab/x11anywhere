@@ -669,6 +669,18 @@ fn update_native(server: &mut Server, window: u32) {
     }
 }
 
+/// Window from which pointer input reported on native window `base` is
+/// hit-tested: input on the overlay window goes through it to the
+/// (natively hidden) redirected windows below when its input shape lets
+/// it, so it is hit-tested from the root
+pub(crate) fn input_base(server: &Server, base: Window) -> Window {
+    if server.ext.composite.overlay == Some(base.id().get()) {
+        server.root_window()
+    } else {
+        base
+    }
+}
+
 /// MapWindow: whether the native window must stay hidden (the caller then
 /// does not map it natively)
 pub fn map_hidden(server: &mut Server, window: Window) -> bool {
@@ -947,10 +959,16 @@ fn composite_back(server: &mut Server, window: u32) {
     }
 }
 
-/// CreateWindow / ChangeWindowAttributes: track the background attribute
-/// and repaint a changed border inside a redirected hierarchy. `values`
-/// is the value list of `mask`.
-pub fn window_attributes(server: &mut Server, window: u32, mask: u32, values: &[u8]) {
+/// CreateWindow (`created`) / ChangeWindowAttributes: track the
+/// background attribute and repaint a changed border inside a redirected
+/// hierarchy. `values` is the value list of `mask`.
+pub fn window_attributes(
+    server: &mut Server,
+    window: u32,
+    created: bool,
+    mask: u32,
+    values: &[u8],
+) {
     let value = |bit: u32| -> Option<u32> {
         if mask & (1 << bit) == 0 {
             return None;
@@ -962,6 +980,11 @@ pub fn window_attributes(server: &mut Server, window: u32, mask: u32, values: &[
         return;
     }
     let st = &mut server.ext.composite;
+    if created {
+        // State left by a destroyed window with the same id
+        st.backgrounds.remove(&window);
+        st.hidden.remove(&window);
+    }
     if let Some(p) = value(1) {
         st.backgrounds.insert(window, Background::Pixel(p));
     } else if let Some(p) = value(0) {
@@ -1062,6 +1085,8 @@ fn get_overlay(server: &mut Server, client: u32) -> u32 {
         return o;
     }
     let id = server.allocate_id();
+    // Set first: the overlay is never redirected, even while it is mapped
+    server.ext.composite.overlay = Some(id);
     let root = server.root_window();
     let si = server.get_screen_info();
     let attrs = crate::server::dispatch::WindowAttributes {
@@ -1086,7 +1111,6 @@ fn get_overlay(server: &mut Server, client: u32) -> u32 {
     if let Err(e) = created {
         log::warn!("COMPOSITE: failed to create the overlay window: {}", e);
     }
-    server.ext.composite.overlay = Some(id);
     server.ext.composite.overlay_clients.insert(client);
     id
 }
@@ -1241,7 +1265,7 @@ mod tests {
             &attrs,
         )
         .unwrap();
-        window_attributes(s, id, 2, &(0x10_0000 + id).to_le_bytes());
+        window_attributes(s, id, true, 2, &(0x10_0000 + id).to_le_bytes());
         s.set_client_event_mask(Window::new(id), 1, event_mask::EXPOSURE);
         s.map_window(Window::new(id), 1).unwrap();
         s.take_client_events(1);
@@ -1306,90 +1330,99 @@ mod tests {
     #[test]
     fn manual_redirect_renders_off_screen() {
         let (mut s, mapped) = server();
-        window(&mut s, 0x200, ROOT, 10, 10, 6, 4, 1);
-        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
+        window(&mut s, 0x4200, ROOT, 10, 10, 6, 4, 1);
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x4200)));
         redirect(&mut s, 2, ROOT, MANUAL);
         // The native window is hidden, the backing pixmap holds the
         // background and border; the client is asked to redraw
-        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x200)));
-        assert!(has_backing(&s, Window::new(0x200)));
-        assert!(exposed(&mut s, 0x200));
-        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x10_0200);
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x4200)));
+        assert!(has_backing(&s, Window::new(0x4200)));
+        assert!(exposed(&mut s, 0x4200));
+        assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x10_4200);
         // Drawing lands in the pixmap, not in the native window
-        fill(&mut s, 0x200, 0x12_3456, (1, 1, 2, 1));
-        assert_eq!(pixel(&mut s, win(0x200), 2, 1), 0x12_3456);
-        assert_eq!(native_pixel(&mut s, 0x200, 2, 1), 0);
+        fill(&mut s, 0x4200, 0x12_3456, (1, 1, 2, 1));
+        assert_eq!(pixel(&mut s, win(0x4200), 2, 1), 0x12_3456);
+        assert_eq!(native_pixel(&mut s, 0x4200, 2, 1), 0);
         // NameWindowPixmap: the backing pixmap itself, border included
-        let mut d = 0x200u32.to_le_bytes().to_vec();
+        let mut d = 0x4200u32.to_le_bytes().to_vec();
         d.extend(0x40_0001u32.to_le_bytes());
         assert!(request(&mut s, 6, &d).is_empty());
         let p = Drawable::Pixmap(Pixmap::new(0x40_0001));
         assert_eq!(s.drawable_geometry(p), Some((8, 6, 24)));
         assert_eq!(pixel(&mut s, p, 0, 0), 0xff_0000);
-        assert_eq!(pixel(&mut s, p, 1, 1), 0x10_0200);
+        assert_eq!(pixel(&mut s, p, 1, 1), 0x10_4200);
         assert_eq!(pixel(&mut s, p, 3, 2), 0x12_3456);
-        fill(&mut s, 0x200, 0x65_4321, (0, 0, 1, 1));
+        fill(&mut s, 0x4200, 0x65_4321, (0, 0, 1, 1));
         assert_eq!(pixel(&mut s, p, 1, 1), 0x65_4321);
         // A new window under the redirected root stays hidden when mapped
-        window(&mut s, 0x300, ROOT, 0, 0, 2, 2, 0);
-        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x300)));
-        assert!(has_backing(&s, Window::new(0x300)));
+        window(&mut s, 0x4300, ROOT, 0, 0, 2, 2, 0);
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x4300)));
+        assert!(has_backing(&s, Window::new(0x4300)));
         // Freeing the name while the window is redirected keeps the pixmap
         s.free_pixmap(0x40_0001).unwrap();
-        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x65_4321);
+        assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x65_4321);
+        // The overlay window is never redirected; pointer input on it is
+        // hit-tested from the root
+        let o = request(&mut s, 7, &ROOT.to_le_bytes());
+        let overlay = r32(&o, 8);
+        assert!(mapped.lock().unwrap().contains(&native(&s, overlay)));
+        assert!(!has_backing(&s, Window::new(overlay)));
+        assert_eq!(input_base(&s, Window::new(overlay)), s.root_window());
+        assert_eq!(input_base(&s, Window::new(0x4200)), Window::new(0x4200));
     }
 
     #[test]
     fn automatic_redirect_copies_back_and_clips_children() {
         let (mut s, mapped) = server();
-        window(&mut s, 0x200, ROOT, 10, 10, 6, 4, 0);
-        window(&mut s, 0x201, 0x200, 2, 1, 2, 2, 1);
-        redirect(&mut s, 1, 0x200, AUTOMATIC);
+        window(&mut s, 0x4200, ROOT, 10, 10, 6, 4, 0);
+        window(&mut s, 0x4201, 0x4200, 2, 1, 2, 2, 1);
+        redirect(&mut s, 1, 0x4200, AUTOMATIC);
         // The window stays shown natively, its child is drawn off-screen
-        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
-        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x4200)));
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x4201)));
         // Drawing into the parent (ClipByChildren) skips the child
-        fill(&mut s, 0x200, 0x11_1111, (0, 0, 6, 4));
-        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x11_1111);
-        assert_eq!(pixel(&mut s, win(0x200), 2, 1), 0xff_0000); // child border
-        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0201); // child bg
-        fill(&mut s, 0x201, 0x22_2222, (0, 0, 9, 9));
-        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x22_2222);
-        assert_eq!(pixel(&mut s, win(0x201), 0, 0), 0x22_2222);
-        assert_eq!(pixel(&mut s, win(0x200), 1, 3), 0x11_1111);
+        fill(&mut s, 0x4200, 0x11_1111, (0, 0, 6, 4));
+        assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x11_1111);
+        assert_eq!(pixel(&mut s, win(0x4200), 2, 1), 0xff_0000); // child border
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x10_4201); // child bg
+        fill(&mut s, 0x4201, 0x22_2222, (0, 0, 9, 9));
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x22_2222);
+        assert_eq!(pixel(&mut s, win(0x4201), 0, 0), 0x22_2222);
+        assert_eq!(pixel(&mut s, win(0x4200), 1, 3), 0x11_1111);
         // Copied into the native window after the request batch
-        assert_eq!(native_pixel(&mut s, 0x200, 0, 0), 0);
+        assert_eq!(native_pixel(&mut s, 0x4200, 0, 0), 0);
         flush(&mut s);
-        assert_eq!(native_pixel(&mut s, 0x200, 0, 0), 0x11_1111);
-        assert_eq!(native_pixel(&mut s, 0x200, 3, 2), 0x22_2222);
+        assert_eq!(native_pixel(&mut s, 0x4200, 0, 0), 0x11_1111);
+        assert_eq!(native_pixel(&mut s, 0x4200, 3, 2), 0x22_2222);
         // Unmapping the child exposes the parent's background
-        s.unmap_window(Window::new(0x201)).unwrap();
-        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0200);
+        s.unmap_window(Window::new(0x4201)).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x10_4200);
     }
 
     #[test]
     fn unredirect_restores_native_rendering() {
         let (mut s, mapped) = server();
-        window(&mut s, 0x200, ROOT, 10, 10, 4, 4, 0);
-        window(&mut s, 0x201, 0x200, 0, 0, 2, 2, 0);
+        window(&mut s, 0x4200, ROOT, 10, 10, 4, 4, 0);
+        window(&mut s, 0x4201, 0x4200, 0, 0, 2, 2, 0);
         redirect(&mut s, 2, ROOT, MANUAL);
-        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        assert!(!mapped.lock().unwrap().contains(&native(&s, 0x4201)));
         s.take_client_events(1);
         redirect(&mut s, 4, ROOT, MANUAL);
-        assert!(!has_backing(&s, Window::new(0x200)));
-        assert!(mapped.lock().unwrap().contains(&native(&s, 0x200)));
-        assert!(mapped.lock().unwrap().contains(&native(&s, 0x201)));
+        assert!(!has_backing(&s, Window::new(0x4200)));
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x4200)));
+        assert!(mapped.lock().unwrap().contains(&native(&s, 0x4201)));
         let ev = s.take_client_events(1);
-        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x200));
-        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x201));
+        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4200));
+        assert!(ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4201));
         // Drawing goes to the native window again
         let px = 0x33_3333u32.to_le_bytes();
         let gc = GContext::new(0x50_0001);
-        s.create_gc(gc, win(0x200), &[]).unwrap();
-        s.put_image(win(0x200), gc, 1, 1, 3, 3, 24, 2, &px).unwrap();
-        assert_eq!(native_pixel(&mut s, 0x200, 3, 3), 0x33_3333);
+        s.create_gc(gc, win(0x4200), &[]).unwrap();
+        s.put_image(win(0x4200), gc, 1, 1, 3, 3, 24, 2, &px)
+            .unwrap();
+        assert_eq!(native_pixel(&mut s, 0x4200, 3, 3), 0x33_3333);
         // NameWindowPixmap of an unredirected window: BadMatch
-        let mut d = 0x200u32.to_le_bytes().to_vec();
+        let mut d = 0x4200u32.to_le_bytes().to_vec();
         d.extend(0x40_0002u32.to_le_bytes());
         assert_eq!(request(&mut s, 6, &d)[1], err::BAD_MATCH);
     }
@@ -1397,13 +1430,13 @@ mod tests {
     #[test]
     fn resize_keeps_contents_by_bit_gravity() {
         let (mut s, _) = server();
-        window(&mut s, 0x200, ROOT, 10, 10, 4, 3, 0);
-        redirect(&mut s, 1, 0x200, MANUAL);
-        fill(&mut s, 0x200, 0x44_4444, (0, 0, 1, 1));
-        fill(&mut s, 0x200, 0x55_5555, (3, 2, 1, 1));
+        window(&mut s, 0x4200, ROOT, 10, 10, 4, 3, 0);
+        redirect(&mut s, 1, 0x4200, MANUAL);
+        fill(&mut s, 0x4200, 0x44_4444, (0, 0, 1, 1));
+        fill(&mut s, 0x4200, 0x55_5555, (3, 2, 1, 1));
         // NorthWest gravity
         s.window_info
-            .get_mut(&Window::new(0x200))
+            .get_mut(&Window::new(0x4200))
             .unwrap()
             .bit_gravity = 1;
         let grow = WindowChanges {
@@ -1411,14 +1444,14 @@ mod tests {
             height: Some(5),
             ..Default::default()
         };
-        s.configure_window(Window::new(0x200), &grow, 1).unwrap();
-        assert_eq!(s.ext.composite.backings[&0x200].width, 6);
-        assert_eq!(pixel(&mut s, win(0x200), 0, 0), 0x44_4444);
-        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x55_5555);
-        assert_eq!(pixel(&mut s, win(0x200), 5, 4), 0x10_0200);
+        s.configure_window(Window::new(0x4200), &grow, 1).unwrap();
+        assert_eq!(s.ext.composite.backings[&0x4200].width, 6);
+        assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x44_4444);
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4200), 5, 4), 0x10_4200);
         // SouthEast gravity: the contents follow the bottom-right corner
         s.window_info
-            .get_mut(&Window::new(0x200))
+            .get_mut(&Window::new(0x4200))
             .unwrap()
             .bit_gravity = 9;
         let shrink = WindowChanges {
@@ -1426,9 +1459,9 @@ mod tests {
             height: Some(3),
             ..Default::default()
         };
-        s.configure_window(Window::new(0x200), &shrink, 1).unwrap();
-        assert_eq!(pixel(&mut s, win(0x200), 1, 0), 0x55_5555);
-        assert_eq!(pixel(&mut s, win(0x200), 3, 2), 0x10_0200);
+        s.configure_window(Window::new(0x4200), &shrink, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4200), 1, 0), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x10_4200);
     }
 
     const ROOT: u32 = crate::server::dispatch::ROOT_WINDOW_ID;

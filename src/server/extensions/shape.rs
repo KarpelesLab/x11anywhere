@@ -78,6 +78,12 @@ fn push_to_backend(server: &mut Server, window: u32, kind: u8) {
     let Some(&native) = server.windows.get(&Window::new(window)) else {
         return;
     };
+    // The COMPOSITE overlay keeps receiving native input (compositing
+    // managers give it an empty input shape): the server routes it to the
+    // redirected windows below, honouring the input shape
+    if kind == KIND_INPUT && server.ext.composite.overlay() == Some(window) {
+        return;
+    }
     let rects: Option<Vec<Rectangle>> = server.ext.shape.explicit(window, kind).map(|r| {
         r.rects()
             .iter()
