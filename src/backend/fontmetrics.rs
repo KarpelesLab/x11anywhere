@@ -344,6 +344,68 @@ impl FontMetrics {
     }
 }
 
+/// Last row (byte1) of the character range declared by fonts measured
+/// from native Unicode fonts (Windows GDI, macOS Core Text): such fonts
+/// are matrix fonts with rows `0..=last` and columns `0x00..=0xFF`, the
+/// codes of a row being U+row00..U+rowFF.
+///
+/// Why bounded, and why here: X clients read the whole CHARINFO table of
+/// the declared range from QueryFont (12 bytes per character; the
+/// protocol has no sparse form), so declaring the whole BMP (rows
+/// 0x00-0xFF) would make every QueryFont reply 786 KB and make every
+/// OpenFont measure 65536 glyphs. Rows 0x00-0x33 (U+0000..U+33FF) hold
+/// every alphabetic script, punctuation, currency, letterlike symbols,
+/// arrows, maths, technical symbols, box drawing, block elements,
+/// geometric shapes, dingbats, braille, CJK punctuation, kana, bopomofo,
+/// Hangul compatibility jamo and enclosed CJK: 13312 characters, at most
+/// 160 KB of CHARINFOs. Above lie CJK ideographs, Yi, Hangul syllables,
+/// surrogates, private use and compatibility forms; the backends still
+/// draw them (text is handed over as a string), but X clients measure them
+/// with the default character.
+///
+/// The declared range is honest: it ends at the last row in which the
+/// font has a glyph (Latin-only fonts keep small replies), and characters
+/// the font lacks are all-zero CHARINFOs (nonexistent).
+pub const NATIVE_FONT_LAST_ROW: u8 = 0x33;
+
+/// Number of characters of rows `0..=NATIVE_FONT_LAST_ROW`
+pub const NATIVE_FONT_CHARS: usize = (NATIVE_FONT_LAST_ROW as usize + 1) * 256;
+
+/// Metrics of a native Unicode font from the per-character metrics of
+/// U+0000 onwards (`infos`, whole rows of 256, at most
+/// [`NATIVE_FONT_CHARS`]; missing characters all-zero): a matrix font of
+/// rows `0..=last`, `last` being the last row with an existing character
+/// (row 0 at least). `default_char` is used if the font has it, else the
+/// space, else none (0).
+pub fn native_unicode_font(
+    mut infos: Vec<CharInfo>,
+    default_char: u16,
+    font_ascent: i16,
+    font_descent: i16,
+    properties: Vec<FontProp>,
+) -> FontMetrics {
+    infos.truncate(NATIVE_FONT_CHARS);
+    let last_row = infos
+        .iter()
+        .rposition(|c| c.exists())
+        .map_or(0, |i| i / 256);
+    infos.resize((last_row + 1) * 256, CharInfo::default());
+    let exists = |code: u16| infos.get(code as usize).is_some_and(|c| c.exists());
+    let default_char = [default_char, u16::from(b' ')]
+        .into_iter()
+        .find(|&c| exists(c))
+        .unwrap_or(0);
+    FontMetrics::from_char_infos(
+        (0, last_row as u8),
+        (0, 255),
+        default_char,
+        font_ascent,
+        font_descent,
+        properties,
+        infos,
+    )
+}
+
 /// Description of a natively rendered font, from which the standard XLFD
 /// font properties are generated
 #[derive(Debug, Clone)]
@@ -565,5 +627,42 @@ mod tests {
         assert_eq!(m.card_property("PIXEL_SIZE"), Some(13));
         assert_eq!(m.card_property("FONT_DESCENT"), Some(3));
         assert!(is_atom_property("FONT") && !is_atom_property("PIXEL_SIZE"));
+    }
+
+    #[test]
+    fn native_unicode_font_declares_rows_up_to_the_last_glyph() {
+        let glyph = CharInfo::new(0, 6, 7, 9, 2);
+        let mut infos = vec![CharInfo::default(); NATIVE_FONT_CHARS + 512];
+        for c in [0x20usize, 0x41, 0x3a9, 0x2500] {
+            infos[c] = glyph;
+        }
+        // Beyond the declared rows: ignored
+        infos[NATIVE_FONT_CHARS + 3] = glyph;
+        let m = native_unicode_font(infos, 0xfffd, 9, 2, Vec::new());
+        assert_eq!((m.min_byte1, m.max_byte1), (0, 0x25));
+        assert_eq!((m.min_char_or_byte2, m.max_char_or_byte2), (0, 255));
+        assert_eq!(m.char_infos.len(), 0x26 * 256);
+        assert_eq!(m.range_len(), m.char_infos.len());
+        // No U+FFFD: the space is the default character
+        assert_eq!(m.default_char, 0x20);
+        assert_eq!(m.char_info(0x2500), Some(glyph));
+        assert_eq!(m.char_info(0x3a9), Some(glyph));
+        // Missing (in range or not) -> default character
+        assert_eq!(m.text_width(&[0x2501, 0x4e00, 0x41]), 21);
+        assert!(!m.all_chars_exist);
+
+        // Latin-only font: row 0 only; nothing at all: row 0, no default
+        let mut latin = vec![CharInfo::default(); 512];
+        latin[0x41] = glyph;
+        let m = native_unicode_font(latin, 0x41, 9, 2, Vec::new());
+        assert_eq!(
+            (m.max_byte1, m.default_char, m.char_infos.len()),
+            (0, 0x41, 256)
+        );
+        let m = native_unicode_font(Vec::new(), 0x20, 9, 2, Vec::new());
+        assert_eq!(
+            (m.max_byte1, m.default_char, m.char_infos.len()),
+            (0, 0, 256)
+        );
     }
 }

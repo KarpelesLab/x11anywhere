@@ -1112,12 +1112,12 @@ impl WindowsBackend {
         (src, coverage)
     }
 
-    /// X11 per-character metrics of `font` for U+0000..=`last` (selected
-    /// into `hdc`): advance from the ABC widths (what TextOutW advances
-    /// by), ink box from the glyph metrics; glyphs the font lacks are
-    /// all-zero (nonexistent)
-    unsafe fn char_metrics(hdc: HDC, tm: &TEXTMETRICW, last: u32) -> Vec<CharInfo> {
-        let n = last as usize + 1;
+    /// X11 per-character metrics of the font selected into `hdc` for
+    /// U+`first`..=U+`last` (BMP, no surrogates): advance from the ABC
+    /// widths (what TextOutW advances by), ink box from the glyph metrics;
+    /// glyphs the font lacks are all-zero (nonexistent)
+    unsafe fn char_metrics(hdc: HDC, tm: &TEXTMETRICW, first: u32, last: u32) -> Vec<CharInfo> {
+        let n = (last - first) as usize + 1;
         let mut abc = vec![
             ABC {
                 abcA: 0,
@@ -1126,12 +1126,12 @@ impl WindowsBackend {
             };
             n
         ];
-        let have_abc = GetCharABCWidthsW(hdc, 0, last, abc.as_mut_ptr()) != 0;
+        let have_abc = GetCharABCWidthsW(hdc, first, last, abc.as_mut_ptr()) != 0;
         let mut widths = vec![tm.tmAveCharWidth; n];
         if !have_abc {
-            GetCharWidth32W(hdc, 0, last, widths.as_mut_ptr());
+            GetCharWidth32W(hdc, first, last, widths.as_mut_ptr());
         }
-        let chars: Vec<u16> = (0..n as u32).map(|c| c as u16).collect();
+        let chars: Vec<u16> = (first..=last).map(|c| c as u16).collect();
         let mut glyphs = vec![0u16; n];
         let have_glyphs = GetGlyphIndicesW(
             hdc,
@@ -1159,13 +1159,14 @@ impl WindowsBackend {
                 } else {
                     widths[c]
                 };
-                if char::from_u32(c as u32).is_none_or(|ch| ch.is_whitespace() || ch.is_control()) {
+                let code = first + c as u32;
+                if char::from_u32(code).is_none_or(|ch| ch.is_whitespace() || ch.is_control()) {
                     return CharInfo::new(0, 0, clamp(width), 0, 0);
                 }
                 let mut gm: GLYPHMETRICS = mem::zeroed();
                 let r = GetGlyphOutlineW(
                     hdc,
-                    c as u32,
+                    code,
                     GGO_METRICS,
                     &mut gm,
                     0,
@@ -1192,6 +1193,39 @@ impl WindowsBackend {
                 )
             })
             .collect()
+    }
+
+    /// Rows (byte1) of the BMP in which the font selected into `hdc` has
+    /// glyphs, from its Unicode ranges (cheap: no per-glyph calls). If GDI
+    /// cannot tell, rows 0x00-0x04 (Latin, Greek, Cyrillic) are assumed.
+    unsafe fn covered_rows(hdc: HDC) -> [bool; 256] {
+        let mut rows = [false; 256];
+        let size = GetFontUnicodeRanges(hdc, ptr::null_mut()) as usize;
+        if size >= mem::size_of::<GLYPHSET>() {
+            // u32 storage keeps the GLYPHSET header aligned
+            let mut buf = vec![0u32; size.div_ceil(4)];
+            let set = buf.as_mut_ptr() as *mut GLYPHSET;
+            if GetFontUnicodeRanges(hdc, set) != 0 {
+                let count = (*set).cRanges as usize;
+                let ranges = ptr::addr_of!((*set).ranges) as *const WCRANGE;
+                let available =
+                    (size - mem::offset_of!(GLYPHSET, ranges)) / mem::size_of::<WCRANGE>();
+                for i in 0..count.min(available) {
+                    let r = *ranges.add(i);
+                    if r.cGlyphs == 0 {
+                        continue;
+                    }
+                    let low = r.wcLow as u32;
+                    let high = (low + r.cGlyphs as u32 - 1).min(0xffff);
+                    for row in (low >> 8)..=(high >> 8) {
+                        rows[row as usize] = true;
+                    }
+                }
+                return rows;
+            }
+        }
+        rows[..=4].fill(true);
+        rows
     }
 
     /// Installed faces tried for a generic family, best first
@@ -3462,10 +3496,11 @@ impl Backend for WindowsBackend {
     }
 
     /// Per-character metrics of the GDI font `font_name` maps to (what
-    /// draw_text renders), for U+0000..U+04FF (Latin, Greek, Cyrillic) as
-    /// a matrix font: rows 0..=4, columns 0..=255
+    /// draw_text renders) as a matrix font of BMP rows (see
+    /// `NATIVE_FONT_LAST_ROW` for the declared range). Only rows the font
+    /// has glyphs in are measured; the others are nonexistent.
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        const LAST: u32 = 0x04ff;
+        use crate::backend::fontmetrics::{native_unicode_font, NATIVE_FONT_LAST_ROW};
         let req = parse_font_name(font_name);
         unsafe {
             let font = Self::create_font(&req);
@@ -3481,11 +3516,18 @@ impl Backend for WindowsBackend {
             let old = SelectObject(screen, font);
             let mut tm: TEXTMETRICW = mem::zeroed();
             let ok = GetTextMetricsW(screen, &mut tm) != 0;
-            let infos = if ok {
-                Self::char_metrics(screen, &tm, LAST)
-            } else {
-                Vec::new()
-            };
+            let mut infos = Vec::new();
+            if ok {
+                let covered = Self::covered_rows(screen);
+                for row in 0..=NATIVE_FONT_LAST_ROW as u32 {
+                    // Row 0 always: control characters and the space
+                    if row == 0 || covered[row as usize] {
+                        infos.extend(Self::char_metrics(screen, &tm, row << 8, (row << 8) | 0xff));
+                    } else {
+                        infos.resize(infos.len() + 256, CharInfo::default());
+                    }
+                }
+            }
             SelectObject(screen, old);
             ReleaseDC(0, screen);
             DeleteObject(font);
@@ -3494,15 +3536,6 @@ impl Backend for WindowsBackend {
             }
             let (ascent, descent) = (tm.tmAscent as i16, tm.tmDescent as i16);
             let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
-            let default_char = if (tm.tmDefaultChar as u32) <= LAST
-                && infos
-                    .get(tm.tmDefaultChar as usize)
-                    .is_some_and(|c| c.exists())
-            {
-                tm.tmDefaultChar
-            } else {
-                u16::from(b' ')
-            };
             let props = crate::backend::fontmetrics::FontDescription {
                 foundry: "microsoft",
                 family: &face,
@@ -3516,14 +3549,12 @@ impl Backend for WindowsBackend {
                 encoding: "1",
             }
             .properties(ascent, descent);
-            Ok(Some(FontMetrics::from_char_infos(
-                (0, (LAST >> 8) as u8),
-                (0, 255),
-                default_char,
+            Ok(Some(native_unicode_font(
+                infos,
+                tm.tmDefaultChar,
                 ascent,
                 descent,
                 props,
-                infos,
             )))
         }
     }

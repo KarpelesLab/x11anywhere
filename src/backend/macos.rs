@@ -218,7 +218,9 @@ extern "C" {
     fn macos_backend_close_font(handle: BackendHandle, font_id: u32) -> i32;
     // Per-character metrics (5 ints each: lsb, rsb, advance, ascent,
     // descent) of `count` characters from U+`first` of the font the same
-    // arguments as macos_backend_open_font would open
+    // arguments as macos_backend_open_font would open, characters it
+    // lacks measured in the fallback font draw_text uses for them;
+    // characters no font has are all-zero
     fn macos_backend_font_char_metrics(
         handle: BackendHandle,
         family: *const c_char,
@@ -1875,16 +1877,18 @@ impl Backend for MacOSBackend {
     }
 
     /// Per-character metrics of the Core Text font `font_name` maps to
-    /// (what draw_text renders), for U+0000..U+04FF (Latin, Greek,
-    /// Cyrillic) as a matrix font: rows 0..=4, columns 0..=255
+    /// and of its fallback fonts (what draw_text renders) as a matrix font
+    /// of BMP rows (see `NATIVE_FONT_LAST_ROW` for the declared range).
+    /// Characters no font of the cascade has are nonexistent.
     fn query_font(&mut self, font_name: &str) -> BackendResult<Option<FontMetrics>> {
-        const COUNT: usize = 0x500;
+        use crate::backend::fontmetrics::{native_unicode_font, NATIVE_FONT_CHARS};
         let Some(info) = self.query_font_metrics(font_name)? else {
             return Ok(None);
         };
         let req = parse_font_name(font_name);
         let family = font_family_cstring(&req);
-        let mut raw = vec![0i32; COUNT * 5];
+        let mut raw = vec![0i32; NATIVE_FONT_CHARS * 5];
+        // One call: Core Text maps and measures glyphs in batches
         let result = unsafe {
             macos_backend_font_char_metrics(
                 self.handle,
@@ -1894,7 +1898,7 @@ impl Backend for MacOSBackend {
                 req.italic as i32,
                 req.pixel_size as i32,
                 0,
-                COUNT as i32,
+                NATIVE_FONT_CHARS as i32,
                 raw.as_mut_ptr(),
             )
         };
@@ -1914,14 +1918,15 @@ impl Backend for MacOSBackend {
                 )
             })
             .collect();
-        let monospace = infos[0x20..0x7f]
+        let ascii = &infos[0x20..0x7f];
+        let monospace = ascii
             .iter()
             .all(|c| c.character_width == infos[0x20].character_width);
-        let average_width = (infos[0x20..0x7f]
+        let average_width = (ascii
             .iter()
             .map(|c| c.character_width.max(0) as u32)
             .sum::<u32>()
-            / 0x5f)
+            / ascii.len() as u32)
             .max(1);
         let props = crate::backend::fontmetrics::FontDescription {
             foundry: "apple",
@@ -1936,14 +1941,12 @@ impl Backend for MacOSBackend {
             encoding: "1",
         }
         .properties(info.ascent, info.descent);
-        Ok(Some(FontMetrics::from_char_infos(
-            (0, 4),
-            (0, 255),
+        Ok(Some(native_unicode_font(
+            infos,
             u16::from(b' '),
             info.ascent,
             info.descent,
             props,
-            infos,
         )))
     }
 
