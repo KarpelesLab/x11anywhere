@@ -64,6 +64,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     draw_segments(&mut stream, window_id, gc_id)?;
     draw_text_test(&mut stream, window_id, gc_id, font_id)?;
 
+    // Round-trip so the server has processed every drawing request before
+    // the screenshot (fixed sleeps alone race with slow servers)
+    sync_with_server(&mut stream)?;
+    println!("Server processed all requests");
+
     // Wait for rendering - give extra time for compositor to update
     // macOS and Windows need more time for async rendering/compositor updates
     #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -807,4 +812,30 @@ fn validate_rectangles(screenshot: &screenshot::Screenshot) -> bool {
 
 fn color_matches(actual: u8, expected: u8, tolerance: u8) -> bool {
     actual.abs_diff(expected) <= tolerance
+}
+
+/// Send GetInputFocus and wait for its reply, skipping events and reporting
+/// errors, so every earlier request has been processed by the server
+fn sync_with_server(stream: &mut TcpStream) -> Result<(), Box<dyn std::error::Error>> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+    stream.write_all(&[43, 0, 1, 0])?;
+    loop {
+        let mut packet = [0u8; 32];
+        stream.read_exact(&mut packet)?;
+        match packet[0] {
+            0 => println!(
+                "  X error {} (seq {}) while syncing",
+                packet[1],
+                u16::from_le_bytes([packet[2], packet[3]])
+            ),
+            1 => {
+                // Skip any additional reply data
+                let extra = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+                let mut rest = vec![0u8; extra as usize * 4];
+                stream.read_exact(&mut rest)?;
+                return Ok(());
+            }
+            _ => {} // event
+        }
+    }
 }
