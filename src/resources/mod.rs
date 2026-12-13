@@ -270,6 +270,25 @@ impl ResourceTracker {
         }
     }
 
+    /// Track a colormap creation for a client
+    pub fn track_colormap(&mut self, client_id: u32, colormap_id: u32) {
+        if let Some(colormaps) = self.colormaps.get_mut(&client_id) {
+            colormaps.insert(colormap_id);
+        }
+    }
+
+    /// Forget a freed colormap
+    pub fn untrack_colormap(&mut self, colormap_id: u32) {
+        for colormaps in self.colormaps.values_mut() {
+            colormaps.remove(&colormap_id);
+        }
+    }
+
+    /// Whether a colormap with this ID was created (and not freed)
+    pub fn has_colormap(&self, colormap_id: u32) -> bool {
+        self.colormaps.values().any(|c| c.contains(&colormap_id))
+    }
+
     /// Get resource counts for a client (for security limits)
     pub fn get_resource_counts(&self, client_id: u32) -> ResourceCounts {
         ResourceCounts {

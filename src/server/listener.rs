@@ -12,6 +12,8 @@ use super::dispatch::{error_code, PassiveGrab, WindowAttributes, WindowChanges};
 use super::Server;
 use crate::protocol::setup::{SetupRequest, SetupResponse};
 
+mod validate;
+
 /// Trait for streams that can set read timeouts
 trait TimeoutStream: Read + Write {
     fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()>;
@@ -352,6 +354,29 @@ fn handle_client<S: TimeoutStream>(
             continue;
         }
 
+        // Resource lookups and argument checks of core requests
+        if opcode < 128 {
+            let checked = validate::check_core_request(
+                &server.lock().unwrap(),
+                client_id,
+                opcode,
+                header[1],
+                &request_data,
+            );
+            if let Err(e) = checked {
+                if send_x_error(&mut stream, e.code, sequence_number, e.value, opcode).is_err() {
+                    break;
+                }
+                continue;
+            }
+            // Graphics on a window the backend has no surface for (the
+            // root window) have nothing to draw on: a no-op, not an error
+            if validate::draws_on_unbacked_window(&server.lock().unwrap(), opcode, &request_data) {
+                log::debug!("Opcode {} on a window without a surface ignored", opcode);
+                continue;
+            }
+        }
+
         // Handle X11 protocol requests - wrap in closure to handle errors gracefully
         let handle_result: Result<(), Box<dyn Error + Send + Sync>> = (|| {
             if opcode < 128 {
@@ -514,9 +539,17 @@ fn handle_client<S: TimeoutStream>(
                 62 => handle_copy_area(&mut stream, &header, &request_data, &server)?,
                 63 => handle_copy_plane(&mut stream, &header, &request_data, &server)?,
                 73 => handle_get_image(&mut stream, &header, &request_data, &server)?,
-                78 => handle_create_colormap(&mut stream, &header, &request_data, &server)?,
+                78 => {
+                    handle_create_colormap(&mut stream, &header, &request_data, &server, client_id)?
+                }
                 79 => handle_free_colormap(&mut stream, &header, &request_data, &server)?,
-                80 => handle_copy_colormap_and_free(&mut stream, &header, &request_data, &server)?,
+                80 => handle_copy_colormap_and_free(
+                    &mut stream,
+                    &header,
+                    &request_data,
+                    &server,
+                    client_id,
+                )?,
                 81 => handle_install_colormap(&mut stream, &header, &request_data, &server)?,
                 82 => handle_uninstall_colormap(&mut stream, &header, &request_data, &server)?,
                 83 => {
@@ -2498,76 +2531,63 @@ fn handle_get_geometry<S: Write>(
     data: &[u8],
     server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse GetGeometry request: drawable(4)
+    // GetGeometry: drawable(4)
     if data.len() < 4 {
         log::warn!("GetGeometry request too short");
         return Ok(());
     }
-
-    let drawable_id = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-
-    // Get the sequence number from header
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-
+    let drawable_id = rd_u32(data, 0);
+    let sequence = request_sequence(header);
     let server = server.lock().unwrap();
+    let root_depth = server.get_screen_info().root_depth;
 
-    // Get window dimensions from window_info, or pixmap dimensions from pixmap_info
+    // (x, y, width, height, border-width, depth); InputOnly windows have
+    // depth 0, pixmaps their own depth
     let window = crate::protocol::types::Window::new(drawable_id);
-    let (x, y, width, height) = if let Some(info) = server.get_window_info(window) {
-        // Return actual window geometry
-        log::info!(
-            "GetGeometry: drawable=0x{:x} -> found in window_info: {}x{} at ({},{})",
-            drawable_id,
+    let geometry = if let Some(info) = server.get_window_info(window) {
+        let depth = if info.class == crate::protocol::WindowClass::InputOnly {
+            0
+        } else {
+            root_depth
+        };
+        (
+            info.x,
+            info.y,
             info.width,
             info.height,
-            info.x,
-            info.y
-        );
-        (info.x, info.y, info.width, info.height)
-    } else if let Some(pixmap_info) = server.get_pixmap_info(drawable_id) {
-        // Pixmap - return its dimensions (position is always 0,0)
-        log::info!(
-            "GetGeometry: drawable=0x{:x} -> found in pixmap_info: {}x{}",
-            drawable_id,
-            pixmap_info.width,
-            pixmap_info.height
-        );
-        (0i16, 0i16, pixmap_info.width, pixmap_info.height)
-    } else if drawable_id == server.root_window().id().get() {
-        // Root window - return screen dimensions
-        let screen_info = server.get_screen_info();
-        log::info!(
-            "GetGeometry: drawable=0x{:x} -> root window: {}x{}",
-            drawable_id,
-            screen_info.width,
-            screen_info.height
-        );
-        (0i16, 0i16, screen_info.width, screen_info.height)
+            info.border_width,
+            depth,
+        )
+    } else if let Some(p) = server.get_pixmap_info(drawable_id) {
+        (0, 0, p.width, p.height, 0, p.depth)
     } else {
-        // Unknown drawable - this shouldn't happen
-        log::warn!(
-            "GetGeometry: drawable=0x{:x} -> NOT FOUND in window_info or pixmap_info",
-            drawable_id
-        );
-        // Return 1x1 as a safe fallback - client should handle this
-        (0i16, 0i16, 1u16, 1u16)
+        return send_x_error(stream, validate::BAD_DRAWABLE, sequence, drawable_id, 14);
     };
+    let (x, y, width, height, border_width, depth) = geometry;
+    log::debug!(
+        "GetGeometry: drawable=0x{:x} -> {}x{}+{}+{} border {} depth {}",
+        drawable_id,
+        width,
+        height,
+        x,
+        y,
+        border_width,
+        depth
+    );
 
     let encoder =
         crate::protocol::encoder::ProtocolEncoder::new(crate::protocol::ByteOrder::LSBFirst);
     let reply = encoder.encode_get_geometry_reply(
         sequence,
-        24, // depth (24-bit TrueColor)
+        depth,
         server.root_window(),
         x,
         y,
         width,
         height,
-        0, // border_width
+        border_width,
     );
-
     stream.write_all(&reply)?;
-
     Ok(())
 }
 
@@ -3862,7 +3882,8 @@ fn handle_create_colormap<S: Write>(
     _stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Parse CreateColormap request: alloc(1 in header), mid(4), window(4), visual(4)
     if data.len() < 12 {
@@ -3883,8 +3904,13 @@ fn handle_create_colormap<S: Write>(
         alloc
     );
 
-    // For TrueColor, colormap creation is essentially a no-op
-    // No reply for CreateColormap
+    // TrueColor colormaps have no cells to manage: only the ID is recorded
+    // (for BadColor checks and cleanup). No reply for CreateColormap.
+    server
+        .lock()
+        .unwrap()
+        .resource_tracker
+        .track_colormap(client_id, mid);
     Ok(())
 }
 
@@ -3892,7 +3918,7 @@ fn handle_free_colormap<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     // Parse FreeColormap request: cmap(4)
     if data.len() < 4 {
@@ -3903,8 +3929,12 @@ fn handle_free_colormap<S: Write>(
     let cmap = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     log::debug!("FreeColormap: cmap=0x{:x}", cmap);
 
-    // For TrueColor, this is a no-op
-    // No reply for FreeColormap
+    // The default colormap is never freed. No reply for FreeColormap.
+    server
+        .lock()
+        .unwrap()
+        .resource_tracker
+        .untrack_colormap(cmap);
     Ok(())
 }
 
@@ -4628,7 +4658,8 @@ fn handle_copy_colormap_and_free<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
+    client_id: u32,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     if data.len() < 8 {
         return Ok(());
@@ -4636,6 +4667,12 @@ fn handle_copy_colormap_and_free<S: Write>(
     let mid = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let src = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
     log::debug!("CopyColormapAndFree: mid=0x{:x}, src=0x{:x}", mid, src);
+    // A TrueColor colormap has no allocations to move: just a new ID
+    server
+        .lock()
+        .unwrap()
+        .resource_tracker
+        .track_colormap(client_id, mid);
     Ok(())
 }
 
@@ -5266,6 +5303,8 @@ mod core_request_tests {
         stream: UnixStream,
         resource_base: u32,
         root: u32,
+        /// Sequence number of the last request sent
+        seq: u16,
     }
 
     impl TestClient {
@@ -5293,10 +5332,12 @@ mod core_request_tests {
                 stream: ours,
                 resource_base,
                 root,
+                seq: 0,
             }
         }
 
         fn request(&mut self, opcode: u8, detail: u8, body: &[u8]) {
+            self.seq = self.seq.wrapping_add(1);
             let mut req = vec![opcode, detail, 0, 0];
             req.extend_from_slice(body);
             while req.len() % 4 != 0 {
@@ -5631,6 +5672,346 @@ mod core_request_tests {
         assert_eq!((error[0], error[1]), (0, 3));
         assert_eq!(rd_u32(&error, 4), 0x0123_4567);
         assert_eq!(error[10], 8);
+    }
+
+    /// Little-endian words, followed by `tail` bytes
+    fn words(w: &[u32], tail: &[u8]) -> Vec<u8> {
+        let mut v: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
+        v.extend_from_slice(tail);
+        v
+    }
+
+    impl TestClient {
+        /// Send a request followed by GetInputFocus; return the errors
+        /// produced by the request and whether it sent a reply
+        fn try_request(&mut self, opcode: u8, detail: u8, body: &[u8]) -> (Vec<[u8; 32]>, bool) {
+            self.request(opcode, detail, body);
+            let seq = self.seq;
+            self.request(43, 0, &[]);
+            let fence = self.seq;
+            let (mut errors, mut replied) = (Vec::new(), false);
+            loop {
+                let p = self.next();
+                let pseq = rd_u16(&p, 2);
+                match p[0] {
+                    0 if pseq == seq => errors.push(p),
+                    1 if pseq == fence => return (errors, replied),
+                    1 if pseq == seq => replied = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// (name, opcode, detail, body, expected error code, expected bad value)
+    type ErrorCase = (&'static str, u8, u8, Vec<u8>, u8, u32);
+
+    /// Every resource-taking core request, sent with an unknown or illegal
+    /// id, gets the right error code, bad value and opcodes back
+    #[test]
+    fn bogus_resource_ids_get_the_right_errors() {
+        let server = test_server();
+        server
+            .lock()
+            .unwrap()
+            .set_security_policy(crate::security::SecurityPolicy::permissive());
+        let root_visual = server.lock().unwrap().get_screen_info().root_visual.get();
+        let mut a = TestClient::connect(&server);
+        let base = a.resource_base;
+        let root = a.root;
+        let (win, pix, bitmap, gc) = (base | 1, base | 2, base | 3, base | 4);
+        // A valid window, depth-24 pixmap, bitmap and GC
+        a.create_window(win, 0);
+        a.request(53, 24, &words(&[pix, win, 16 | 16 << 16], &[]));
+        a.request(53, 1, &words(&[bitmap, win, 8 | 8 << 16], &[]));
+        a.request(55, 0, &words(&[gc, win, 0], &[]));
+        let events = a.sync();
+        assert!(
+            events.iter().all(|e| e[0] != 0),
+            "setup failed: {:?}",
+            events
+        );
+
+        const BOGUS: u32 = 0x0BAD_0001; // outside the client's range, unused
+        const ATOM: u32 = 0x7FFF_FF00; // not an atom
+        let fresh = base | 0x100; // legal unused id
+        let b = BOGUS;
+        let window = |id: u32, mask: u32, values: &[u32]| {
+            let mut w = vec![id, root, 0, 100 | 100 << 16, 1 << 16, 0, mask];
+            w.extend_from_slice(values);
+            words(&w, &[])
+        };
+        let event = {
+            let mut e = [0u8; 32];
+            e[0] = 33;
+            e
+        };
+        use super::validate::*;
+        use error_code::{BAD_VALUE, BAD_WINDOW};
+        #[rustfmt::skip]
+        let cases: Vec<ErrorCase> = vec![
+            ("CreateWindow wid out of range", 1, 0, window(b, 0, &[]), BAD_ID_CHOICE, b),
+            ("CreateWindow wid in use", 1, 0, window(pix, 0, &[]), BAD_ID_CHOICE, pix),
+            ("CreateWindow parent", 1, 0, words(&[fresh, b, 0, 100 | 100 << 16, 1 << 16, 0, 0], &[]), BAD_WINDOW, b),
+            ("CreateWindow cursor", 1, 0, window(fresh, 0x4000, &[b]), BAD_CURSOR, b),
+            ("CreateWindow colormap", 1, 0, window(fresh, 0x2000, &[b]), BAD_COLOR, b),
+            ("ChangeWindowAttributes window", 2, 0, words(&[b, 0], &[]), BAD_WINDOW, b),
+            ("ChangeWindowAttributes cursor", 2, 0, words(&[win, 0x4000, b], &[]), BAD_CURSOR, b),
+            ("GetWindowAttributes", 3, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("DestroyWindow", 4, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("DestroySubwindows", 5, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("ChangeSaveSet", 6, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("ReparentWindow window", 7, 0, words(&[b, root, 0], &[]), BAD_WINDOW, b),
+            ("ReparentWindow parent", 7, 0, words(&[win, b, 0], &[]), BAD_WINDOW, b),
+            ("MapWindow", 8, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("MapSubwindows", 9, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("UnmapWindow", 10, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("UnmapSubwindows", 11, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("ConfigureWindow window", 12, 0, words(&[b, 0], &[]), BAD_WINDOW, b),
+            ("ConfigureWindow sibling", 12, 0, words(&[win, 0x60, b, 0], &[]), BAD_WINDOW, b),
+            ("CirculateWindow", 13, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("GetGeometry", 14, 0, words(&[b], &[]), BAD_DRAWABLE, b),
+            ("QueryTree", 15, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("GetAtomName", 17, 0, words(&[ATOM], &[]), BAD_ATOM, ATOM),
+            ("ChangeProperty window", 18, 0, words(&[b, 1, 31, 8, 0], &[]), BAD_WINDOW, b),
+            ("ChangeProperty property", 18, 0, words(&[win, ATOM, 31, 8, 0], &[]), BAD_ATOM, ATOM),
+            ("ChangeProperty type", 18, 0, words(&[win, 1, ATOM, 8, 0], &[]), BAD_ATOM, ATOM),
+            ("DeleteProperty window", 19, 0, words(&[b, 1], &[]), BAD_WINDOW, b),
+            ("DeleteProperty property", 19, 0, words(&[win, ATOM], &[]), BAD_ATOM, ATOM),
+            ("GetProperty window", 20, 0, words(&[b, 1, 0, 0, 1], &[]), BAD_WINDOW, b),
+            ("GetProperty property", 20, 0, words(&[win, ATOM, 0, 0, 1], &[]), BAD_ATOM, ATOM),
+            ("GetProperty type", 20, 0, words(&[win, 1, ATOM, 0, 1], &[]), BAD_ATOM, ATOM),
+            ("ListProperties", 21, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("SetSelectionOwner owner", 22, 0, words(&[b, 1, 0], &[]), BAD_WINDOW, b),
+            ("SetSelectionOwner selection", 22, 0, words(&[win, ATOM, 0], &[]), BAD_ATOM, ATOM),
+            ("GetSelectionOwner", 23, 0, words(&[ATOM], &[]), BAD_ATOM, ATOM),
+            ("ConvertSelection requestor", 24, 0, words(&[b, 1, 31, 0, 0], &[]), BAD_WINDOW, b),
+            ("ConvertSelection selection", 24, 0, words(&[win, ATOM, 31, 0, 0], &[]), BAD_ATOM, ATOM),
+            ("ConvertSelection target", 24, 0, words(&[win, 1, ATOM, 0, 0], &[]), BAD_ATOM, ATOM),
+            ("SendEvent", 25, 0, words(&[b, 0], &event), BAD_WINDOW, b),
+            ("GrabPointer window", 26, 0, words(&[b, 1 << 16 | 1 << 24, 0, 0, 0], &[]), BAD_WINDOW, b),
+            ("GrabPointer confine-to", 26, 0, words(&[win, 1 << 16 | 1 << 24, b, 0, 0], &[]), BAD_WINDOW, b),
+            ("GrabPointer cursor", 26, 0, words(&[win, 1 << 16 | 1 << 24, 0, b, 0], &[]), BAD_CURSOR, b),
+            ("GrabButton window", 28, 0, words(&[b, 1 << 16 | 1 << 24, 0, 0, 1], &[]), BAD_WINDOW, b),
+            ("GrabButton cursor", 28, 0, words(&[win, 1 << 16 | 1 << 24, 0, b, 1], &[]), BAD_CURSOR, b),
+            ("UngrabButton", 29, 1, words(&[b, 0], &[]), BAD_WINDOW, b),
+            ("ChangeActivePointerGrab", 30, 0, words(&[b, 0, 0], &[]), BAD_CURSOR, b),
+            ("GrabKeyboard", 31, 0, words(&[b, 0, 1 | 1 << 8], &[]), BAD_WINDOW, b),
+            ("GrabKey", 33, 0, words(&[b, 1 << 24, 1], &[]), BAD_WINDOW, b),
+            ("UngrabKey", 34, 0, words(&[b, 0], &[]), BAD_WINDOW, b),
+            ("QueryPointer", 38, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("GetMotionEvents", 39, 0, words(&[b, 0, 0], &[]), BAD_WINDOW, b),
+            ("TranslateCoordinates src", 40, 0, words(&[b, root, 0], &[]), BAD_WINDOW, b),
+            ("TranslateCoordinates dst", 40, 0, words(&[root, b, 0], &[]), BAD_WINDOW, b),
+            ("WarpPointer src", 41, 0, words(&[b, 0, 0, 0, 0], &[]), BAD_WINDOW, b),
+            ("WarpPointer dst", 41, 0, words(&[0, b, 0, 0, 0], &[]), BAD_WINDOW, b),
+            ("SetInputFocus", 42, 0, words(&[b, 0], &[]), BAD_WINDOW, b),
+            ("OpenFont fid", 45, 0, words(&[b, 5], b"fixed"), BAD_ID_CHOICE, b),
+            ("CloseFont", 46, 0, words(&[b], &[]), BAD_FONT, b),
+            ("QueryFont", 47, 0, words(&[b], &[]), BAD_FONT, b),
+            ("QueryTextExtents", 48, 0, words(&[b], &[]), BAD_FONT, b),
+            ("CreatePixmap pid out of range", 53, 24, words(&[b, win, 1 | 1 << 16], &[]), BAD_ID_CHOICE, b),
+            ("CreatePixmap pid in use", 53, 24, words(&[gc, win, 1 | 1 << 16], &[]), BAD_ID_CHOICE, gc),
+            ("CreatePixmap drawable", 53, 24, words(&[fresh, b, 1 | 1 << 16], &[]), BAD_DRAWABLE, b),
+            ("FreePixmap", 54, 0, words(&[b], &[]), BAD_PIXMAP, b),
+            ("CreateGC cid", 55, 0, words(&[b, win, 0], &[]), BAD_ID_CHOICE, b),
+            ("CreateGC drawable", 55, 0, words(&[fresh, b, 0], &[]), BAD_DRAWABLE, b),
+            ("CreateGC tile", 55, 0, words(&[fresh, win, 1 << 10, b], &[]), BAD_PIXMAP, b),
+            ("CreateGC font", 55, 0, words(&[fresh, win, 1 << 14, b], &[]), BAD_FONT, b),
+            ("ChangeGC gc", 56, 0, words(&[b, 0], &[]), BAD_GC, b),
+            ("ChangeGC clip-mask", 56, 0, words(&[gc, 1 << 19, b], &[]), BAD_PIXMAP, b),
+            ("CopyGC src", 57, 0, words(&[b, gc, 0], &[]), BAD_GC, b),
+            ("CopyGC dst", 57, 0, words(&[gc, b, 0], &[]), BAD_GC, b),
+            ("SetDashes", 58, 0, words(&[b, 1 << 16], &[4]), BAD_GC, b),
+            ("SetClipRectangles", 59, 0, words(&[b, 0], &[]), BAD_GC, b),
+            ("FreeGC", 60, 0, words(&[b], &[]), BAD_GC, b),
+            ("ClearArea", 61, 0, words(&[b, 0, 0], &[]), BAD_WINDOW, b),
+            ("CopyArea src", 62, 0, words(&[b, win, gc, 0, 0, 1 | 1 << 16], &[]), BAD_DRAWABLE, b),
+            ("CopyArea dst", 62, 0, words(&[win, b, gc, 0, 0, 1 | 1 << 16], &[]), BAD_DRAWABLE, b),
+            ("CopyArea gc", 62, 0, words(&[win, pix, b, 0, 0, 1 | 1 << 16], &[]), BAD_GC, b),
+            ("CopyPlane src", 63, 0, words(&[b, win, gc, 0, 0, 1 | 1 << 16, 1], &[]), BAD_DRAWABLE, b),
+            ("CopyPlane gc", 63, 0, words(&[win, pix, b, 0, 0, 1 | 1 << 16, 1], &[]), BAD_GC, b),
+            ("PutImage drawable", 72, 2, words(&[b, gc, 1 | 1 << 16, 0, 24 << 8, 0], &[]), BAD_DRAWABLE, b),
+            ("PutImage gc", 72, 2, words(&[pix, b, 1 | 1 << 16, 0, 24 << 8, 0], &[]), BAD_GC, b),
+            ("GetImage", 73, 2, words(&[b, 0, 1 | 1 << 16, !0], &[]), BAD_DRAWABLE, b),
+            ("CreateColormap mid", 78, 0, words(&[b, win, root_visual], &[]), BAD_ID_CHOICE, b),
+            ("CreateColormap window", 78, 0, words(&[fresh, b, root_visual], &[]), BAD_WINDOW, b),
+            ("FreeColormap", 79, 0, words(&[b], &[]), BAD_COLOR, b),
+            ("CopyColormapAndFree mid", 80, 0, words(&[b, 0x20], &[]), BAD_ID_CHOICE, b),
+            ("CopyColormapAndFree src", 80, 0, words(&[fresh, b], &[]), BAD_COLOR, b),
+            ("InstallColormap", 81, 0, words(&[b], &[]), BAD_COLOR, b),
+            ("UninstallColormap", 82, 0, words(&[b], &[]), BAD_COLOR, b),
+            ("ListInstalledColormaps", 83, 0, words(&[b], &[]), BAD_WINDOW, b),
+            ("AllocColor", 84, 0, words(&[b, 0, 0], &[]), BAD_COLOR, b),
+            ("AllocNamedColor", 85, 0, words(&[b, 3], b"red"), BAD_COLOR, b),
+            ("AllocColorCells", 86, 0, words(&[b, 1], &[]), BAD_COLOR, b),
+            ("AllocColorPlanes", 87, 0, words(&[b, 1, 0], &[]), BAD_COLOR, b),
+            ("FreeColors", 88, 0, words(&[b, 0], &[]), BAD_COLOR, b),
+            ("StoreColors", 89, 0, words(&[b], &[]), BAD_COLOR, b),
+            ("StoreNamedColor", 90, 7, words(&[b, 0, 3], b"red"), BAD_COLOR, b),
+            ("QueryColors", 91, 0, words(&[b], &[]), BAD_COLOR, b),
+            ("LookupColor", 92, 0, words(&[b, 3], b"red"), BAD_COLOR, b),
+            ("CreateCursor cid", 93, 0, words(&[b, bitmap, 0, 0, 0, 0, 0], &[]), BAD_ID_CHOICE, b),
+            ("CreateCursor source", 93, 0, words(&[fresh, b, 0, 0, 0, 0, 0], &[]), BAD_PIXMAP, b),
+            ("CreateCursor mask", 93, 0, words(&[fresh, bitmap, b, 0, 0, 0, 0], &[]), BAD_PIXMAP, b),
+            ("CreateGlyphCursor cid", 94, 0, words(&[b, b, 0, 0, 0, 0, 0], &[]), BAD_ID_CHOICE, b),
+            ("CreateGlyphCursor font", 94, 0, words(&[fresh, b, 0, 0, 0, 0, 0], &[]), BAD_FONT, b),
+            ("FreeCursor", 95, 0, words(&[b], &[]), BAD_CURSOR, b),
+            ("RecolorCursor", 96, 0, words(&[b, 0, 0, 0], &[]), BAD_CURSOR, b),
+            ("QueryBestSize", 97, 0, words(&[b, 1 | 1 << 16], &[]), BAD_DRAWABLE, b),
+            ("KillClient", 113, 0, words(&[b], &[]), BAD_VALUE, b),
+            ("RotateProperties window", 114, 0, words(&[b, 1 | 1 << 16, 1], &[]), BAD_WINDOW, b),
+            ("RotateProperties atom", 114, 0, words(&[win, 1 | 1 << 16, ATOM], &[]), BAD_ATOM, ATOM),
+        ];
+        let mut cases = cases;
+        // Graphics requests: drawable, then GC
+        for (name, op) in [
+            ("PolyPoint", 64u8),
+            ("PolyLine", 65),
+            ("PolySegment", 66),
+            ("PolyRectangle", 67),
+            ("PolyArc", 68),
+            ("FillPoly", 69),
+            ("PolyFillRectangle", 70),
+            ("PolyFillArc", 71),
+            ("PolyText8", 74),
+            ("PolyText16", 75),
+            ("ImageText8", 76),
+            ("ImageText16", 77),
+        ] {
+            cases.push((name, op, 0, words(&[b, gc, 0], &[]), BAD_DRAWABLE, b));
+            cases.push((name, op, 0, words(&[win, b, 0], &[]), BAD_GC, b));
+        }
+
+        let mut failures = Vec::new();
+        for (name, opcode, detail, body, code, value) in &cases {
+            let (errors, replied) = a.try_request(*opcode, *detail, body);
+            let got: Vec<(u8, u32, u16, u8)> = errors
+                .iter()
+                .map(|e| (e[1], rd_u32(e, 4), rd_u16(e, 8), e[10]))
+                .collect();
+            if got != [(*code, *value, 0, *opcode)] || replied {
+                failures.push(format!(
+                    "{name} (opcode {opcode}): expected error {code} value 0x{value:x}, \
+                     got {got:x?} (reply: {replied})"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+        // The valid resources are still usable
+        assert!(a.try_request(14, 0, &words(&[pix], &[])).1);
+    }
+
+    /// Argument checks beyond resource lookups: depths, enumerations,
+    /// InputOnly windows, colormap lifetime, freed ids
+    #[test]
+    fn core_requests_check_their_arguments() {
+        let server = test_server();
+        let root_visual = server.lock().unwrap().get_screen_info().root_visual.get();
+        let mut a = TestClient::connect(&server);
+        let base = a.resource_base;
+        let root = a.root;
+        let (win, pix, bitmap, gc, input_only) = (base | 1, base | 2, base | 3, base | 4, base | 5);
+        a.create_window(win, 0);
+        a.request(53, 24, &words(&[pix, win, 16 | 16 << 16], &[]));
+        a.request(53, 1, &words(&[bitmap, win, 8 | 8 << 16], &[]));
+        a.request(55, 0, &words(&[gc, win, 0], &[]));
+        // InputOnly window (class 2, no border)
+        a.request(
+            1,
+            0,
+            &words(&[input_only, root, 0, 10 | 10 << 16, 2 << 16, 0, 0], &[]),
+        );
+        assert!(a.sync().iter().all(|e| e[0] != 0));
+
+        let err = |a: &mut TestClient, op: u8, detail: u8, body: Vec<u8>| {
+            let (errors, _) = a.try_request(op, detail, &body);
+            errors.first().map(|e| (e[1], rd_u32(e, 4)))
+        };
+        use super::validate::BAD_COLOR;
+        use error_code::{BAD_MATCH, BAD_VALUE};
+
+        // GetGeometry reports pixmap depths and InputOnly depth 0
+        for (id, depth) in [(pix, 24), (bitmap, 1), (input_only, 0)] {
+            a.request(14, 0, &words(&[id], &[]));
+            let reply = a.next();
+            assert_eq!((reply[0], reply[1]), (1, depth), "GetGeometry 0x{id:x}");
+        }
+        // Enumerations and sizes
+        assert_eq!(
+            err(&mut a, 55, 0, words(&[base | 9, win, 1, 16], &[])),
+            Some((BAD_VALUE, 16))
+        );
+        assert_eq!(
+            err(&mut a, 53, 24, words(&[base | 9, win, 0], &[])),
+            Some((BAD_VALUE, 0))
+        );
+        assert_eq!(
+            err(&mut a, 53, 7, words(&[base | 9, win, 1 | 1 << 16], &[])),
+            Some((BAD_VALUE, 7))
+        );
+        assert_eq!(err(&mut a, 13, 2, words(&[win], &[])), Some((BAD_VALUE, 2)));
+        // InputOnly windows cannot be drawn to or cleared
+        assert_eq!(
+            err(&mut a, 61, 0, words(&[input_only, 0, 0], &[])),
+            Some((BAD_MATCH, 0))
+        );
+        assert_eq!(
+            err(&mut a, 70, 0, words(&[input_only, gc], &[])),
+            Some((BAD_MATCH, 0))
+        );
+        // CopyArea between different depths
+        assert_eq!(
+            err(
+                &mut a,
+                62,
+                0,
+                words(&[pix, bitmap, gc, 0, 0, 1 | 1 << 16], &[])
+            ),
+            Some((BAD_MATCH, 0))
+        );
+        // CreateCursor needs a depth-1 source
+        assert_eq!(
+            err(&mut a, 93, 0, words(&[base | 9, pix, 0, 0, 0, 0, 0], &[])),
+            Some((BAD_MATCH, 0))
+        );
+        // GetImage outside the pixmap
+        assert_eq!(
+            err(&mut a, 73, 2, words(&[pix, 0, 17 | 1 << 16, !0], &[])),
+            Some((BAD_MATCH, 0))
+        );
+        // Colormaps exist from CreateColormap until FreeColormap
+        let cmap = base | 0x20;
+        assert_eq!(
+            err(&mut a, 78, 0, words(&[cmap, win, root_visual], &[])),
+            None
+        );
+        assert_eq!(err(&mut a, 84, 0, words(&[cmap, 0, 0], &[])), None);
+        assert_eq!(err(&mut a, 79, 0, words(&[cmap], &[])), None);
+        assert_eq!(
+            err(&mut a, 79, 0, words(&[cmap], &[])),
+            Some((BAD_COLOR, cmap))
+        );
+        // A freed id can be reused
+        assert_eq!(err(&mut a, 54, 0, words(&[pix], &[])), None);
+        assert_eq!(
+            err(&mut a, 53, 24, words(&[pix, win, 1 | 1 << 16], &[])),
+            None
+        );
+        // Drawing on the root window (no backend surface) is a no-op, not
+        // a reason to drop the client
+        let rect = words(&[root, gc, 0, 10 | 10 << 16], &[]);
+        assert_eq!(err(&mut a, 67, 0, rect), None);
+        // Correct requests still work
+        assert_eq!(
+            err(
+                &mut a,
+                62,
+                0,
+                words(&[win, pix, gc, 0, 0, 1 | 1 << 16], &[])
+            ),
+            None
+        );
     }
 }
 

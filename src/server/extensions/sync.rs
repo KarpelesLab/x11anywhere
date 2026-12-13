@@ -422,6 +422,13 @@ pub fn client_gone(server: &mut Server, client: u32) {
     }
 }
 
+impl Server {
+    /// Whether `id` names a SYNC counter, alarm or fence
+    pub(crate) fn sync_id_in_use(&self, id: u32) -> bool {
+        id != 0 && self.ext.sync.id_in_use(id)
+    }
+}
+
 fn owned<T>(map: &HashMap<u32, T>, client: u32, owner: impl Fn(&T) -> u32) -> Vec<u32> {
     map.iter()
         .filter(|(_, v)| owner(v) == client)
