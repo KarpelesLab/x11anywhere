@@ -63,6 +63,9 @@ pub struct X11Backend {
     // XFIXES major opcode upstream: None = not queried yet, Some(None) =
     // unavailable (an invisible cursor is used to hide the pointer instead)
     xfixes_opcode: Option<Option<u8>>,
+    // SHAPE major opcode upstream: None = not queried yet, Some(None) =
+    // unavailable (windows are left unshaped)
+    shape_opcode: Option<Option<u8>>,
     // Pointer hidden via set_cursor_visible(false)
     cursor_hidden: bool,
     // Upstream invisible cursor XID (fallback when XFIXES is unavailable)
@@ -188,6 +191,48 @@ fn xfixes_request(major: u8, minor: u8, arg: u32) -> Vec<u8> {
     } else {
         req.extend_from_slice(&2u16.to_le_bytes());
         req.extend_from_slice(&arg.to_le_bytes());
+    }
+    req
+}
+
+/// Build the upstream SHAPE requests that set the `kind` shape of a window:
+/// ShapeRectangles (op Set, then Union for rectangles beyond the first
+/// batch, keeping requests well below the maximum request length), or
+/// ShapeMask with pixmap None to remove the shape.
+fn shape_requests(major: u8, kind: ShapeKind, window: u32, rects: Option<&[Rectangle]>) -> Vec<u8> {
+    const BATCH: usize = 8000;
+    let kind = match kind {
+        ShapeKind::Bounding => 0u8,
+        ShapeKind::Clip => 1,
+        ShapeKind::Input => 2,
+    };
+    let mut req = Vec::new();
+    let Some(rects) = rects else {
+        // ShapeMask: op Set, kind, window, offset (0, 0), pixmap None
+        req.extend_from_slice(&[major, 2]);
+        req.extend_from_slice(&5u16.to_le_bytes());
+        req.extend_from_slice(&[0, kind, 0, 0]);
+        req.extend_from_slice(&window.to_le_bytes());
+        req.extend_from_slice(&[0u8; 8]);
+        return req;
+    };
+    let mut batches: Vec<&[Rectangle]> = rects.chunks(BATCH).collect();
+    if batches.is_empty() {
+        batches.push(&[]);
+    }
+    for (i, batch) in batches.into_iter().enumerate() {
+        // ShapeRectangles: op (Set, then Union), kind, ordering Unsorted
+        req.extend_from_slice(&[major, 1]);
+        req.extend_from_slice(&((4 + 2 * batch.len()) as u16).to_le_bytes());
+        req.extend_from_slice(&[(i > 0) as u8, kind, 0, 0]);
+        req.extend_from_slice(&window.to_le_bytes());
+        req.extend_from_slice(&[0u8; 4]);
+        for r in batch {
+            req.extend_from_slice(&r.x.to_le_bytes());
+            req.extend_from_slice(&r.y.to_le_bytes());
+            req.extend_from_slice(&r.width.to_le_bytes());
+            req.extend_from_slice(&r.height.to_le_bytes());
+        }
     }
     req
 }
@@ -335,6 +380,7 @@ impl X11Backend {
             pending_events: std::collections::VecDeque::new(),
             last_sequence: 0,
             xfixes_opcode: None,
+            shape_opcode: None,
             cursor_hidden: false,
             invisible_cursor: None,
             window_cursors: HashMap::new(),
@@ -2954,6 +3000,20 @@ impl Backend for X11Backend {
         self.flush()
     }
 
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        let Some(major) = self.shape()? else {
+            return Ok(());
+        };
+        self.send_request(&shape_requests(major, kind, server_wid, rects))?;
+        self.flush()
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         if self.connection.is_none() || self.cursor_hidden != visible {
             return Ok(());
@@ -3123,6 +3183,20 @@ impl X11Backend {
         }
         log::debug!("Upstream XFIXES opcode: {:?}", opcode);
         self.xfixes_opcode = Some(opcode);
+        Ok(opcode)
+    }
+
+    /// Major opcode of the upstream SHAPE extension, queried once
+    fn shape(&mut self) -> BackendResult<Option<u8>> {
+        if let Some(op) = self.shape_opcode {
+            return Ok(op);
+        }
+        let reply = self.send_request_with_reply(&query_extension_request("SHAPE"))?;
+        let opcode = (reply.len() >= 10 && reply[8] != 0).then_some(reply[9]);
+        if opcode.is_none() {
+            log::warn!("Upstream X server has no SHAPE extension: windows stay unshaped");
+        }
+        self.shape_opcode = Some(opcode);
         Ok(opcode)
     }
 
@@ -3954,6 +4028,30 @@ mod gc_tests {
         // an error of the awaited request is reported
         let mut conn = std::io::Cursor::new(packet(0, 6, 0));
         assert!(read_reply_header(&mut conn, 6, &mut pending).is_err());
+    }
+
+    #[test]
+    fn shape_request_layouts() {
+        let r = [Rectangle::new(-1, 2, 3, 4)];
+        let req = shape_requests(129, ShapeKind::Input, 0x400001, Some(&r));
+        assert_eq!(req.len(), 24);
+        assert_eq!(&req[..8], &[129, 1, 6, 0, 0, 2, 0, 0]);
+        assert_eq!(&req[8..12], &0x400001u32.to_le_bytes());
+        assert_eq!(&req[16..24], &[0xff, 0xff, 2, 0, 3, 0, 4, 0]);
+        assert_eq!(count_requests(&req), 1);
+        // Empty shape: one request without rectangles
+        let req = shape_requests(129, ShapeKind::Bounding, 1, Some(&[]));
+        assert_eq!(req.len(), 16);
+        // Unshape: ShapeMask with pixmap None
+        let req = shape_requests(129, ShapeKind::Clip, 1, None);
+        assert_eq!(&req[..8], &[129, 2, 5, 0, 0, 1, 0, 0]);
+        assert_eq!(req.len(), 20);
+        // Many rectangles: Set then Union batches
+        let many = vec![Rectangle::new(0, 0, 1, 1); 8001];
+        let req = shape_requests(129, ShapeKind::Bounding, 1, Some(&many));
+        assert_eq!(count_requests(&req), 2);
+        assert_eq!(req[4], 0);
+        assert_eq!(req[16 + 8000 * 8 + 4], 1);
     }
 
     #[test]

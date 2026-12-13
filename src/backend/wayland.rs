@@ -17,7 +17,8 @@
 //! so no system libwayland is needed at build or run time.
 
 use super::softraster::{
-    clip_copy, draw_frame, draw_frame_tiled, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke,
+    clip_copy, draw_frame, draw_frame_tiled, mask_composited_child, Canvas, Clip, Pen, RasterGc,
+    SpanBuf, Stroke, WindowShapes,
 };
 use super::*;
 use crate::protocol::*;
@@ -31,8 +32,8 @@ use std::time::{Duration, Instant};
 
 use wayland_client::globals::{registry_queue_init, GlobalListContents};
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_registry,
-    wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region,
+    wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_cursor::CursorTheme;
@@ -106,6 +107,7 @@ struct ShmBuffer {
     buffer: wl_buffer::WlBuffer,
     width: i32,
     height: i32,
+    format: wl_shm::Format,
     busy: StdArc<AtomicBool>,
 }
 
@@ -147,6 +149,9 @@ struct Win {
     cursor: BackendCursor,
     /// Override-redirect (menus, tooltips): mapped as an xdg_popup.
     override_redirect: bool,
+    /// SHAPE regions: masks the composited pixels (top-levels become
+    /// transparent outside them) and pointer hit-testing
+    shapes: WindowShapes,
     shell: Option<ShellSurface>,
 }
 
@@ -391,6 +396,7 @@ impl WlState {
                     && ly >= cy
                     && lx < cx + cw.canvas.width()
                     && ly < cy + cw.canvas.height()
+                    && cw.shapes.accepts_input(lx - cx, ly - cy)
                 {
                     cur = c;
                     lx -= cx;
@@ -680,8 +686,10 @@ impl WlState {
 
     // ---- Presentation ----
 
-    /// Composite a top-level window and its mapped children into XRGB pixels.
-    fn compose(&self, id: usize) -> Option<(i32, i32, Vec<u32>)> {
+    /// Composite a top-level window and its mapped children into XRGB pixels,
+    /// or premultiplied ARGB pixels (transparent outside the shape) when
+    /// the top-level has a bounding or clip shape (the bool is then true).
+    fn compose(&self, id: usize) -> Option<(i32, i32, Vec<u32>, bool)> {
         let win = self.windows.get(&id)?;
         let w = win.canvas.width();
         let h = win.canvas.height();
@@ -689,10 +697,78 @@ impl WlState {
         for &c in &win.children {
             self.compose_child(c, 0, 0, (0, 0, w, h), &mut out, w);
         }
-        Some((w, h, out))
+        let shaped = win.shapes.masks_drawing();
+        if shaped {
+            for y in 0..h {
+                let visible = win.shapes.visible_row(y, 0, w);
+                let row = &mut out[(y * w) as usize..((y + 1) * w) as usize];
+                for (p, v) in row.iter_mut().zip(visible) {
+                    *p = if v { *p | 0xff00_0000 } else { 0 };
+                }
+            }
+        }
+        Some((w, h, out, shaped))
     }
 
+    /// Composite a child window (and its children), masked by its shapes
     fn compose_child(
+        &self,
+        id: usize,
+        ox: i32,
+        oy: i32,
+        clip: (i32, i32, i32, i32),
+        out: &mut [u32],
+        stride: i32,
+    ) {
+        let Some(win) = self.windows.get(&id) else {
+            return;
+        };
+        if !win.mapped || win.input_only || !win.shapes.masks_drawing() {
+            return self.compose_child_unshaped(id, ox, oy, clip, out, stride);
+        }
+        let (ax, ay) = (ox + win.x + win.border_width, oy + win.y + win.border_width);
+        let (cw, ch, bw) = (win.canvas.width(), win.canvas.height(), win.border_width);
+        let rows = out.len() as i32 / stride.max(1);
+        let area = (
+            clip.0.max(ax - bw).max(0),
+            clip.1.max(ay - bw).max(0),
+            clip.2.min(ax + cw + bw).min(stride),
+            clip.3.min(ay + ch + bw).min(rows),
+        );
+        if area.0 >= area.2 || area.1 >= area.3 {
+            return;
+        }
+        let mut saved = Vec::with_capacity(((area.2 - area.0) * (area.3 - area.1)) as usize);
+        for y in area.1..area.3 {
+            let row = (y * stride) as usize;
+            saved.extend_from_slice(&out[row + area.0 as usize..row + area.2 as usize]);
+        }
+        self.compose_child_unshaped(id, ox, oy, clip, out, stride);
+        // The interior outside the clip shape shows the border
+        let border = |x: i32, y: i32| match &win.border_tile {
+            Some(t) => {
+                t.get_pixel(
+                    (x - ax).rem_euclid(t.width()),
+                    (y - ay).rem_euclid(t.height()),
+                )
+                .unwrap_or(0)
+                    & 0xff_ffff
+            }
+            None => win.border_pixel.unwrap_or(0) & 0xff_ffff,
+        };
+        mask_composited_child(
+            out,
+            stride,
+            area,
+            &saved,
+            (ax, ay),
+            (cw, ch),
+            &win.shapes,
+            border,
+        );
+    }
+
+    fn compose_child_unshaped(
         &self,
         id: usize,
         ox: i32,
@@ -790,14 +866,20 @@ impl WlState {
                 }
             }
         }
-        let Some((w, h, pixels)) = self.compose(id) else {
+        let Some((w, h, pixels, shaped)) = self.compose(id) else {
             return true;
+        };
+        let format = if shaped {
+            wl_shm::Format::Argb8888
+        } else {
+            wl_shm::Format::Xrgb8888
         };
         let compositor_version = self.compositor_version;
         let Some(tl) = self.windows.get_mut(&id).and_then(|w| w.shell.as_mut()) else {
             return true;
         };
-        tl.buffers.retain(|b| b.width == w && b.height == h);
+        tl.buffers
+            .retain(|b| b.width == w && b.height == h && b.format == format);
         let idx = match tl
             .buffers
             .iter()
@@ -805,7 +887,7 @@ impl WlState {
         {
             Some(i) => i,
             None if tl.buffers.len() < MAX_BUFFERS => {
-                match create_buffer(&shm, &qh, w, h, wl_shm::Format::Xrgb8888) {
+                match create_buffer(&shm, &qh, w, h, format) {
                     Ok(b) => {
                         tl.buffers.push(b);
                         tl.buffers.len() - 1
@@ -975,6 +1057,43 @@ impl WlState {
         if self.active_toplevel == Some(id) {
             self.active_toplevel = None;
         }
+    }
+
+    /// Set the input region of a top-level's surface from its bounding and
+    /// input shapes (None: the whole surface)
+    fn apply_input_region(&mut self, id: usize) {
+        let Some(win) = self.windows.get(&id) else {
+            return;
+        };
+        let Some(shell) = win.shell.as_ref() else {
+            return;
+        };
+        let rects = |r: &Option<Vec<(i32, i32, i32, i32)>>| {
+            r.as_ref().map(|r| {
+                r.iter()
+                    .map(|&(x, y, w, h)| super::region::Rect::new(x, y, w, h))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let region = match (rects(&win.shapes.bounding), rects(&win.shapes.input)) {
+            (None, None) => None,
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (Some(a), Some(b)) => Some(super::region::intersect_regions(&a, &b)),
+        };
+        match (region, self.compositor.as_ref(), self.qh.as_ref()) {
+            (None, _, _) => shell.surface.set_input_region(None),
+            (Some(rects), Some(compositor), Some(qh)) => {
+                let region = compositor.create_region(qh, ());
+                for r in rects {
+                    region.add(r.x, r.y, r.w, r.h);
+                }
+                shell.surface.set_input_region(Some(&region));
+                region.destroy();
+            }
+            _ => {}
+        }
+        // Applied with the next commit
+        self.dirty.insert(id);
     }
 
     /// Forget input state referring to windows in the subtree of `id`.
@@ -1259,6 +1378,7 @@ fn create_buffer(
         buffer,
         width,
         height,
+        format,
         busy,
     })
 }
@@ -1385,6 +1505,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WlState {
 }
 
 delegate_noop!(WlState: wl_compositor::WlCompositor);
+delegate_noop!(WlState: wl_region::WlRegion);
 delegate_noop!(WlState: wl_shm_pool::WlShmPool);
 delegate_noop!(WlState: ignore wl_shm::WlShm);
 
@@ -2027,6 +2148,7 @@ impl Backend for WaylandBackend {
                 title: String::new(),
                 cursor: BackendCursor::NONE,
                 override_redirect: params.override_redirect,
+                shapes: WindowShapes::default(),
                 shell: None,
             },
         );
@@ -2578,6 +2700,24 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let id = window.0;
+        let win = self.state.windows.get_mut(&id).ok_or("Window not found")?;
+        win.shapes.set(kind, rects);
+        let toplevel = win.parent.is_none();
+        if toplevel && kind != ShapeKind::Clip {
+            self.state.apply_input_region(id);
+        }
+        self.state.mark_dirty(id);
+        self.state.update_pointer_window();
+        Ok(())
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         if self.state.cursor_hidden != visible {
             return Ok(());
@@ -2797,10 +2937,10 @@ mod tests {
     fn compose_children_into_toplevel() {
         let (mut b, top, child) = backend_with_windows();
         // Unmapped child is not composited
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[25 * 100 + 15], 0xffffff);
         b.state.windows.get_mut(&child.0).unwrap().mapped = true;
-        let (w, h, px) = b.state.compose(top.0).unwrap();
+        let (w, h, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!((w, h), (100, 100));
         // Child content starts at (x + border, y + border)
         assert_eq!(px[21 * 100 + 11], 0xff0000);
@@ -2810,6 +2950,54 @@ mod tests {
         assert_eq!(px[51 * 100 + 41], 0x000000);
         assert_eq!(px[19 * 100 + 9], 0xffffff);
         assert_eq!(px[52 * 100 + 42], 0xffffff);
+    }
+
+    #[test]
+    fn shapes_mask_composition_and_hit_testing() {
+        let (mut b, top, child) = backend_with_windows();
+        b.state.windows.get_mut(&child.0).unwrap().mapped = true;
+        // Child interior at (11, 21), 30x30: bounding = its left half
+        // (border included), clip = the top 10 rows of that
+        let bounding = [Rectangle::new(-1, -1, 16, 32)];
+        b.set_window_shape(child, ShapeKind::Bounding, Some(&bounding))
+            .unwrap();
+        b.set_window_shape(
+            child,
+            ShapeKind::Clip,
+            Some(&[Rectangle::new(0, 0, 15, 10)]),
+        )
+        .unwrap();
+        let (_, _, px, shaped) = b.state.compose(top.0).unwrap();
+        assert!(!shaped);
+        assert_eq!(px[25 * 100 + 15], 0xff0000); // interior inside both
+        assert_eq!(px[25 * 100 + 30], 0xffffff); // outside bounding: parent
+        assert_eq!(px[20 * 100 + 30], 0xffffff); // border outside bounding
+        assert_eq!(px[20 * 100 + 15], 0x000000); // border inside bounding
+        assert_eq!(px[40 * 100 + 15], 0x000000); // outside clip: border
+                                                 // Input: the child only takes the pointer inside its shapes
+        assert_eq!(b.state.hit_test(top.0, 15, 25), child.0);
+        assert_eq!(b.state.hit_test(top.0, 30, 25), top.0);
+        b.set_window_shape(child, ShapeKind::Input, Some(&[]))
+            .unwrap();
+        assert_eq!(b.state.hit_test(top.0, 15, 25), top.0);
+        // A shaped top-level becomes transparent outside its shape
+        b.set_window_shape(
+            top,
+            ShapeKind::Bounding,
+            Some(&[Rectangle::new(0, 0, 50, 100)]),
+        )
+        .unwrap();
+        let (_, _, px, shaped) = b.state.compose(top.0).unwrap();
+        assert!(shaped);
+        assert_eq!(px[5 * 100 + 5], 0xffff_ffff);
+        assert_eq!(px[5 * 100 + 60], 0);
+        b.set_window_shape(top, ShapeKind::Bounding, None).unwrap();
+        b.set_window_shape(child, ShapeKind::Bounding, None)
+            .unwrap();
+        b.set_window_shape(child, ShapeKind::Clip, None).unwrap();
+        let (_, _, px, shaped) = b.state.compose(top.0).unwrap();
+        assert!(!shaped);
+        assert_eq!(px[25 * 100 + 30], 0xff0000);
     }
 
     #[test]
@@ -2854,13 +3042,13 @@ mod tests {
         let (mut b, top, child) = backend_with_windows();
         b.state.windows.get_mut(&child.0).unwrap().mapped = true;
         // No border pixel set: black border around the 30x30 child at (11,21)
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[20 * 100 + 10], 0x000000);
         assert_eq!(px[51 * 100 + 41], 0x000000);
         assert_eq!(px[21 * 100 + 11], 0xff0000);
         assert_eq!(px[19 * 100 + 9], 0xffffff);
         b.set_window_border(child, 3, Some(0x00ff00)).unwrap();
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         // Content moved to (13, 23); 3-pixel green frame from (10, 20)
         assert_eq!(px[20 * 100 + 10], 0x00ff00);
         assert_eq!(px[22 * 100 + 12], 0x00ff00);
@@ -2869,7 +3057,7 @@ mod tests {
         assert_eq!(px[56 * 100 + 46], 0xffffff);
         // Width only: keeps the pixel
         b.set_window_border(child, 1, None).unwrap();
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[20 * 100 + 10], 0x00ff00);
         assert_eq!(px[21 * 100 + 11], 0xff0000);
         // Border pixmap: tiled from the interior origin (11, 21)
@@ -2883,17 +3071,17 @@ mod tests {
         b.fill_rectangle(pd, &gc(0xffff00), 0, 0, 1, 1).unwrap();
         b.set_window_border_pixmap(child, pm).unwrap();
         b.free_pixmap(pm).unwrap();
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[51 * 100 + 11], 0xffff00, "(0, 30) from the origin");
         assert_eq!(px[51 * 100 + 12], 0x0000ff);
         assert_eq!(px[20 * 100 + 10], 0x0000ff, "(-1, -1) wraps around");
         assert_eq!(px[21 * 100 + 11], 0xff0000, "interior");
         // Width changes keep the tile, a pixel replaces it
         b.set_window_border(child, 2, None).unwrap();
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[20 * 100 + 10], 0xffff00, "(-2, -2) from the origin");
         b.set_window_border(child, 2, Some(0x00ff00)).unwrap();
-        let (_, _, px) = b.state.compose(top.0).unwrap();
+        let (_, _, px, _) = b.state.compose(top.0).unwrap();
         assert_eq!(px[20 * 100 + 10], 0x00ff00);
     }
 

@@ -626,6 +626,120 @@ fn draw_frame_with(
     }
 }
 
+/// SHAPE extension regions of a window, as rectangles (x, y, width,
+/// height) relative to the window's interior origin. None = not shaped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowShapes {
+    pub bounding: Option<Vec<(i32, i32, i32, i32)>>,
+    pub clip: Option<Vec<(i32, i32, i32, i32)>>,
+    pub input: Option<Vec<(i32, i32, i32, i32)>>,
+}
+
+impl WindowShapes {
+    /// Store the region of one kind (`Backend::set_window_shape`)
+    pub fn set(&mut self, kind: super::ShapeKind, rects: Option<&[crate::protocol::Rectangle]>) {
+        let rects = rects.map(|r| {
+            r.iter()
+                .map(|r| (r.x as i32, r.y as i32, r.width as i32, r.height as i32))
+                .collect()
+        });
+        match kind {
+            super::ShapeKind::Bounding => self.bounding = rects,
+            super::ShapeKind::Clip => self.clip = rects,
+            super::ShapeKind::Input => self.input = rects,
+        }
+    }
+
+    /// Whether the bounding or clip region is set (drawing is masked)
+    pub fn masks_drawing(&self) -> bool {
+        self.bounding.is_some() || self.clip.is_some()
+    }
+
+    /// Whether pointer input at (x, y) (interior-relative) reaches the
+    /// window: inside both the bounding and the input region
+    pub fn accepts_input(&self, x: i32, y: i32) -> bool {
+        region_contains(self.bounding.as_deref(), x, y)
+            && region_contains(self.input.as_deref(), x, y)
+    }
+
+    /// Pixels of row `y` in [x0, x1) inside the visible part of the window
+    /// (bounding ∩ clip; for a top-level without a drawn border)
+    pub fn visible_row(&self, y: i32, x0: i32, x1: i32) -> Vec<bool> {
+        let b = row_coverage(self.bounding.as_deref(), y, x0, x1);
+        let c = row_coverage(self.clip.as_deref(), y, x0, x1);
+        b.iter().zip(&c).map(|(b, c)| *b && *c).collect()
+    }
+}
+
+/// Whether a region (None = unbounded) contains a point
+pub fn region_contains(rects: Option<&[(i32, i32, i32, i32)]>, x: i32, y: i32) -> bool {
+    rects.is_none_or(|rects| {
+        rects
+            .iter()
+            .any(|&(rx, ry, w, h)| x >= rx && y >= ry && x < rx + w && y < ry + h)
+    })
+}
+
+/// Coverage of row `y`, pixels [x0, x1), by a region (None = all covered)
+pub fn row_coverage(rects: Option<&[(i32, i32, i32, i32)]>, y: i32, x0: i32, x1: i32) -> Vec<bool> {
+    let n = (x1 - x0).max(0) as usize;
+    let Some(rects) = rects else {
+        return vec![true; n];
+    };
+    let mut row = vec![false; n];
+    for &(rx, ry, w, h) in rects {
+        if y < ry || y >= ry + h {
+            continue;
+        }
+        let (a, b) = (rx.max(x0), (rx + w).min(x1));
+        for v in row
+            .iter_mut()
+            .take((b - x0).max(0) as usize)
+            .skip((a - x0).max(0) as usize)
+        {
+            *v = true;
+        }
+    }
+    row
+}
+
+/// Apply a composited child window's shapes to `out` (row-major, `stride`
+/// pixels per row) after the window, its border and its children were
+/// drawn over `saved` (the previous contents of `area` = (x0, y0, x1, y1)).
+/// Outside the bounding region the previous pixels come back; inside it
+/// but outside the clip region the interior shows the border (`border`
+/// gives the border pixel at an `out` position). `origin` is the window's
+/// interior origin in `out` and `size` its interior size.
+pub fn mask_composited_child(
+    out: &mut [u32],
+    stride: i32,
+    area: (i32, i32, i32, i32),
+    saved: &[u32],
+    origin: (i32, i32),
+    size: (i32, i32),
+    shapes: &WindowShapes,
+    border: impl Fn(i32, i32) -> u32,
+) {
+    let (x0, y0, x1, y1) = area;
+    let aw = (x1 - x0).max(0) as usize;
+    for y in y0..y1 {
+        let ly = y - origin.1;
+        let b = row_coverage(shapes.bounding.as_deref(), ly, x0 - origin.0, x1 - origin.0);
+        let c = row_coverage(shapes.clip.as_deref(), ly, x0 - origin.0, x1 - origin.0);
+        let row = (y * stride) as usize;
+        let srow = (y - y0) as usize * aw;
+        for x in x0..x1 {
+            let i = (x - x0) as usize;
+            let lx = x - origin.0;
+            if !b[i] {
+                out[row + x as usize] = saved[srow + i];
+            } else if !c[i] && lx >= 0 && ly >= 0 && lx < size.0 && ly < size.1 {
+                out[row + x as usize] = border(x, y);
+            }
+        }
+    }
+}
+
 /// A set of horizontal spans, clipped to a `width` x `height` area.
 #[derive(Debug, Clone)]
 pub struct SpanBuf {
@@ -1541,6 +1655,48 @@ static FONT_5X7: [[u8; 5]; 95] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_shapes_mask_and_input() {
+        use crate::protocol::Rectangle;
+        let mut sh = WindowShapes::default();
+        assert!(!sh.masks_drawing());
+        sh.set(
+            super::super::ShapeKind::Bounding,
+            Some(&[Rectangle::new(-1, -1, 3, 3)]),
+        );
+        sh.set(
+            super::super::ShapeKind::Clip,
+            Some(&[Rectangle::new(0, 0, 1, 1)]),
+        );
+        sh.set(super::super::ShapeKind::Input, Some(&[]));
+        assert!(sh.masks_drawing());
+        assert!(!sh.accepts_input(0, 0));
+        sh.set(super::super::ShapeKind::Input, None);
+        assert!(sh.accepts_input(1, 1) && !sh.accepts_input(2, 2));
+        assert_eq!(sh.visible_row(0, -1, 2), vec![false, true, false]);
+        // A 2x2 child with a 1-pixel border at (1, 1) in a 5x5 buffer:
+        // interior origin (2, 2). Bounding covers the border's top-left
+        // corner block (-1..2), clip only the interior's first pixel.
+        let saved = vec![7u32; 25];
+        let mut out = vec![1u32; 25];
+        mask_composited_child(
+            &mut out,
+            5,
+            (0, 0, 5, 5),
+            &saved,
+            (2, 2),
+            (2, 2),
+            &sh,
+            |_, _| 9,
+        );
+        let rows: Vec<&[u32]> = out.chunks(5).collect();
+        assert_eq!(rows[0], &[7, 7, 7, 7, 7]);
+        assert_eq!(rows[1], &[7, 1, 1, 1, 7]);
+        assert_eq!(rows[2], &[7, 1, 1, 9, 7]);
+        assert_eq!(rows[3], &[7, 1, 9, 9, 7]);
+        assert_eq!(rows[4], &[7, 7, 7, 7, 7]);
+    }
 
     const RED: u32 = 0xff0000;
     const WHITE: u32 = 0xffffff;
