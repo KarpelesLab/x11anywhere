@@ -1520,6 +1520,23 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    /// COMPOSITE redirection: `redirected` = the server now renders the
+    /// window's contents off-screen (into a backing pixmap), so the native
+    /// window must not be shown; false = show the window natively again
+    /// (only called for windows the server considers mapped). The default
+    /// unmaps / maps the native window.
+    fn set_window_redirected(
+        &mut self,
+        window: BackendWindow,
+        redirected: bool,
+    ) -> BackendResult<()> {
+        if redirected {
+            self.unmap_window(window)
+        } else {
+            self.map_window(window)
+        }
+    }
+
     /// Show or hide the pointer cursor (XFIXES HideCursor / ShowCursor)
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         let _ = visible;

@@ -25,6 +25,8 @@ pub struct NullBackend {
     /// Pixels written by 32bpp ZPixmap PutImage, read back by GetImage
     /// (everything else reads as 0); only kept for tests that enable it
     pixels: Option<std::collections::HashMap<(BackendDrawable, i32, i32), u32>>,
+    /// Native windows currently mapped, for tests
+    mapped: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
 }
 
 /// State of the simulated native clipboard of the null backend
@@ -98,7 +100,15 @@ impl NullBackend {
             screen_size: std::sync::Arc::new(std::sync::Mutex::new((1920, 1080))),
             event_masks: Default::default(),
             pixels: None,
+            mapped: Default::default(),
         }
+    }
+
+    /// Handle to the set of natively mapped windows
+    pub fn mapped_windows(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>> {
+        std::sync::Arc::clone(&self.mapped)
     }
 
     /// Event masks the windows were created with (in creation order)
@@ -117,7 +127,8 @@ impl NullBackend {
         self
     }
 
-    /// Keep the pixels written by PutImage so that GetImage returns them
+    /// Keep the pixels written by PutImage, solid Copy FillRectangle and
+    /// CopyArea (honouring clip rectangles) so that GetImage returns them
     pub fn with_pixel_store(mut self) -> Self {
         self.pixels = Some(Default::default());
         self
@@ -134,6 +145,20 @@ impl NullBackend {
     pub fn with_layout(mut self, layout: KeyboardLayout) -> Self {
         self.layout = Some(layout);
         self
+    }
+
+    /// Whether the GC's clip rectangles (if any) contain (x, y)
+    fn clipped_in(gc: &BackendGC, x: i32, y: i32) -> bool {
+        let Some(rects) = &gc.clip_rectangles else {
+            return true;
+        };
+        let (cx, cy) = (x - gc.clip_x_origin as i32, y - gc.clip_y_origin as i32);
+        rects.iter().any(|r| {
+            cx >= r.x as i32
+                && cy >= r.y as i32
+                && cx < r.x as i32 + r.width as i32
+                && cy < r.y as i32 + r.height as i32
+        })
     }
 
     fn record(&self, entry: String) {
@@ -183,17 +208,20 @@ impl Backend for NullBackend {
     }
 
     fn destroy_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        self.mapped.lock().unwrap().remove(&window.0);
         if let Some(px) = self.pixels.as_mut() {
             px.retain(|(d, _, _), _| *d != BackendDrawable::Window(window));
         }
         Ok(())
     }
 
-    fn map_window(&mut self, _window: BackendWindow) -> BackendResult<()> {
+    fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        self.mapped.lock().unwrap().insert(window.0);
         Ok(())
     }
 
-    fn unmap_window(&mut self, _window: BackendWindow) -> BackendResult<()> {
+    fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
+        self.mapped.lock().unwrap().remove(&window.0);
         Ok(())
     }
 
@@ -246,13 +274,26 @@ impl Backend for NullBackend {
 
     fn fill_rectangle(
         &mut self,
-        _drawable: BackendDrawable,
-        _gc: &BackendGC,
-        _x: i16,
-        _y: i16,
-        _width: u16,
-        _height: u16,
+        drawable: BackendDrawable,
+        gc: &BackendGC,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
     ) -> BackendResult<()> {
+        let Some(pixels) = self.pixels.as_mut() else {
+            return Ok(());
+        };
+        if gc.function != GCFunction::Copy || gc.fill_style != FillStyle::Solid {
+            return Ok(());
+        }
+        for py in y as i32..y as i32 + height as i32 {
+            for px in x as i32..x as i32 + width as i32 {
+                if Self::clipped_in(gc, px, py) {
+                    pixels.insert((drawable, px, py), gc.foreground & 0xff_ffff);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -336,16 +377,33 @@ impl Backend for NullBackend {
 
     fn copy_area(
         &mut self,
-        _src: BackendDrawable,
-        _dst: BackendDrawable,
-        _gc: &BackendGC,
-        _src_x: i16,
-        _src_y: i16,
-        _width: u16,
-        _height: u16,
-        _dst_x: i16,
-        _dst_y: i16,
+        src: BackendDrawable,
+        dst: BackendDrawable,
+        gc: &BackendGC,
+        src_x: i16,
+        src_y: i16,
+        width: u16,
+        height: u16,
+        dst_x: i16,
+        dst_y: i16,
     ) -> BackendResult<()> {
+        let Some(pixels) = self.pixels.as_mut() else {
+            return Ok(());
+        };
+        let mut writes = Vec::new();
+        for j in 0..height as i32 {
+            for i in 0..width as i32 {
+                let (dx, dy) = (dst_x as i32 + i, dst_y as i32 + j);
+                if Self::clipped_in(gc, dx, dy) {
+                    let p = pixels
+                        .get(&(src, src_x as i32 + i, src_y as i32 + j))
+                        .copied()
+                        .unwrap_or(0);
+                    writes.push(((dst, dx, dy), p));
+                }
+            }
+        }
+        pixels.extend(writes);
         Ok(())
     }
 
@@ -365,7 +423,7 @@ impl Backend for NullBackend {
     fn put_image(
         &mut self,
         drawable: BackendDrawable,
-        _gc: &BackendGC,
+        gc: &BackendGC,
         width: u16,
         height: u16,
         dst_x: i16,
@@ -384,7 +442,9 @@ impl Backend for NullBackend {
                     let o = (y * w + x) * 4;
                     let p = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
                     let key = (drawable, dst_x as i32 + x as i32, dst_y as i32 + y as i32);
-                    pixels.insert(key, p & 0xff_ffff);
+                    if Self::clipped_in(gc, key.1, key.2) {
+                        pixels.insert(key, p & 0xff_ffff);
+                    }
                 }
             }
         }
