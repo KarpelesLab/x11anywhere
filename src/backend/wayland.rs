@@ -2335,35 +2335,6 @@ impl Backend for WaylandBackend {
         self.draw_spans(drawable, gc, |s| s.polygon(&[contour], winding))
     }
 
-    fn fill_trapezoids(
-        &mut self,
-        drawable: BackendDrawable,
-        color: u32,
-        trapezoids: &[RenderTrapezoid],
-    ) -> BackendResult<()> {
-        let canvas = self.state.canvas_mut(drawable)?;
-        let mut spans = canvas.span_buf();
-        let fx = |v: i32| v as f64 / 65536.0;
-        for t in trapezoids {
-            if t.bottom <= t.top {
-                continue;
-            }
-            let lt = interpolate_x(t.left_x1, t.left_y1, t.left_x2, t.left_y2, t.top);
-            let lb = interpolate_x(t.left_x1, t.left_y1, t.left_x2, t.left_y2, t.bottom);
-            let rt = interpolate_x(t.right_x1, t.right_y1, t.right_x2, t.right_y2, t.top);
-            let rb = interpolate_x(t.right_x1, t.right_y1, t.right_x2, t.right_y2, t.bottom);
-            let contour = vec![
-                (fx(lt), fx(t.top)),
-                (fx(rt), fx(t.top)),
-                (fx(rb), fx(t.bottom)),
-                (fx(lb), fx(t.bottom)),
-            ];
-            spans.polygon(&[contour], true);
-        }
-        canvas.blend(&mut spans, color);
-        Ok(())
-    }
-
     fn copy_area(
         &mut self,
         src: BackendDrawable,

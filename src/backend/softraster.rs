@@ -319,47 +319,6 @@ impl Canvas {
         }
     }
 
-    /// Composite an ARGB color (non-premultiplied `0xAARRGGBB`) over the
-    /// spans (RENDER "Over" operator). Depth 32 canvases store the result
-    /// with alpha; other depths blend the color channels only.
-    pub fn blend(&mut self, spans: &mut SpanBuf, argb: u32) {
-        let a = argb >> 24;
-        if a == 0xff {
-            self.paint(
-                spans,
-                GCFunction::Copy,
-                if self.depth == 32 {
-                    argb
-                } else {
-                    argb & 0xff_ffff
-                },
-            );
-            return;
-        }
-        if a == 0 {
-            return;
-        }
-        spans.normalize();
-        let inv = 255 - a;
-        let mix = |s: u32, d: u32| (s * a + d * inv + 127) / 255;
-        for &(y, x0, x1) in &spans.spans {
-            if y < 0 || y >= self.height {
-                continue;
-            }
-            for x in x0.max(0)..x1.min(self.width) {
-                let idx = (y * self.width + x) as usize;
-                let d = self.data[idx];
-                let mut out = 0;
-                for shift in [0, 8, 16] {
-                    out |= mix((argb >> shift) & 0xff, (d >> shift) & 0xff) << shift;
-                }
-                let da = if self.depth == 32 { d >> 24 } else { 0xff };
-                out |= (a + (da * inv + 127) / 255) << 24;
-                self.data[idx] = self.store(out);
-            }
-        }
-    }
-
     /// Fill a rectangle (convenience wrapper around [`Canvas::paint`]).
     pub fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, function: GCFunction, pixel: u32) {
         let mut spans = self.span_buf();
@@ -1859,20 +1818,6 @@ mod tests {
         c.fill_rect(0, 0, 2, 2, GCFunction::Xor, 1);
         assert_eq!(c.get_pixel(0, 0), Some(0));
         assert_eq!(c.get_pixel(3, 3), Some(1));
-    }
-
-    #[test]
-    fn blend_half_alpha() {
-        let mut c = Canvas::filled(2, 1, 24, 0x000000);
-        let mut s = c.span_buf();
-        s.point(0, 0);
-        c.blend(&mut s, 0x80ff_0000);
-        assert_eq!(c.get_pixel(0, 0), Some(0x80_0000));
-        assert_eq!(c.get_pixel(1, 0), Some(0));
-        let mut s = c.span_buf();
-        s.point(1, 0);
-        c.blend(&mut s, 0xff00_ff00);
-        assert_eq!(c.get_pixel(1, 0), Some(0x00ff00));
     }
 
     fn dashed(style: LineStyle, width: u16, dashes: &[u8], offset: u16) -> Pen {
