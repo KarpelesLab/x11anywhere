@@ -299,6 +299,16 @@ extern "C" {
     ) -> i32;
     // Hide (visible == 0) or show the pointer (NSCursor.hide / unhide)
     fn macos_backend_set_cursor_visible(handle: BackendHandle, visible: i32) -> i32;
+    // SHAPE region of a top-level window: kind 0 = bounding, 1 = clip,
+    // 2 = input; `rects` holds `count` (x, y, width, height) quadruples
+    // relative to the content area; count < 0 removes the shape
+    fn macos_backend_set_window_shape(
+        handle: BackendHandle,
+        window_id: i32,
+        kind: i32,
+        rects: *const i32,
+        count: i32,
+    ) -> i32;
 
     // Font enumeration (CoreText). Returns a malloc'd string to be released
     // with macos_backend_free_string.
@@ -2126,6 +2136,38 @@ impl Backend for MacOSBackend {
                 self.set_window_border(window, width, Some(parent_pixel))
             }
         }
+    }
+
+    fn set_window_shape(
+        &mut self,
+        window: BackendWindow,
+        kind: ShapeKind,
+        rects: Option<&[Rectangle]>,
+    ) -> BackendResult<()> {
+        let data = self.windows.get(&window.0).ok_or("Window not found")?;
+        // Child windows are drawn into their top-level's buffer: their
+        // shapes only affect pointer hit-testing, which the server does
+        if data.parent_backend_id.is_some() {
+            return Ok(());
+        }
+        let flat: Vec<i32> = rects
+            .unwrap_or(&[])
+            .iter()
+            .flat_map(|r| [r.x as i32, r.y as i32, r.width as i32, r.height as i32])
+            .collect();
+        let count = rects.map_or(-1, |r| r.len() as i32);
+        let kind = match kind {
+            ShapeKind::Bounding => 0,
+            ShapeKind::Clip => 1,
+            ShapeKind::Input => 2,
+        };
+        let result = unsafe {
+            macos_backend_set_window_shape(self.handle, data.swift_id, kind, flat.as_ptr(), count)
+        };
+        if result != 0 {
+            return Err("Failed to shape window".into());
+        }
+        Ok(())
     }
 
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {

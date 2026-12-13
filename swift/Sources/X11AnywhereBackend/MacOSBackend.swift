@@ -141,6 +141,12 @@ class X11BackingBuffer {
 class X11ContentView: NSView {
     var buffer: X11BackingBuffer?
     var windowId: Int32 = 0  // Backend window ID for event routing
+    /// SHAPE: visible part of the window (bounding ∩ clip) as a grayscale
+    /// mask in the buffer's orientation (white = visible); nil = unshaped
+    var shapeMask: CGImage?
+    /// SHAPE: regions (X11 coordinates) that must all contain a point for
+    /// the window to take pointer input there (bounding, input); empty = all
+    var inputRegions: [[CGRect]] = []
     private var trackingArea: NSTrackingArea?
 
     override init(frame frameRect: NSRect) {
@@ -457,7 +463,27 @@ class X11ContentView: NSView {
 
         let imageWidth = CGFloat(cgImage.width)
         let imageHeight = CGFloat(cgImage.height)
-        currentCtx.draw(cgImage, in: CGRect(x: 0, y: titleBarHeight, width: imageWidth, height: imageHeight))
+        let imageRect = CGRect(x: 0, y: titleBarHeight, width: imageWidth, height: imageHeight)
+        if let mask = shapeMask {
+            // The mask goes through the same transform as the image
+            currentCtx.saveGState()
+            currentCtx.clip(to: imageRect, mask: mask)
+            currentCtx.draw(cgImage, in: imageRect)
+            currentCtx.restoreGState()
+        } else {
+            currentCtx.draw(cgImage, in: imageRect)
+        }
+    }
+
+    /// SHAPE input region: no pointer input outside it
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        if !inputRegions.isEmpty {
+            let local = convert(point, from: superview)
+            for region in inputRegions where !region.contains(where: { $0.contains(local) }) {
+                return nil
+            }
+        }
+        return super.hitTest(point)
     }
 
     func updateContents() {
@@ -587,6 +613,7 @@ class MacOSBackendImpl {
         DispatchQueue.main.sync {
             self.windowContentViews.removeValue(forKey: id)
             self.windowBuffers.removeValue(forKey: id)
+            self.windowShapes.removeValue(forKey: id)
             if let window = self.windows.removeValue(forKey: id) {
                 NSLog("destroyWindow: closing window \(id)")
                 // Use orderOut instead of close to prevent app termination
@@ -665,6 +692,10 @@ class MacOSBackendImpl {
                     if let contentView = self.windowContentViews[id] {
                         contentView.buffer = newBuffer
                         contentView.frame = NSRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height))
+                        // The shape mask has the buffer's size
+                        if self.windowShapes[id] != nil {
+                            self.applyWindowShape(id: id)
+                        }
                         contentView.updateContents()
                     }
                 }
@@ -694,6 +725,56 @@ class MacOSBackendImpl {
                 window.title = title
             }
         }
+    }
+
+    /// SHAPE regions per window: kind (0 bounding, 1 clip, 2 input) -> rects
+    var windowShapes: [Int: [Int: [CGRect]]] = [:]
+
+    /// Set one SHAPE region of a window (nil removes it) and update the
+    /// window: non-opaque with a clear background and a masked content view
+    /// while shaped. Main thread only.
+    func setWindowShape(id: Int, kind: Int, rects: [CGRect]?) {
+        var shapes = windowShapes[id] ?? [:]
+        shapes[kind] = rects
+        windowShapes[id] = shapes.isEmpty ? nil : shapes
+        applyWindowShape(id: id)
+    }
+
+    /// Apply the stored SHAPE regions of a window. Main thread only.
+    func applyWindowShape(id: Int) {
+        let shapes = windowShapes[id] ?? [:]
+        guard let window = windows[id], let view = windowContentViews[id] else { return }
+        let bounding = shapes[0]
+        let clip = shapes[1]
+        if bounding == nil && clip == nil {
+            view.shapeMask = nil
+            window.isOpaque = true
+            window.backgroundColor = .white
+        } else if let buffer = view.buffer {
+            let gray = CGColorSpaceCreateDeviceGray()
+            if let mask = CGContext(data: nil, width: buffer.width, height: buffer.height,
+                                    bitsPerComponent: 8, bytesPerRow: buffer.width,
+                                    space: gray, bitmapInfo: CGImageAlphaInfo.none.rawValue) {
+                // Same coordinates as the drawing into the backing buffer
+                mask.setFillColor(gray: 0, alpha: 1)
+                mask.fill(CGRect(x: 0, y: 0, width: buffer.width, height: buffer.height))
+                if let clip = clip {
+                    mask.clip(to: clip)
+                }
+                mask.setFillColor(gray: 1, alpha: 1)
+                if let bounding = bounding {
+                    mask.fill(bounding)
+                } else {
+                    mask.fill(CGRect(x: 0, y: 0, width: buffer.width, height: buffer.height))
+                }
+                view.shapeMask = mask.makeImage()
+            }
+            window.isOpaque = false
+            window.backgroundColor = .clear
+        }
+        view.inputRegions = [bounding, shapes[2]].compactMap { $0 }
+        view.needsDisplay = true
+        window.invalidateShadow()
     }
 
     func getWindowContext(id: Int) -> CGContext? {
@@ -2401,6 +2482,30 @@ public func macos_backend_set_cursor_visible(_ handle: BackendHandle, visible: I
 /// Create a cursor from a source bitmap and optional mask bitmap (X11
 /// CreateCursor). Pixmaps are depth-1 (any non-zero pixel is a 1 bit);
 /// colours are 0xRRGGBB. Returns the cursor ID, or 0 on failure.
+/// Set a SHAPE region of a top-level window: kind 0 = bounding, 1 = clip,
+/// 2 = input; `rects` holds `count` (x, y, width, height) quadruples in
+/// X11 content coordinates; a negative count removes the shape.
+@_cdecl("macos_backend_set_window_shape")
+public func macos_backend_set_window_shape(_ handle: BackendHandle, windowId: Int32, kind: Int32,
+                                           rects: UnsafePointer<Int32>?, count: Int32) -> Int32 {
+    let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
+    var region: [CGRect]? = nil
+    if count >= 0 {
+        var list: [CGRect] = []
+        if let rects = rects {
+            for i in 0..<Int(count) {
+                list.append(CGRect(x: CGFloat(rects[i * 4]), y: CGFloat(rects[i * 4 + 1]),
+                                   width: CGFloat(rects[i * 4 + 2]), height: CGFloat(rects[i * 4 + 3])))
+            }
+        }
+        region = list
+    }
+    DispatchQueue.main.sync {
+        backend.setWindowShape(id: Int(windowId), kind: Int(kind), rects: region)
+    }
+    return BackendResult.success.rawValue
+}
+
 @_cdecl("macos_backend_create_pixmap_cursor")
 public func macos_backend_create_pixmap_cursor(_ handle: BackendHandle,
                                                sourceId: Int32, maskId: Int32,
