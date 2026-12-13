@@ -2111,34 +2111,28 @@ impl Backend for X11Backend {
         let gc_id = self.alloc_gc_id();
         self.create_server_gc(server_drawable, gc_id, gc)?;
 
-        // Build PutImage request (opcode 72)
-        // Format: opcode(1), format(1), length(2), drawable(4), gc(4),
-        //         width(2), height(2), dst_x(2), dst_y(2), left_pad(1), depth(1), pad(2), data
+        // PutImage requests (opcode 72) no larger than the upstream maximum
+        // request length: the image is sent in bands of whole rows
+        let max_bytes = self
+            .setup_info
+            .as_ref()
+            .map(|s| s.maximum_request_length as usize * 4)
+            .unwrap_or(65535 * 4);
         let mut req = Vec::new();
-        req.push(72); // Opcode: PutImage
-        req.push(format); // format: 0=Bitmap, 1=XYPixmap, 2=ZPixmap
-
-        // Calculate padded data length
-        let data_pad = (4 - (data.len() % 4)) % 4;
-        let total_len = 24 + data.len() + data_pad; // 24 byte header + data + padding
-        let length_words = total_len / 4;
-        req.extend_from_slice(&(length_words as u16).to_le_bytes());
-
-        req.extend_from_slice(&server_drawable.to_le_bytes());
-        req.extend_from_slice(&gc_id.to_le_bytes());
-        req.extend_from_slice(&width.to_le_bytes());
-        req.extend_from_slice(&height.to_le_bytes());
-        req.extend_from_slice(&dst_x.to_le_bytes());
-        req.extend_from_slice(&dst_y.to_le_bytes());
-        req.push(0); // left_pad (usually 0 for ZPixmap)
-        req.push(depth);
-        req.extend_from_slice(&[0, 0]); // padding
-
-        // Add image data
-        req.extend_from_slice(data);
-
-        // Pad to 4-byte boundary
-        req.extend(std::iter::repeat_n(0u8, data_pad));
+        for (band_y, band_h, band) in put_image_bands(height, depth, format, data, max_bytes - 24) {
+            put_image_request(
+                &mut req,
+                server_drawable,
+                gc_id,
+                format,
+                width,
+                band_h,
+                dst_x,
+                dst_y.saturating_add(band_y as i16),
+                depth,
+                &band,
+            );
+        }
 
         self.send_request(&req)?;
         self.free_server_gc(gc_id)?;
@@ -3423,6 +3417,17 @@ impl X11Backend {
 
     /// Parse an X11 event from 32 bytes into a BackendEvent
     fn parse_x11_event(&self, buf: &[u8; 32]) -> Option<BackendEvent> {
+        if buf[0] == 0 {
+            log::debug!(
+                "Upstream error {} (request {}, major {}, minor {}, value 0x{:x})",
+                buf[1],
+                u16::from_le_bytes([buf[2], buf[3]]),
+                buf[10],
+                u16::from_le_bytes([buf[8], buf[9]]),
+                u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])
+            );
+            return None;
+        }
         let event_code = buf[0] & 0x7F; // Mask off the "sent-event" bit
 
         // Window the event is about: the event window of input events is
@@ -3604,6 +3609,75 @@ impl X11Backend {
     }
 }
 
+/// Split PutImage data into bands of whole rows of at most `max_data`
+/// bytes: (first row, rows, data). XYPixmap data holds one bitmap per
+/// plane, each band takes its rows from every plane.
+fn put_image_bands(
+    height: u16,
+    depth: u8,
+    format: u8,
+    data: &[u8],
+    max_data: usize,
+) -> Vec<(u16, u16, Vec<u8>)> {
+    let planes = if format == 1 {
+        depth.max(1) as usize
+    } else {
+        1
+    };
+    let h = height as usize;
+    if h == 0 || data.len() <= max_data || !data.len().is_multiple_of(h * planes) {
+        return vec![(0, height, data.to_vec())];
+    }
+    let row = data.len() / (h * planes);
+    let plane_size = row * h;
+    let rows_per = (max_data / (row * planes)).max(1);
+    let mut bands = Vec::new();
+    let mut y = 0;
+    while y < h {
+        let n = rows_per.min(h - y);
+        let mut band = Vec::with_capacity(n * row * planes);
+        for p in 0..planes {
+            band.extend_from_slice(&data[p * plane_size + y * row..p * plane_size + (y + n) * row]);
+        }
+        bands.push((y as u16, n as u16, band));
+        y += n;
+    }
+    bands
+}
+
+/// Append a PutImage request: format, drawable, gc, size, position,
+/// left-pad 0, depth, then the data padded to 4 bytes
+#[allow(clippy::too_many_arguments)]
+fn put_image_request(
+    req: &mut Vec<u8>,
+    drawable: u32,
+    gc: u32,
+    format: u8,
+    width: u16,
+    height: u16,
+    x: i16,
+    y: i16,
+    depth: u8,
+    data: &[u8],
+) {
+    let data_pad = (4 - data.len() % 4) % 4;
+    let words = (24 + data.len() + data_pad) / 4;
+    req.push(72);
+    req.push(format);
+    req.extend_from_slice(&(words as u16).to_le_bytes());
+    req.extend_from_slice(&drawable.to_le_bytes());
+    req.extend_from_slice(&gc.to_le_bytes());
+    req.extend_from_slice(&width.to_le_bytes());
+    req.extend_from_slice(&height.to_le_bytes());
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req.push(0);
+    req.push(depth);
+    req.extend_from_slice(&[0, 0]);
+    req.extend_from_slice(data);
+    req.extend(std::iter::repeat_n(0u8, data_pad));
+}
+
 /// Number of X requests in `data` (concatenated requests, BIG-REQUESTS
 /// lengths honoured)
 fn count_requests(data: &[u8]) -> usize {
@@ -3707,6 +3781,34 @@ mod gc_tests {
             }) => assert_eq!((window.0, time, x), (5, 1234, 7)),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn large_put_image_is_split_into_bands() {
+        // 310x232 ZPixmap at 32 bpp: 287680 bytes > 262116
+        let data: Vec<u8> = (0..310 * 232 * 4).map(|i| (i / 1240) as u8).collect();
+        let bands = put_image_bands(232, 24, 2, &data, 65535 * 4 - 24);
+        assert_eq!(bands.len(), 2);
+        assert_eq!((bands[0].0, bands[0].1), (0, 211));
+        assert_eq!((bands[1].0, bands[1].1), (211, 21));
+        assert_eq!(bands[1].2[0], 211);
+        assert!(bands.iter().all(|b| b.2.len() <= 65535 * 4 - 24));
+        let mut req = Vec::new();
+        for (y, h, band) in &bands {
+            put_image_request(&mut req, 1, 2, 2, 310, *h, 0, *y as i16, 24, band);
+        }
+        assert_eq!(count_requests(&req), 2);
+        assert_eq!(req.len(), 2 * 24 + data.len());
+        // XYPixmap: every band takes its rows from each plane
+        let xy: Vec<u8> = (0..2 * 4 * 4).map(|i| i as u8).collect();
+        let bands = put_image_bands(4, 2, 1, &xy, 16);
+        assert_eq!(bands.len(), 2);
+        assert_eq!(
+            bands[0].2,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]
+        );
+        // Small images are sent whole
+        assert_eq!(put_image_bands(2, 24, 2, &[0; 16], 100).len(), 1);
     }
 
     #[test]

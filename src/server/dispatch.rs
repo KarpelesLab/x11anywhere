@@ -107,6 +107,19 @@ pub mod error_code {
     pub const BAD_LENGTH: u8 = 16;
 }
 
+/// Events requested from the backend for every window: keys, buttons,
+/// crossing, motion, exposure, structure and focus changes
+pub const BACKEND_EVENT_MASK: u32 = event_mask::KEY_PRESS
+    | event_mask::KEY_RELEASE
+    | event_mask::BUTTON_PRESS
+    | event_mask::BUTTON_RELEASE
+    | event_mask::ENTER_WINDOW
+    | event_mask::LEAVE_WINDOW
+    | event_mask::POINTER_MOTION
+    | event_mask::EXPOSURE
+    | event_mask::STRUCTURE_NOTIFY
+    | event_mask::FOCUS_CHANGE;
+
 /// Reply status of GrabPointer / GrabKeyboard
 pub mod grab_status {
     pub const SUCCESS: u8 = 0;
@@ -1232,7 +1245,10 @@ impl Server {
             self.windows.get(&parent).copied()
         };
 
-        let event_mask = attrs.event_mask.unwrap_or(0);
+        // The server delivers core and XI2 events itself from the clients'
+        // selections (which change over time: ChangeWindowAttributes,
+        // XISelectEvents), so the backend reports every input event
+        let event_mask = BACKEND_EVENT_MASK;
         let params = crate::backend::WindowParams {
             parent: parent_backend,
             x,
@@ -5455,6 +5471,29 @@ mod tests {
         assert_eq!(codes(&ev), vec![event_code::CIRCULATE_REQUEST]);
         assert_eq!((u32_at(&ev[0], 4), u32_at(&ev[0], 8)), (0x10, 0x11));
         assert_eq!(s.get_children(w(0x10))[0], w(0x11));
+    }
+
+    #[test]
+    fn backend_windows_report_all_input_events() {
+        let backend = NullBackend::new();
+        let masks = backend.window_event_masks();
+        let mut s = Server::new(Box::new(backend)).unwrap();
+        s.register_client();
+        let root = s.root_window();
+        // The client selects nothing at creation (e.g. GTK selects XI2
+        // events later): the backend must still report input
+        create(&mut s, C1, 0x10, root, 0, 0, 100, 100);
+        let m = *masks.lock().unwrap().last().unwrap();
+        assert_eq!(m, BACKEND_EVENT_MASK);
+        for bit in [
+            event_mask::BUTTON_PRESS,
+            event_mask::KEY_PRESS,
+            event_mask::POINTER_MOTION,
+            event_mask::STRUCTURE_NOTIFY,
+        ] {
+            assert_ne!(m & bit, 0);
+        }
+        assert_eq!(m & event_mask::SUBSTRUCTURE_REDIRECT, 0);
     }
 
     #[test]

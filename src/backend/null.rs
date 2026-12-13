@@ -20,6 +20,8 @@ pub struct NullBackend {
     /// Screen size (width, height) reported by `get_screen_info`, shared
     /// so tests can simulate a screen size change
     screen_size: std::sync::Arc<std::sync::Mutex<(u16, u16)>>,
+    /// Event mask of every window created, for tests
+    event_masks: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
 }
 
 /// State of the simulated native clipboard of the null backend
@@ -91,7 +93,13 @@ impl NullBackend {
             layout: None,
             clipboard: None,
             screen_size: std::sync::Arc::new(std::sync::Mutex::new((1920, 1080))),
+            event_masks: Default::default(),
         }
+    }
+
+    /// Event masks the windows were created with (in creation order)
+    pub fn window_event_masks(&self) -> std::sync::Arc<std::sync::Mutex<Vec<u32>>> {
+        std::sync::Arc::clone(&self.event_masks)
     }
 
     /// Handle to the simulated screen size (width, height)
@@ -156,7 +164,8 @@ impl Backend for NullBackend {
         }])
     }
 
-    fn create_window(&mut self, _params: WindowParams) -> BackendResult<BackendWindow> {
+    fn create_window(&mut self, params: WindowParams) -> BackendResult<BackendWindow> {
+        self.event_masks.lock().unwrap().push(params.event_mask);
         let id = self.next_window_id;
         self.next_window_id += 1;
         Ok(BackendWindow(id))
