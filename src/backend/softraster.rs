@@ -574,6 +574,38 @@ pub fn draw_frame(
     border: i32,
     pixel: u32,
 ) {
+    draw_frame_with(out, stride, clip, outer, border, |_, _| pixel);
+}
+
+/// Like [`draw_frame`], with the border tiled by `tile` (a border pixmap,
+/// pixel values masked to 24 bits). The tile origin is the window's
+/// interior origin, `border` pixels inside the outer corner.
+pub fn draw_frame_tiled(
+    out: &mut [u32],
+    stride: i32,
+    clip: (i32, i32, i32, i32),
+    outer: (i32, i32, i32, i32),
+    border: i32,
+    tile: &Canvas,
+) {
+    let (tw, th) = (tile.width(), tile.height());
+    let (ox, oy) = (outer.0 + border, outer.1 + border);
+    let data = tile.data();
+    draw_frame_with(out, stride, clip, outer, border, |x, y| {
+        let tx = (x - ox).rem_euclid(tw);
+        let ty = (y - oy).rem_euclid(th);
+        data[(ty * tw + tx) as usize] & 0xff_ffff
+    });
+}
+
+fn draw_frame_with(
+    out: &mut [u32],
+    stride: i32,
+    clip: (i32, i32, i32, i32),
+    outer: (i32, i32, i32, i32),
+    border: i32,
+    pixel: impl Fn(i32, i32) -> u32,
+) {
     if border <= 0 || stride <= 0 {
         return;
     }
@@ -588,7 +620,7 @@ pub fn draw_frame(
         let row = (y * stride) as usize;
         for x in x0..x1 {
             if in_band || x < ox + border || x >= ox + ow - border {
-                out[row + x as usize] = pixel;
+                out[row + x as usize] = pixel(x, y);
             }
         }
     }
@@ -1535,6 +1567,28 @@ mod tests {
         assert_eq!(at(&buf, 3, 0), 9);
         assert_eq!(at(&buf, 3, 5), 0, "interior");
         assert_eq!(at(&buf, 4, 0), 0, "clipped");
+    }
+
+    #[test]
+    fn tiled_frame_uses_interior_origin() {
+        // 2x1 tile: 1 at even x, 2 at odd x (relative to the interior)
+        let mut tile = Canvas::new(2, 1, 24);
+        tile.fill_rect(0, 0, 1, 1, GCFunction::Copy, 0xff00_0001);
+        tile.fill_rect(1, 0, 1, 1, GCFunction::Copy, 2);
+        let mut buf = vec![0u32; 8 * 6];
+        // Outer (1,1) 6x4, border 1: interior origin (2,2)
+        draw_frame_tiled(&mut buf, 8, (0, 0, 8, 6), (1, 1, 6, 4), 1, &tile);
+        let at = |x: usize, y: usize| buf[y * 8 + x];
+        assert_eq!(at(2, 1), 1, "interior origin column");
+        assert_eq!(at(3, 1), 2);
+        assert_eq!(at(1, 1), 2, "left of the origin wraps around");
+        assert_eq!(at(6, 4), 1);
+        assert_eq!(at(3, 3), 0, "interior untouched");
+        assert_eq!(at(0, 0), 0, "outside untouched");
+        // Clipped like draw_frame
+        let mut buf = vec![0u32; 8 * 6];
+        draw_frame_tiled(&mut buf, 8, (0, 0, 2, 6), (1, 1, 6, 4), 1, &tile);
+        assert_eq!(buf.iter().filter(|&&p| p != 0).count(), 4);
     }
 
     fn count(c: &Canvas, pixel: u32) -> usize {

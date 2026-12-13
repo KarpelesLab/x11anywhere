@@ -2923,6 +2923,35 @@ impl Backend for X11Backend {
         self.flush()
     }
 
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        let server_wid = self.server_window(window)?;
+        let server_pixmap = self
+            .server_pixmap_id(Some(pixmap))
+            .ok_or("Unknown border pixmap")?;
+        // CWBorderPixmap: the upstream server copies the tile as needed
+        self.send_request(&change_window_attribute_request(
+            server_wid,
+            0x4,
+            server_pixmap,
+        ))?;
+        self.flush()
+    }
+
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        _parent: BackendWindow,
+    ) -> BackendResult<()> {
+        // Upstream windows mirror our hierarchy: CWBorderPixmap CopyFromParent
+        let server_wid = self.server_window(window)?;
+        self.send_request(&change_window_attribute_request(server_wid, 0x4, 0))?;
+        self.flush()
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         if self.connection.is_none() || self.cursor_hidden != visible {
             return Ok(());
@@ -2977,6 +3006,23 @@ impl Backend for X11Backend {
         selection: ClipboardSelection,
     ) -> BackendResult<Option<String>> {
         self.clip_get_text(selection)
+    }
+
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        self.clip_offer(selection)?;
+        Ok(true)
+    }
+
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        self.clip_provide(selection, text)
+    }
+
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        self.clip_withdraw(selection)
     }
 
     fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {

@@ -4,7 +4,10 @@
 //! zwp_primary_selection_v1 selection when the compositor offers it.
 //! Setting text creates a data source (served from memory, written to the
 //! receiving client's pipe on a helper thread); reading receives the current
-//! selection offer through a pipe. Our sources also offer a private marker
+//! selection offer through a pipe. A lazy offer creates the source without
+//! text: the pipes of `send` requests are kept and reported as
+//! `BackendEvent::ClipboardRequest`, then written when the server provides
+//! the text. Our sources also offer a private marker
 //! MIME type, so selection events for our own sources are not reported as
 //! native changes. Compositors only send selection events to the client
 //! with keyboard focus, so native changes are seen when one of our windows
@@ -96,6 +99,8 @@ struct Selection {
     /// Our source and its text while we own the selection
     source: Option<Source>,
     text: Option<String>,
+    /// Receiving pipes waiting for the text of a lazy source
+    waiting: Vec<OwnedFd>,
 }
 
 /// Clipboard state of the Wayland backend
@@ -156,18 +161,39 @@ impl WlClipboard {
                 source.destroy();
             }
             sel.text = None;
+            // Closing the pipes ends the transfers with no data
+            sel.waiting.clear();
         }
     }
 
-    /// Write our text to a requesting client's pipe (on a helper thread,
-    /// so a slow reader never blocks the backend)
-    fn send(&mut self, selection: ClipboardSelection, fd: OwnedFd) {
-        let text = self.selection(selection).text.clone().unwrap_or_default();
-        std::thread::spawn(move || {
-            let mut file = std::fs::File::from(fd);
-            let _ = file.write_all(text.as_bytes());
-        });
+    /// Write our text to a requesting client's pipe; a lazy source without
+    /// text yet keeps the pipe and asks the server for the text
+    fn send(
+        &mut self,
+        selection: ClipboardSelection,
+        fd: OwnedFd,
+        events: &mut std::collections::VecDeque<BackendEvent>,
+    ) {
+        let sel = self.selection(selection);
+        match &sel.text {
+            Some(text) => write_async(text.clone(), fd),
+            None => {
+                sel.waiting.push(fd);
+                if sel.waiting.len() == 1 {
+                    events.push_back(BackendEvent::ClipboardRequest { selection });
+                }
+            }
+        }
     }
+}
+
+/// Write `text` to a pipe on a helper thread, so a slow reader never
+/// blocks the backend
+fn write_async(text: String, fd: OwnedFd) {
+    std::thread::spawn(move || {
+        let mut file = std::fs::File::from(fd);
+        let _ = file.write_all(text.as_bytes());
+    });
 }
 
 /// Bind the data device managers and create the devices for `seat`
@@ -196,6 +222,78 @@ impl WaylandBackend {
         &mut self,
         selection: ClipboardSelection,
         text: &str,
+    ) -> BackendResult<()> {
+        self.clip_own(selection, Some(text.to_string()))
+    }
+
+    /// Lazy offer: our source without text
+    pub(super) fn clip_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        if !self.clip_supported(selection) {
+            return Ok(false);
+        }
+        self.clip_own(selection, None)?;
+        Ok(true)
+    }
+
+    /// Text for our lazy source: write it to the waiting pipes
+    pub(super) fn clip_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        let sel = self.state.clipboard.selection(selection);
+        if sel.source.is_none() {
+            return Ok(());
+        }
+        let waiting = std::mem::take(&mut sel.waiting);
+        match text {
+            Some(text) => {
+                sel.text = Some(text.to_string());
+                for fd in waiting {
+                    write_async(text.to_string(), fd);
+                }
+            }
+            // Dropping the pipes ends the transfers with no data
+            None => drop(waiting),
+        }
+        Ok(())
+    }
+
+    /// Give up our lazy source if it never got text
+    pub(super) fn clip_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        let serial = self.state.clipboard.serial.max(self.state.pointer_serial);
+        let clip = &mut self.state.clipboard;
+        let sel = clip.selection(selection);
+        if sel.source.is_none() || sel.text.is_some() {
+            return Ok(());
+        }
+        sel.waiting.clear();
+        if let Some(source) = sel.source.take() {
+            source.destroy();
+        }
+        match selection {
+            ClipboardSelection::Clipboard => {
+                if let Some(device) = &clip.device {
+                    device.set_selection(None, serial);
+                }
+            }
+            ClipboardSelection::Primary => {
+                if let Some(device) = &clip.primary_device {
+                    device.set_selection(None, serial);
+                }
+            }
+        }
+        if let Some(conn) = &self.state.conn {
+            let _ = conn.flush();
+        }
+        Ok(())
+    }
+
+    /// Make our source (with `text`, or lazy with None) the selection
+    fn clip_own(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<String>,
     ) -> BackendResult<()> {
         let Some(qh) = self.state.qh.clone() else {
             return Err("Wayland backend not initialized".into());
@@ -231,7 +329,9 @@ impl WaylandBackend {
         if let Some(old) = sel.source.replace(source) {
             old.destroy();
         }
-        sel.text = Some(text.to_string());
+        // Pipes waiting for an earlier source get no data
+        sel.waiting.clear();
+        sel.text = text;
         if let Some(conn) = &self.state.conn {
             let _ = conn.flush();
         }
@@ -247,6 +347,10 @@ impl WaylandBackend {
         let sel = self.state.clipboard.selection(selection);
         if let Some(text) = &sel.text {
             return Ok(Some(text.clone()));
+        }
+        if sel.source.is_some() {
+            // Our own lazy source: reading it would wait for ourselves
+            return Ok(None);
         }
         let Some(offer) = &sel.offer else {
             return Ok(None);
@@ -393,7 +497,9 @@ impl Dispatch<wl_data_source::WlDataSource, ClipboardSelection> for WlState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_data_source::Event::Send { fd, .. } => state.clipboard.send(*selection, fd),
+            wl_data_source::Event::Send { fd, .. } => {
+                state.clipboard.send(*selection, fd, &mut state.events)
+            }
             wl_data_source::Event::Cancelled => {
                 state.clipboard.source_cancelled(*selection, &source.id());
             }
@@ -462,7 +568,9 @@ impl Dispatch<primary_source::ZwpPrimarySelectionSourceV1, ClipboardSelection> f
         _: &QueueHandle<Self>,
     ) {
         match event {
-            primary_source::Event::Send { fd, .. } => state.clipboard.send(*selection, fd),
+            primary_source::Event::Send { fd, .. } => {
+                state.clipboard.send(*selection, fd, &mut state.events)
+            }
             primary_source::Event::Cancelled => {
                 state.clipboard.source_cancelled(*selection, &source.id());
             }

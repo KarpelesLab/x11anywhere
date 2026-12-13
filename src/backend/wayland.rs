@@ -16,7 +16,9 @@
 //! The protocol is spoken by the pure-Rust `wayland-backend` implementation,
 //! so no system libwayland is needed at build or run time.
 
-use super::softraster::{clip_copy, draw_frame, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke};
+use super::softraster::{
+    clip_copy, draw_frame, draw_frame_tiled, Canvas, Clip, Pen, RasterGc, SpanBuf, Stroke,
+};
 use super::*;
 use crate::protocol::*;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -135,6 +137,8 @@ struct Win {
     border_width: i32,
     /// Border pixel (None: not set, drawn black)
     border_pixel: Option<u32>,
+    /// Border tile copied from a border pixmap (replaces the pixel)
+    border_tile: Option<Canvas>,
     canvas: Canvas,
     background: Option<u32>,
     mapped: bool,
@@ -710,14 +714,18 @@ impl WlState {
         // X11 borders surround the window, outside its width and height
         if win.border_width > 0 {
             let bw = win.border_width;
-            draw_frame(
-                out,
-                stride,
-                clip,
-                (ax - bw, ay - bw, cw + 2 * bw, ch + 2 * bw),
-                bw,
-                win.border_pixel.unwrap_or(0) & 0xff_ffff,
-            );
+            let outer = (ax - bw, ay - bw, cw + 2 * bw, ch + 2 * bw);
+            match &win.border_tile {
+                Some(tile) => draw_frame_tiled(out, stride, clip, outer, bw, tile),
+                None => draw_frame(
+                    out,
+                    stride,
+                    clip,
+                    outer,
+                    bw,
+                    win.border_pixel.unwrap_or(0) & 0xff_ffff,
+                ),
+            }
         }
         let x0 = clip.0.max(ax);
         let y0 = clip.1.max(ay);
@@ -2011,6 +2019,7 @@ impl Backend for WaylandBackend {
                 y: params.y as i32,
                 border_width: params.border_width as i32,
                 border_pixel: params.border_pixel,
+                border_tile: None,
                 canvas,
                 background: params.background_pixel,
                 mapped: false,
@@ -2520,7 +2529,51 @@ impl Backend for WaylandBackend {
         win.border_width = width as i32;
         if pixel.is_some() {
             win.border_pixel = pixel;
+            win.border_tile = None;
         }
+        self.state.mark_dirty(window.0);
+        Ok(())
+    }
+
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        let tile = self
+            .state
+            .pixmaps
+            .get(&pixmap)
+            .ok_or("Pixmap not found")?
+            .clone();
+        let win = self
+            .state
+            .windows
+            .get_mut(&window.0)
+            .ok_or("Window not found")?;
+        win.border_tile = Some(tile);
+        self.state.mark_dirty(window.0);
+        Ok(())
+    }
+
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        parent: BackendWindow,
+    ) -> BackendResult<()> {
+        let (tile, pixel) = self
+            .state
+            .windows
+            .get(&parent.0)
+            .map(|p| (p.border_tile.clone(), p.border_pixel))
+            .ok_or("Window not found")?;
+        let win = self
+            .state
+            .windows
+            .get_mut(&window.0)
+            .ok_or("Window not found")?;
+        win.border_tile = tile;
+        win.border_pixel = pixel;
         self.state.mark_dirty(window.0);
         Ok(())
     }
@@ -2656,6 +2709,22 @@ impl Backend for WaylandBackend {
         selection: ClipboardSelection,
     ) -> BackendResult<Option<String>> {
         self.clip_get_text(selection)
+    }
+
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        self.clip_offer(selection)
+    }
+
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        self.clip_provide(selection, text)
+    }
+
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        self.clip_withdraw(selection)
     }
 
     fn poll_events(&mut self) -> BackendResult<Vec<BackendEvent>> {
@@ -2803,6 +2872,29 @@ mod tests {
         let (_, _, px) = b.state.compose(top.0).unwrap();
         assert_eq!(px[20 * 100 + 10], 0x00ff00);
         assert_eq!(px[21 * 100 + 11], 0xff0000);
+        // Border pixmap: tiled from the interior origin (11, 21)
+        let pm = b.create_pixmap(2, 2, 24).unwrap();
+        let gc = |fg| BackendGC {
+            foreground: fg,
+            ..Default::default()
+        };
+        let pd = BackendDrawable::Pixmap(pm);
+        b.fill_rectangle(pd, &gc(0x0000ff), 0, 0, 2, 2).unwrap();
+        b.fill_rectangle(pd, &gc(0xffff00), 0, 0, 1, 1).unwrap();
+        b.set_window_border_pixmap(child, pm).unwrap();
+        b.free_pixmap(pm).unwrap();
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[51 * 100 + 11], 0xffff00, "(0, 30) from the origin");
+        assert_eq!(px[51 * 100 + 12], 0x0000ff);
+        assert_eq!(px[20 * 100 + 10], 0x0000ff, "(-1, -1) wraps around");
+        assert_eq!(px[21 * 100 + 11], 0xff0000, "interior");
+        // Width changes keep the tile, a pixel replaces it
+        b.set_window_border(child, 2, None).unwrap();
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[20 * 100 + 10], 0xffff00, "(-2, -2) from the origin");
+        b.set_window_border(child, 2, Some(0x00ff00)).unwrap();
+        let (_, _, px) = b.state.compose(top.0).unwrap();
+        assert_eq!(px[20 * 100 + 10], 0x00ff00);
     }
 
     #[test]

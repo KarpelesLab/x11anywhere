@@ -4,14 +4,17 @@
 //! Setting text makes a hidden upstream window the owner of the upstream
 //! selection; SelectionRequests from upstream clients are answered from
 //! the stored text (TARGETS, TIMESTAMP, UTF8_STRING, STRING, TEXT,
-//! text/plain, with INCR for large data). Reading converts the upstream
+//! text/plain, with INCR for large data). A lazy offer makes the hidden
+//! window the owner without text: the first data request is held and
+//! reported as `BackendEvent::ClipboardRequest`, and answered (with every
+//! request that arrived meanwhile) when the server provides the text. Reading converts the upstream
 //! selection into the hidden window (UTF8_STRING, then STRING; INCR
 //! supported). Upstream ownership changes are reported through XFIXES
 //! SelectSelectionInput, or by polling GetSelectionOwner when XFIXES is
 //! missing.
 
 use super::{Backend, BackendEvent, BackendResult, ClipboardSelection, X11Backend};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -60,6 +63,10 @@ pub(super) struct X11Clipboard {
     last_poll: Option<Instant>,
     /// INCR transfers in progress
     outgoing: Vec<IncrOut>,
+    /// Selections owned lazily (text in `owned` once provided)
+    offered: HashSet<ClipboardSelection>,
+    /// SelectionRequests waiting for the text of a lazy offer
+    waiting: Vec<(ClipboardSelection, [u8; 32])>,
 }
 
 fn rd(buf: &[u8], off: usize) -> u32 {
@@ -197,11 +204,74 @@ impl X11Backend {
     ) -> BackendResult<()> {
         let window = self.clip_window()?;
         let atom = self.clip_selection_atom(selection)?;
+        self.clipboard.offered.remove(&selection);
         self.clipboard.owned.insert(selection, text.to_string());
         self.clipboard.last_owner.insert(selection, window);
         // SetSelectionOwner(window, selection, CurrentTime)
         self.send_request(&request(22, 0, &[window, atom, 0], &[]))?;
+        self.clip_answer_waiting(selection)?;
         self.flush()
+    }
+
+    /// Own the upstream selection without text (lazy offer)
+    pub(super) fn clip_offer(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        let window = self.clip_window()?;
+        let atom = self.clip_selection_atom(selection)?;
+        self.clipboard.owned.remove(&selection);
+        self.clipboard.offered.insert(selection);
+        // Requests for an earlier offer can no longer be answered
+        self.clip_answer_waiting(selection)?;
+        self.clipboard.last_owner.insert(selection, window);
+        self.send_request(&request(22, 0, &[window, atom, 0], &[]))?;
+        self.flush()
+    }
+
+    /// Text for a lazy offer (None = unavailable): answer the waiting
+    /// requests
+    pub(super) fn clip_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        if !self.clipboard.offered.contains(&selection) {
+            return Ok(());
+        }
+        if let Some(text) = text {
+            self.clipboard.owned.insert(selection, text.to_string());
+        }
+        self.clip_answer_waiting(selection)?;
+        self.flush()
+    }
+
+    /// Give up a lazy offer still unanswered
+    pub(super) fn clip_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        if !self.clipboard.offered.remove(&selection) {
+            return Ok(());
+        }
+        self.clipboard.owned.remove(&selection);
+        self.clip_answer_waiting(selection)?;
+        let window = self.clipboard.window;
+        if self.clipboard.last_owner.get(&selection) == Some(&window) {
+            let atom = self.clip_selection_atom(selection)?;
+            // SetSelectionOwner(None, selection, CurrentTime)
+            self.send_request(&request(22, 0, &[0, atom, 0], &[]))?;
+            self.clipboard.last_owner.insert(selection, 0);
+        }
+        self.flush()
+    }
+
+    /// Answer the requests waiting for `selection` with the current text
+    /// (refused when there is none)
+    fn clip_answer_waiting(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.clipboard.waiting)
+            .into_iter()
+            .partition(|(s, _)| *s == selection);
+        self.clipboard.waiting = rest;
+        let text = self.clipboard.owned.get(&selection).cloned();
+        for (_, ev) in ready {
+            self.clip_answer(&ev, text.as_deref())?;
+        }
+        Ok(())
     }
 
     pub(super) fn clip_get_text(
@@ -211,6 +281,10 @@ impl X11Backend {
         let window = self.clip_window()?;
         if let Some(text) = self.clipboard.owned.get(&selection) {
             return Ok(Some(text.clone()));
+        }
+        if self.clipboard.offered.contains(&selection) {
+            // Our own lazy offer: converting it would wait for ourselves
+            return Ok(None);
         }
         let atom = self.clip_selection_atom(selection)?;
         let utf8 = self.clip_atom("UTF8_STRING")?;
@@ -344,14 +418,20 @@ impl X11Backend {
             let code = ev[0] & 0x7F;
             let handled = match code {
                 SELECTION_REQUEST if rd(&ev, 8) == window => {
-                    if let Err(e) = self.clip_answer_request(&ev) {
-                        log::warn!("Failed to answer upstream SelectionRequest: {}", e);
+                    match self.clip_answer_request(&ev) {
+                        Ok(Some(event)) => events.push(event),
+                        Ok(None) => {}
+                        Err(e) => log::warn!("Failed to answer upstream SelectionRequest: {}", e),
                     }
                     true
                 }
                 SELECTION_CLEAR if rd(&ev, 8) == window => {
                     if let Some(selection) = self.clip_selection_for(rd(&ev, 12)) {
                         self.clipboard.owned.remove(&selection);
+                        self.clipboard.offered.remove(&selection);
+                        if let Err(e) = self.clip_answer_waiting(selection) {
+                            log::warn!("Failed to refuse upstream SelectionRequests: {}", e);
+                        }
                         self.clipboard.last_owner.remove(&selection);
                         if xfixes == 0 {
                             events.push(BackendEvent::ClipboardChanged { selection });
@@ -422,16 +502,37 @@ impl X11Backend {
     }
 
     /// SelectionRequest(time 4, owner 8, requestor 12, selection 16,
-    /// target 20, property 24) for a selection the hidden window owns
-    fn clip_answer_request(&mut self, ev: &[u8; 32]) -> BackendResult<()> {
+    /// target 20, property 24) for a selection the hidden window owns.
+    /// A data request for a lazy offer without text is held, and the
+    /// first one held is reported as a `ClipboardRequest`.
+    fn clip_answer_request(&mut self, ev: &[u8; 32]) -> BackendResult<Option<BackendEvent>> {
+        let selection = self.clip_selection_for(rd(ev, 16));
+        let text = selection.and_then(|s| self.clipboard.owned.get(&s).cloned());
+        if let (Some(selection), None) = (selection, &text) {
+            let target = rd(ev, 20);
+            let metadata = [self.clip_atom("TARGETS")?, self.clip_atom("TIMESTAMP")?];
+            if self.clipboard.offered.contains(&selection) && !metadata.contains(&target) {
+                let first = !self.clipboard.waiting.iter().any(|(s, _)| *s == selection);
+                self.clipboard.waiting.push((selection, *ev));
+                return Ok(first.then_some(BackendEvent::ClipboardRequest { selection }));
+            }
+            if self.clipboard.offered.contains(&selection) {
+                // TARGETS / TIMESTAMP need no text
+                self.clip_answer(ev, Some(""))?;
+                return Ok(None);
+            }
+        }
+        self.clip_answer(ev, text.as_deref())?;
+        Ok(None)
+    }
+
+    /// Answer a SelectionRequest with `text` (None = refused)
+    fn clip_answer(&mut self, ev: &[u8; 32], text: Option<&str>) -> BackendResult<()> {
         let (time, requestor, atom, target, property) =
             (rd(ev, 4), rd(ev, 12), rd(ev, 16), rd(ev, 20), rd(ev, 24));
         let property = if property == 0 { target } else { property };
-        let text = self
-            .clip_selection_for(atom)
-            .and_then(|s| self.clipboard.owned.get(&s).cloned());
         let stored = match text {
-            Some(text) => self.clip_store(requestor, target, property, &text)?,
+            Some(text) => self.clip_store(requestor, target, property, text)?,
             None => false,
         };
         let mut notify = [0u8; 32];
