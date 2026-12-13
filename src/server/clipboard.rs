@@ -10,11 +10,22 @@
 //!   TARGETS, TIMESTAMP, UTF8_STRING, STRING, TEXT and text/plain
 //!   (INCR for large data). The text is read from the native clipboard
 //!   when a client asks for it.
-//! - When an X client becomes the owner, the bridge converts the selection
-//!   to UTF8_STRING (falling back to STRING) into its hidden window, like
-//!   any requestor, and pushes the text to the native clipboard. The
-//!   conversion waits until no pointer button is pressed, so a PRIMARY
-//!   selection being dragged is copied once it is complete.
+//! - When an X client becomes the owner (once no pointer button is
+//!   pressed, so a PRIMARY selection being dragged is exported once it is
+//!   complete), the bridge offers the selection lazily when the backend
+//!   supports promises (`Backend::clipboard_offer`): nothing is converted
+//!   until a native application pastes. The backend then reports
+//!   `BackendEvent::ClipboardRequest`, the bridge converts the selection
+//!   from the X owner and answers with `Backend::clipboard_provide`; the
+//!   text is kept for later pastes. Backends without promises get the text
+//!   eagerly: the bridge converts the selection to UTF8_STRING (falling
+//!   back to STRING) into its hidden window, like any requestor, and
+//!   pushes it with `Backend::clipboard_set_text`.
+//! - A lazily offered X owner may exit before anybody pasted. When it is
+//!   likely to go away (the user closed its window natively) the text is
+//!   fetched eagerly. Once the owner is gone, text already fetched is
+//!   pushed to the native clipboard (and served to X clients by the
+//!   bridge); otherwise the offer is withdrawn.
 //!
 //! Feedback loops are avoided twice: backends do not report changes made
 //! by their own `clipboard_set_text`, and a reported change whose text is
@@ -63,6 +74,20 @@ struct Inbound {
     started: Instant,
 }
 
+/// A lazy offer of an X owner's selection on the native clipboard
+#[derive(Debug)]
+struct Offer {
+    /// Owner window, ownership time and client the offer was made for
+    owner: Window,
+    owner_time: u32,
+    client: u32,
+    /// Text fetched from the owner (answers later requests and survives
+    /// the owner)
+    text: Option<String>,
+    /// A native request waits for the text
+    requested: bool,
+}
+
 /// An INCR transfer from the bridge to a requestor
 #[derive(Debug)]
 struct Outgoing {
@@ -87,6 +112,8 @@ pub struct ClipboardBridge {
     inbound: HashMap<ClipboardSelection, Inbound>,
     /// INCR transfers in progress to requestors
     outgoing: Vec<Outgoing>,
+    /// Lazy offers made to the backend for X owners
+    offers: HashMap<ClipboardSelection, Offer>,
 }
 
 /// Decode selection data of type `type_` to text
@@ -191,6 +218,7 @@ impl Server {
         );
         self.clipboard.inbound.remove(&selection);
         self.clipboard.pending.retain(|&s| s != selection);
+        self.drop_offer(selection);
         log::debug!("Clipboard bridge owns {}", selection.atom_name());
     }
 
@@ -234,10 +262,146 @@ impl Server {
         };
         self.clipboard.inbound.remove(&selection);
         self.clipboard.pending.retain(|&s| s != selection);
+        self.drop_offer(selection);
         let atom = self.selection_atom(selection);
         if self.x_owner(atom).is_some() {
             self.clipboard.pending.push(selection);
             self.clipboard_tick();
+        }
+    }
+
+    /// Forget the lazy offer of `selection`, failing a pending native
+    /// request
+    fn drop_offer(&mut self, selection: ClipboardSelection) {
+        if let Some(offer) = self.clipboard.offers.remove(&selection) {
+            if offer.requested {
+                self.provide(selection, None);
+            }
+        }
+    }
+
+    fn provide(&mut self, selection: ClipboardSelection, text: Option<&str>) {
+        if let Err(e) = self.backend.clipboard_provide(selection, text) {
+            log::warn!("Failed to provide the native clipboard data: {}", e);
+        }
+    }
+
+    /// Offer the X owner's selection to the native clipboard: lazily when
+    /// the backend supports it, otherwise by converting it now
+    fn start_export(&mut self, selection: ClipboardSelection) {
+        let atom = self.selection_atom(selection);
+        let Some(owner) = self.x_owner(atom) else {
+            return;
+        };
+        match self.backend.clipboard_offer(selection) {
+            Ok(true) => {
+                log::debug!(
+                    "Clipboard bridge: {} offered lazily for window 0x{:x}",
+                    selection.atom_name(),
+                    owner.owner.id().get()
+                );
+                self.clipboard.pushed.remove(&selection);
+                self.clipboard.offers.insert(
+                    selection,
+                    Offer {
+                        owner: owner.owner,
+                        owner_time: owner.time,
+                        client: owner.client,
+                        text: None,
+                        requested: false,
+                    },
+                );
+            }
+            Ok(false) => self.start_inbound(selection),
+            Err(e) => {
+                log::warn!("Lazy clipboard offer failed ({}), copying eagerly", e);
+                self.start_inbound(selection);
+            }
+        }
+    }
+
+    /// A native application wants the data of a lazily offered selection
+    pub(crate) fn clipboard_native_request(&mut self, selection: ClipboardSelection) {
+        if !self.clipboard_bridged(selection) {
+            self.provide(selection, None);
+            return;
+        }
+        let atom = self.selection_atom(selection);
+        let Some(owner) = self.x_owner(atom) else {
+            // Owner gone: text fetched earlier, if any
+            let text = self
+                .clipboard
+                .offers
+                .get(&selection)
+                .and_then(|o| o.text.clone());
+            self.provide(selection, text.as_deref());
+            return;
+        };
+        let current = self
+            .clipboard
+            .offers
+            .get(&selection)
+            .is_some_and(|o| o.owner == owner.owner && o.owner_time == owner.time);
+        if !current {
+            // Request racing with an owner change: serve the current owner
+            self.drop_offer(selection);
+            self.clipboard.offers.insert(
+                selection,
+                Offer {
+                    owner: owner.owner,
+                    owner_time: owner.time,
+                    client: owner.client,
+                    text: None,
+                    requested: false,
+                },
+            );
+        }
+        let Some(offer) = self.clipboard.offers.get_mut(&selection) else {
+            return;
+        };
+        if let Some(text) = offer.text.clone() {
+            self.provide(selection, Some(&text));
+            return;
+        }
+        offer.requested = true;
+        let converting = self
+            .clipboard
+            .inbound
+            .get(&selection)
+            .is_some_and(|i| i.owner == owner.owner);
+        if !converting {
+            self.start_inbound(selection);
+        }
+    }
+
+    /// `client` is likely to exit soon (its window was closed natively):
+    /// fetch the selections it offered lazily while it can still answer
+    pub(crate) fn clipboard_owner_may_vanish(&mut self, client: u32) {
+        let selections: Vec<ClipboardSelection> = self
+            .clipboard
+            .offers
+            .iter()
+            .filter(|(s, o)| {
+                o.client == client && o.text.is_none() && !self.clipboard.inbound.contains_key(s)
+            })
+            .map(|(&s, _)| s)
+            .collect();
+        for selection in selections {
+            log::debug!(
+                "Clipboard bridge: fetching {} before its owner exits",
+                selection.atom_name()
+            );
+            self.start_inbound(selection);
+        }
+    }
+
+    /// A conversion from the X owner failed
+    fn inbound_failed(&mut self, selection: ClipboardSelection) {
+        self.clipboard.inbound.remove(&selection);
+        if let Some(offer) = self.clipboard.offers.get_mut(&selection) {
+            if std::mem::take(&mut offer.requested) {
+                self.provide(selection, None);
+            }
         }
     }
 
@@ -282,10 +446,35 @@ impl Server {
             self.bridge_take_ownership(selection);
         }
 
+        // The X owner of a lazy offer went away
+        let gone: Vec<ClipboardSelection> = self
+            .clipboard
+            .offers
+            .iter()
+            .filter(|(&s, o)| {
+                let atom = match s {
+                    ClipboardSelection::Primary => Some(Atom::PRIMARY),
+                    ClipboardSelection::Clipboard => self.atom_names.get("CLIPBOARD").copied(),
+                };
+                atom.is_none_or(|a| self.x_owner(a).is_none_or(|x| x.owner != o.owner))
+            })
+            .map(|(&s, _)| s)
+            .collect();
+        for selection in gone {
+            self.offer_orphaned(selection);
+        }
+
         let now = Instant::now();
-        self.clipboard
+        let expired: Vec<ClipboardSelection> = self
+            .clipboard
             .inbound
-            .retain(|_, i| now.duration_since(i.started) < INBOUND_TIMEOUT);
+            .iter()
+            .filter(|(_, i)| now.duration_since(i.started) >= INBOUND_TIMEOUT)
+            .map(|(&s, _)| s)
+            .collect();
+        for selection in expired {
+            self.inbound_failed(selection);
+        }
         let windows = &self.window_info;
         self.clipboard
             .outgoing
@@ -293,8 +482,39 @@ impl Server {
 
         if self.pointer_state & BUTTON_MASK == 0 {
             for selection in std::mem::take(&mut self.clipboard.pending) {
-                self.start_inbound(selection);
+                self.start_export(selection);
             }
+        }
+    }
+
+    /// The owner of a lazy offer is gone: keep its text on the native
+    /// clipboard if it was fetched, otherwise withdraw the offer
+    fn offer_orphaned(&mut self, selection: ClipboardSelection) {
+        let Some(offer) = self.clipboard.offers.remove(&selection) else {
+            return;
+        };
+        if offer.requested {
+            self.provide(selection, offer.text.as_deref());
+        }
+        let atom = self.selection_atom(selection);
+        let Some(text) = offer.text.filter(|t| !t.is_empty()) else {
+            log::debug!(
+                "Clipboard bridge: owner of {} gone before a paste, offer withdrawn",
+                selection.atom_name()
+            );
+            if let Err(e) = self.backend.clipboard_withdraw(selection) {
+                log::warn!("Failed to withdraw the native clipboard offer: {}", e);
+            }
+            return;
+        };
+        if let Err(e) = self.backend.clipboard_set_text(selection, &text) {
+            log::warn!("Failed to set the native clipboard: {}", e);
+            return;
+        }
+        self.clipboard.pushed.insert(selection, text);
+        // Another X client may own the selection by now
+        if self.x_owner(atom).is_none() {
+            self.bridge_take_ownership(selection);
         }
     }
 
@@ -339,7 +559,7 @@ impl Server {
         );
         let atom = self.selection_atom(selection);
         let Some(info) = self.x_owner(atom).filter(|o| o.owner == owner) else {
-            self.clipboard.inbound.remove(&selection);
+            self.inbound_failed(selection);
             return;
         };
         let event =
@@ -350,8 +570,21 @@ impl Server {
     /// The selection data from the X owner is complete: push it to the
     /// native clipboard
     fn finish_inbound(&mut self, selection: ClipboardSelection, type_: Atom, data: &[u8]) {
-        self.clipboard.inbound.remove(&selection);
+        let owner = self.clipboard.inbound.remove(&selection).map(|i| i.owner);
         let text = decode_text(type_, data);
+        if let Some(offer) = self
+            .clipboard
+            .offers
+            .get_mut(&selection)
+            .filter(|o| Some(o.owner) == owner)
+        {
+            // Lazy offer: answer the native request, keep the text
+            offer.text = Some(text.clone());
+            if std::mem::take(&mut offer.requested) {
+                self.provide(selection, Some(&text));
+            }
+            return;
+        }
         if text.is_empty() {
             return;
         }
@@ -411,12 +644,12 @@ impl Server {
                 }
                 self.request_inbound(selection);
             } else {
-                self.clipboard.inbound.remove(&selection);
+                self.inbound_failed(selection);
             }
             return true;
         }
         let Some(value) = self.take_bridge_property(property) else {
-            self.clipboard.inbound.remove(&selection);
+            self.inbound_failed(selection);
             return true;
         };
         if value.type_ == self.atom("INCR") {
@@ -918,6 +1151,101 @@ mod tests {
             take_code(&mut s, C1, event_code::SELECTION_REQUEST).len(),
             1
         );
+    }
+
+    fn lazy_server() -> (Server, NullClipboard) {
+        let (s, clipboard) = server();
+        clipboard.0.lock().unwrap().lazy = true;
+        (s, clipboard)
+    }
+
+    #[test]
+    fn lazy_offer_converts_on_native_paste() {
+        let (mut s, clipboard) = lazy_server();
+        x_copy(&mut s);
+        // Offered, nothing converted yet
+        assert!(take_code(&mut s, C1, event_code::SELECTION_REQUEST).is_empty());
+        assert_eq!(clipboard.0.lock().unwrap().offers, vec![CLIP]);
+        assert!(clipboard.set_calls().is_empty());
+
+        clipboard.native_paste(CLIP);
+        s.poll_and_queue_events();
+        let utf8 = s.atom("UTF8_STRING");
+        answer_request(&mut s, utf8, b"lazy text");
+        assert_eq!(clipboard.provided(), vec![(CLIP, Some("lazy text".into()))]);
+        assert!(clipboard.set_calls().is_empty(), "nothing pushed eagerly");
+
+        // A second paste is answered from the fetched text
+        clipboard.native_paste(CLIP);
+        s.poll_and_queue_events();
+        assert!(take_code(&mut s, C1, event_code::SELECTION_REQUEST).is_empty());
+        assert_eq!(clipboard.provided().len(), 2);
+    }
+
+    #[test]
+    fn lazy_refused_conversion_provides_nothing() {
+        let (mut s, clipboard) = lazy_server();
+        x_copy(&mut s);
+        clipboard.native_paste(CLIP);
+        s.poll_and_queue_events();
+        for _ in 0..2 {
+            // UTF8_STRING then STRING refused
+            let req = take_code(&mut s, C1, event_code::SELECTION_REQUEST).remove(0);
+            let mut notify = [0u8; 32];
+            notify[0] = event_code::SELECTION_NOTIFY;
+            notify[12..20].copy_from_slice(&req[16..24]);
+            s.send_event(C1, false, BRIDGE_WINDOW_ID, 0, notify)
+                .unwrap();
+        }
+        assert_eq!(clipboard.provided(), vec![(CLIP, None)]);
+    }
+
+    #[test]
+    fn lazy_owner_gone_unfetched_withdraws() {
+        let (mut s, clipboard) = lazy_server();
+        let clip = x_copy(&mut s);
+        s.destroy_window(Window::new(0x10)).unwrap();
+        s.poll_and_queue_events();
+        assert_eq!(clipboard.0.lock().unwrap().withdrawn, vec![CLIP]);
+        assert!(clipboard.0.lock().unwrap().offers.is_empty());
+        assert_eq!(s.get_selection_owner(clip), Window::NONE);
+    }
+
+    #[test]
+    fn lazy_owner_closing_is_fetched_eagerly_and_kept() {
+        let (mut s, clipboard) = lazy_server();
+        let clip = x_copy(&mut s);
+        // The owner's window is closed natively: the text is fetched
+        // before WM_DELETE_WINDOW / the kill
+        s.native_close_request(Window::new(0x10));
+        let utf8 = s.atom("UTF8_STRING");
+        answer_request(&mut s, utf8, b"keep me");
+        assert!(clipboard.provided().is_empty());
+        // The owner exits: the text moves to the native clipboard and the
+        // bridge serves it to X clients
+        s.destroy_window(Window::new(0x10)).unwrap();
+        s.poll_and_queue_events();
+        assert_eq!(clipboard.set_calls(), vec![(CLIP, "keep me".to_string())]);
+        assert_eq!(s.get_selection_owner(clip).id().get(), BRIDGE_WINDOW_ID);
+        let (p, _) = convert(&mut s, "UTF8_STRING");
+        assert_eq!(prop(&s, 0x20, p).unwrap().data, b"keep me");
+    }
+
+    #[test]
+    fn lazy_new_owner_drops_pending_request() {
+        let (mut s, clipboard) = lazy_server();
+        x_copy(&mut s);
+        clipboard.native_paste(CLIP);
+        s.poll_and_queue_events();
+        take_code(&mut s, C1, event_code::SELECTION_REQUEST);
+        // C2 takes the selection before C1 answered
+        let clip = s.atom("CLIPBOARD");
+        s.set_selection_owner(C2, Window::new(0x20), clip, 0)
+            .unwrap();
+        assert_eq!(clipboard.provided(), vec![(CLIP, None)]);
+        // C2 is offered in turn
+        assert_eq!(clipboard.0.lock().unwrap().offers, vec![CLIP]);
+        assert!(take_code(&mut s, C2, event_code::SELECTION_REQUEST).is_empty());
     }
 
     #[test]

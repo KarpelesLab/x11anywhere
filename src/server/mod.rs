@@ -6,6 +6,7 @@
 // Allow dead code for now - skeleton implementation not yet integrated
 #![allow(dead_code)]
 
+mod border;
 mod client;
 pub mod clipboard;
 pub mod dispatch;
@@ -104,6 +105,9 @@ pub struct WindowInfo {
     pub colormap: u32,
     /// border-pixel attribute (None until set)
     pub border_pixel: Option<u32>,
+    /// border-pixmap attribute: the pixmap the border tile was copied from
+    /// (None = pixel border)
+    pub border_pixmap: Option<u32>,
 }
 
 impl WindowInfo {
@@ -129,6 +133,7 @@ impl WindowInfo {
             save_under: false,
             colormap: 0x20,
             border_pixel: None,
+            border_pixmap: None,
         }
     }
 

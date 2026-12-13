@@ -28,6 +28,16 @@ pub struct NullClipboardState {
     pub pending: Vec<ClipboardSelection>,
     /// Every `clipboard_set_text` call made by the server
     pub set_calls: Vec<(ClipboardSelection, String)>,
+    /// Simulate a clipboard with promises (`clipboard_offer` accepted)
+    pub lazy: bool,
+    /// Selections currently offered lazily by the server
+    pub offers: Vec<ClipboardSelection>,
+    /// Native pastes of offered selections, reported by `poll_events`
+    pub requests: Vec<ClipboardSelection>,
+    /// Every `clipboard_provide` call made by the server
+    pub provided: Vec<(ClipboardSelection, Option<String>)>,
+    /// Every `clipboard_withdraw` call made by the server
+    pub withdrawn: Vec<ClipboardSelection>,
 }
 
 /// Shared handle to the simulated native clipboard, for tests
@@ -51,6 +61,20 @@ impl NullClipboard {
     /// Texts the server pushed to the native clipboard
     pub fn set_calls(&self) -> Vec<(ClipboardSelection, String)> {
         self.0.lock().unwrap().set_calls.clone()
+    }
+
+    /// A native application pastes `selection`: if the server offered it
+    /// lazily, the backend reports a `ClipboardRequest` at the next poll
+    pub fn native_paste(&self, selection: ClipboardSelection) {
+        let mut state = self.0.lock().unwrap();
+        if state.offers.contains(&selection) {
+            state.requests.push(selection);
+        }
+    }
+
+    /// Answers the server gave to native pastes
+    pub fn provided(&self) -> Vec<(ClipboardSelection, Option<String>)> {
+        self.0.lock().unwrap().provided.clone()
     }
 }
 
@@ -331,10 +355,17 @@ impl Backend for NullBackend {
         let Some(clipboard) = &self.clipboard else {
             return Ok(vec![]);
         };
-        let pending = std::mem::take(&mut clipboard.0.lock().unwrap().pending);
+        let mut state = clipboard.0.lock().unwrap();
+        let pending = std::mem::take(&mut state.pending);
+        let requests = std::mem::take(&mut state.requests);
         Ok(pending
             .into_iter()
             .map(|selection| BackendEvent::ClipboardChanged { selection })
+            .chain(
+                requests
+                    .into_iter()
+                    .map(|selection| BackendEvent::ClipboardRequest { selection }),
+            )
             .collect())
     }
 
@@ -456,6 +487,24 @@ impl Backend for NullBackend {
         Ok(())
     }
 
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        self.record(format!("border_pixmap {} {}", window.0, pixmap));
+        Ok(())
+    }
+
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        parent: BackendWindow,
+    ) -> BackendResult<()> {
+        self.record(format!("border_copy {} {}", window.0, parent.0));
+        Ok(())
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         self.record(format!("cursor_visible {}", visible));
         Ok(())
@@ -474,6 +523,49 @@ impl Backend for NullBackend {
             let mut state = clipboard.0.lock().unwrap();
             state.texts.insert(selection, text.to_string());
             state.set_calls.push((selection, text.to_string()));
+            state.offers.retain(|&s| s != selection);
+        }
+        Ok(())
+    }
+
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        let Some(clipboard) = &self.clipboard else {
+            return Ok(false);
+        };
+        let mut state = clipboard.0.lock().unwrap();
+        if !state.lazy {
+            return Ok(false);
+        }
+        state.texts.remove(&selection);
+        if !state.offers.contains(&selection) {
+            state.offers.push(selection);
+        }
+        Ok(true)
+    }
+
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        if let Some(clipboard) = &self.clipboard {
+            let mut state = clipboard.0.lock().unwrap();
+            state.provided.push((selection, text.map(str::to_string)));
+            if let Some(text) = text {
+                state.texts.insert(selection, text.to_string());
+            }
+        }
+        Ok(())
+    }
+
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        if let Some(clipboard) = &self.clipboard {
+            let mut state = clipboard.0.lock().unwrap();
+            if state.offers.contains(&selection) {
+                state.offers.retain(|&s| s != selection);
+                state.texts.remove(&selection);
+            }
+            state.withdrawn.push(selection);
         }
         Ok(())
     }

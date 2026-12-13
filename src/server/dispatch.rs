@@ -354,6 +354,8 @@ struct Crossing {
 pub struct WindowAttributes {
     pub background_pixel: Option<u32>,
     pub border_pixel: Option<u32>,
+    /// border-pixmap (0 = CopyFromParent)
+    pub border_pixmap: Option<u32>,
     pub bit_gravity: Option<u8>,
     pub win_gravity: Option<u8>,
     pub backing_store: Option<u8>,
@@ -386,6 +388,7 @@ impl WindowAttributes {
             offset += 4;
             match bit {
                 1 => attrs.background_pixel = Some(v),
+                2 => attrs.border_pixmap = Some(v),
                 3 => attrs.border_pixel = Some(v),
                 4 => attrs.bit_gravity = Some(v as u8),
                 5 => attrs.win_gravity = Some(v as u8),
@@ -396,7 +399,7 @@ impl WindowAttributes {
                 12 => attrs.do_not_propagate_mask = Some(v),
                 13 => attrs.colormap = Some(v),
                 14 => attrs.cursor = Some(v),
-                _ => {} // background-pixmap, border-pixmap, backing-planes/pixel
+                _ => {} // background-pixmap, backing-planes/pixel
             }
         }
         attrs
@@ -1237,11 +1240,12 @@ impl Server {
             border_width,
             class,
             background_pixel: attrs.background_pixel,
-            border_pixel: attrs.border_pixel,
+            border_pixel: self.initial_border_pixel(parent, attrs),
             event_mask,
             override_redirect: attrs.override_redirect.unwrap_or(false),
         };
 
+        let params_border_pixel = params.border_pixel;
         let backend_window = self.backend.create_window(params)?;
         log::info!(
             "Created window 0x{:08x} -> backend {:?}",
@@ -1254,10 +1258,11 @@ impl Server {
         let mut info = WindowInfo::new(parent, x, y, width, height, border_width);
         info.owner = client;
         info.class = class;
-        info.border_pixel = attrs.border_pixel;
+        info.border_pixel = params_border_pixel;
         self.window_info.insert(window, info);
         self.children.entry(parent).or_default().push(window);
         self.apply_window_attributes(window, client, attrs)?;
+        self.inherit_border_pixmap(window, attrs)?;
 
         let override_redirect = attrs.override_redirect.unwrap_or(false);
         self.deliver_to_selectors(
@@ -1345,12 +1350,16 @@ impl Server {
             let border = self.window_info.get_mut(&window).and_then(|info| {
                 (info.border_pixel != Some(pixel)).then(|| {
                     info.border_pixel = Some(pixel);
+                    info.border_pixmap = None;
                     info.border_width
                 })
             });
             if let (Some(width), Some(&bw)) = (border, self.windows.get(&window)) {
                 self.backend.set_window_border(bw, width, Some(pixel))?;
             }
+        }
+        if let (Some(pixmap), None) = (attrs.border_pixmap, attrs.border_pixel) {
+            self.set_border_pixmap(window, pixmap)?;
         }
         if let Some(mask) = attrs.event_mask {
             self.set_client_event_mask(window, client, mask);
@@ -3795,6 +3804,7 @@ impl Server {
             return;
         }
         let owner = self.window_owner(top);
+        self.clipboard_owner_may_vanish(owner);
         let delete_atom = self.atom_names.get("WM_DELETE_WINDOW").copied();
         if let Some(delete_atom) = delete_atom {
             if owner != 0 && self.window_supports_protocol(top, delete_atom) {
@@ -4082,6 +4092,9 @@ impl Server {
             }
             BackendEvent::ClipboardChanged { selection } => {
                 self.clipboard_native_changed(selection);
+            }
+            BackendEvent::ClipboardRequest { selection } => {
+                self.clipboard_native_request(selection);
             }
         }
     }

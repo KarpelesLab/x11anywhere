@@ -845,6 +845,9 @@ pub enum BackendEvent {
     /// application. Backends do not report changes caused by their own
     /// `clipboard_set_text`.
     ClipboardChanged { selection: ClipboardSelection },
+    /// A native application asks for the data of a selection the backend
+    /// offered lazily (`clipboard_offer`); answered by `clipboard_provide`
+    ClipboardRequest { selection: ClipboardSelection },
 }
 
 /// The main backend trait
@@ -1419,6 +1422,32 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    /// Tile the border of `window` with `pixmap` (CWBorderPixmap). The
+    /// pixmap contents are copied now (the pixmap may be freed or changed
+    /// afterwards), and the tile origin is the window's interior origin.
+    /// The border keeps this tile across `set_window_border` calls with
+    /// `pixel` None; a border pixel replaces it.
+    fn set_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        pixmap: usize,
+    ) -> BackendResult<()> {
+        let _ = (window, pixmap);
+        Ok(())
+    }
+
+    /// Give `window` the border tile of `parent` (CWBorderPixmap
+    /// CopyFromParent when the parent has a pixmap border; pixel borders
+    /// are copied by the server through `set_window_border`).
+    fn copy_window_border_pixmap(
+        &mut self,
+        window: BackendWindow,
+        parent: BackendWindow,
+    ) -> BackendResult<()> {
+        let _ = (window, parent);
+        Ok(())
+    }
+
     /// Show or hide the pointer cursor (XFIXES HideCursor / ShowCursor)
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         let _ = visible;
@@ -1453,6 +1482,38 @@ pub trait Backend: Send {
     ) -> BackendResult<Option<String>> {
         let _ = selection;
         Ok(None)
+    }
+
+    /// Lazily offer `selection` on the native clipboard on behalf of the
+    /// X owner (a promise, no data yet). When a native application wants
+    /// the data the backend reports `BackendEvent::ClipboardRequest` and
+    /// the server answers with `clipboard_provide`. Like
+    /// `clipboard_set_text`, the offer must not produce a
+    /// `ClipboardChanged`. Returns false when the backend has no promise
+    /// mechanism: the server then pushes the text eagerly.
+    fn clipboard_offer(&mut self, selection: ClipboardSelection) -> BackendResult<bool> {
+        let _ = selection;
+        Ok(false)
+    }
+
+    /// Answer the pending `ClipboardRequest`s of `selection` (None = the
+    /// X owner could not provide text). The text also answers later
+    /// requests for the same offer.
+    fn clipboard_provide(
+        &mut self,
+        selection: ClipboardSelection,
+        text: Option<&str>,
+    ) -> BackendResult<()> {
+        let _ = (selection, text);
+        Ok(())
+    }
+
+    /// Withdraw a lazy offer that can no longer be fulfilled (its X owner
+    /// went away before the data was fetched). Leaves the native clipboard
+    /// alone if another application owns it by now.
+    fn clipboard_withdraw(&mut self, selection: ClipboardSelection) -> BackendResult<()> {
+        let _ = selection;
+        Ok(())
     }
 }
 
