@@ -1979,6 +1979,73 @@ final class X11FontCascade {
     }
 }
 
+/// Fonts Core Text chose (CTFontCreateForString) for characters a font
+/// and its cascade list lack, cached per base font (PostScript name and
+/// size): the font found for each character (or that none has it), and
+/// the fallback fonts found so far in each 128-character block, tried
+/// before asking Core Text again. Measuring a font (all rows of
+/// NATIVE_FONT_LAST_ROW) thus asks Core Text about once per fallback font
+/// and block rather than once per character, and drawing, which goes
+/// through the same cache, uses the fonts the metrics were computed with.
+final class X11FallbackCache {
+    static let shared = X11FallbackCache()
+
+    final class Entry {
+        /// Distinct fallback fonts found for the base font
+        var fonts: [CTFont] = []
+        /// PostScript name of each of `fonts`, for deduplication
+        var names: [String: Int] = [:]
+        /// Indices in `fonts` of the fonts found in each block
+        var blocks: [UInt32: [Int]] = [:]
+        /// Character (scalar value) -> index in `fonts`, -1: no font
+        var chars: [UInt32: Int] = [:]
+
+        /// Index of `font` in `fonts`, adding it if new
+        func add(_ font: CTFont) -> Int {
+            let name = CTFontCopyPostScriptName(font) as String
+            if let index = names[name] {
+                return index
+            }
+            fonts.append(font)
+            names[name] = fonts.count - 1
+            return fonts.count - 1
+        }
+    }
+
+    private var entries: [String: Entry] = [:]
+    let lock = NSLock()
+
+    /// The cache entry of base font `font` (call with `lock` held)
+    func entry(for font: CTFont) -> Entry {
+        let key = "\(CTFontCopyPostScriptName(font) as String)@\(CTFontGetSize(font))"
+        if let entry = entries[key] {
+            return entry
+        }
+        let entry = Entry()
+        entries[key] = entry
+        return entry
+    }
+}
+
+/// Glyph of the character made of `chars` (one unit, or a surrogate
+/// pair) in `font`, 0 if it has none
+func x11GlyphOf(_ font: CTFont, _ chars: [UniChar]) -> CGGlyph {
+    var found = [CGGlyph](repeating: 0, count: chars.count)
+    if !CTFontGetGlyphsForCharacters(font, chars, &found, chars.count) {
+        return 0
+    }
+    return found[0]
+}
+
+/// Scalar value of the character made of `chars` (one unit, or a
+/// surrogate pair)
+func x11ScalarOf(_ chars: [UniChar]) -> UInt32 {
+    if chars.count == 2 {
+        return 0x10000 + ((UInt32(chars[0]) - 0xD800) << 10) + (UInt32(chars[1]) - 0xDC00)
+    }
+    return UInt32(chars[0])
+}
+
 /// Whether Core Text should be asked (CTFontCreateForString) for a font
 /// for `unit` once the cascade list has none: not for control
 /// characters, unassigned code points or lone surrogates, which no font
@@ -1997,7 +2064,8 @@ func x11WorthSearching(_ unit: UniChar) -> Bool {
 
 /// The font and glyph that draw each UTF-16 unit of `units`: `font`'s
 /// glyph when it has one, else that of the first fallback font having the
-/// character (cascade list, then CTFontCreateForString). Units no font
+/// character (cascade list, then CTFontCreateForString through
+/// X11FallbackCache). Units no font
 /// has get a nil font and glyph 0, as does the low half of a surrogate
 /// pair (CTFontGetGlyphsForCharacters convention).
 func x11ResolveGlyphs(_ font: CTFont, _ units: [UniChar]) -> ([CTFont?], [CGGlyph]) {
@@ -2047,35 +2115,94 @@ func x11ResolveGlyphs(_ font: CTFont, _ units: [UniChar]) -> ([CTFont?], [CGGlyp
         }
         missing = still
     }
-    for i in missing {
+    if missing.isEmpty {
+        return (fonts, glyphs)
+    }
+    // Then the fonts Core Text picks (CTFontCreateForString), through the
+    // per-base-font cache: a character is looked up in the fonts already
+    // found for its block first; Core Text is asked only when none has it,
+    // for the run of consecutive missing characters starting there (it
+    // returns a font for the run's first character, often covering the
+    // rest of the run, which then hits the block's fonts)
+    let cache = X11FallbackCache.shared
+    cache.lock.lock()
+    defer { cache.lock.unlock() }
+    let entry = cache.entry(for: font)
+    for (k, i) in missing.enumerated() {
         let chars = charUnits(i)
         if chars.count == 1 && !x11WorthSearching(chars[0]) {
             continue
         }
-        let string = String(utf16CodeUnits: chars, count: chars.count) as CFString
-        let candidate = CTFontCreateForString(font, string, CFRange(location: 0, length: chars.count))
-        if x11IsLastResort(candidate) {
+        let scalar = x11ScalarOf(chars)
+        if let known = entry.chars[scalar] {
+            if known >= 0 {
+                let glyph = x11GlyphOf(entry.fonts[known], chars)
+                if glyph != 0 {
+                    glyphs[i] = glyph
+                    fonts[i] = entry.fonts[known]
+                }
+            }
             continue
         }
-        var found = [CGGlyph](repeating: 0, count: chars.count)
-        if CTFontGetGlyphsForCharacters(candidate, chars, &found, chars.count) && found[0] != 0 {
-            glyphs[i] = found[0]
-            fonts[i] = candidate
+        let block = scalar >> 7
+        var resolved = -1
+        for index in entry.blocks[block] ?? [] {
+            let glyph = x11GlyphOf(entry.fonts[index], chars)
+            if glyph != 0 {
+                glyphs[i] = glyph
+                fonts[i] = entry.fonts[index]
+                resolved = index
+                break
+            }
         }
+        if resolved < 0 {
+            // The run of consecutive missing characters of this block
+            // starting at unit i (at most 64 units)
+            var run = chars
+            var next = i + chars.count
+            for j in missing[(k + 1)...] {
+                let more = charUnits(j)
+                if j != next || run.count + more.count > 64 || x11ScalarOf(more) >> 7 != block {
+                    break
+                }
+                run += more
+                next = j + more.count
+            }
+            let string = String(utf16CodeUnits: run, count: run.count) as CFString
+            let candidate = CTFontCreateForString(font, string, CFRange(location: 0, length: run.count))
+            if !x11IsLastResort(candidate) {
+                let glyph = x11GlyphOf(candidate, chars)
+                if glyph != 0 {
+                    let index = entry.add(candidate)
+                    if !(entry.blocks[block] ?? []).contains(index) {
+                        entry.blocks[block, default: []].append(index)
+                    }
+                    glyphs[i] = glyph
+                    fonts[i] = entry.fonts[index]
+                    resolved = index
+                }
+            }
+        }
+        entry.chars[scalar] = resolved
     }
     return (fonts, glyphs)
 }
 
-/// Indices of `fonts` grouped by font (nil entries left out)
+/// Indices of `fonts` grouped by font (nil entries left out). Fonts are
+/// grouped by identity (x11ResolveGlyphs hands out the same font objects
+/// for the same font), which keeps this linear for whole rows of the BMP.
 func x11GroupByFont(_ fonts: [CTFont?]) -> [(CTFont, [Int])] {
     var groups: [(CTFont, [Int])] = []
+    var groupOf: [ObjectIdentifier: Int] = [:]
     for (i, font) in fonts.enumerated() {
         guard let font = font else {
             continue
         }
-        if let g = groups.firstIndex(where: { CFEqual($0.0, font) }) {
+        let id = ObjectIdentifier(font)
+        if let g = groupOf[id] {
             groups[g].1.append(i)
         } else {
+            groupOf[id] = groups.count
             groups.append((font, [i]))
         }
     }
