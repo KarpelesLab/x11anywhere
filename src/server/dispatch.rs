@@ -104,6 +104,7 @@ pub mod error_code {
     pub const BAD_MATCH: u8 = 8;
     pub const BAD_ACCESS: u8 = 10;
     pub const BAD_ALLOC: u8 = 11;
+    pub const BAD_NAME: u8 = 15;
     pub const BAD_LENGTH: u8 = 16;
 }
 

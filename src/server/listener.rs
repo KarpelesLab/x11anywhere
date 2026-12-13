@@ -2274,13 +2274,14 @@ fn handle_alloc_named_color<S: Write>(
 
     let _colormap = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
     let name_length = u16::from_le_bytes([data[4], data[5]]) as usize;
-    let name_end = (8 + name_length).min(data.len());
-    let name = String::from_utf8_lossy(&data[8..name_end]).to_string();
-
-    log::debug!("AllocNamedColor: name={:?}", name);
-
     // Get the sequence number from header
     let sequence = u16::from_le_bytes([header[2], header[3]]);
+    let Some(name) = data.get(8..8 + name_length) else {
+        return send_x_error(stream, error_code::BAD_LENGTH, sequence, 0, 85);
+    };
+    let name = String::from_utf8_lossy(name).to_string();
+
+    log::debug!("AllocNamedColor: name={:?}", name);
 
     let server = server.lock().unwrap();
 
@@ -2289,9 +2290,8 @@ fn handle_alloc_named_color<S: Write>(
         if let Some(color_info) = server.lookup_named_color(&name) {
             color_info
         } else {
-            // Return black for unknown color names
-            log::warn!("AllocNamedColor: unknown color '{}'", name);
-            (0, 0, 0, 0, 0, 0, 0)
+            log::debug!("AllocNamedColor: unknown color '{}'", name);
+            return send_x_error(stream, error_code::BAD_NAME, sequence, 0, 85);
         };
 
     // Encode and send reply
@@ -4762,47 +4762,25 @@ fn handle_lookup_color<S: Write>(
     stream: &mut S,
     header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    if data.len() < 8 {
-        return Ok(());
-    }
-    let name_len = u16::from_le_bytes([data[4], data[5]]) as usize;
-    let name = if data.len() >= 8 + name_len {
-        String::from_utf8_lossy(&data[8..8 + name_len]).to_lowercase()
-    } else {
-        return Ok(());
+    // colormap(4), name-length(2), pad(2), name
+    let sequence = request_sequence(header);
+    let name_len = rd_u16(data, 4) as usize;
+    let Some(name) = data.get(8..8 + name_len) else {
+        return send_x_error(stream, error_code::BAD_LENGTH, sequence, 0, 92);
     };
+    let name = String::from_utf8_lossy(name).into_owned();
     log::debug!("LookupColor: name={}", name);
-    let sequence = u16::from_le_bytes([header[2], header[3]]);
-    let (r, g, b): (u16, u16, u16) = match name.as_str() {
-        "black" => (0, 0, 0),
-        "white" => (65535, 65535, 65535),
-        "red" => (65535, 0, 0),
-        "green" => (0, 65535, 0),
-        "blue" => (0, 0, 65535),
-        "yellow" => (65535, 65535, 0),
-        "cyan" | "aqua" => (0, 65535, 65535),
-        "magenta" | "fuchsia" => (65535, 0, 65535),
-        "gray" | "grey" => (32896, 32896, 32896),
-        _ => {
-            let mut error = vec![0u8; 32];
-            error[0] = 0;
-            error[1] = 15;
-            error[2..4].copy_from_slice(&sequence.to_le_bytes());
-            stream.write_all(&error)?;
-            return Ok(());
-        }
+    let Some((_, er, eg, eb, vr, vg, vb)) = server.lock().unwrap().lookup_named_color(&name) else {
+        return send_x_error(stream, error_code::BAD_NAME, sequence, 0, 92);
     };
     let mut reply = vec![0u8; 32];
     reply[0] = 1;
     reply[2..4].copy_from_slice(&sequence.to_le_bytes());
-    reply[8..10].copy_from_slice(&r.to_le_bytes());
-    reply[10..12].copy_from_slice(&g.to_le_bytes());
-    reply[12..14].copy_from_slice(&b.to_le_bytes());
-    reply[14..16].copy_from_slice(&r.to_le_bytes());
-    reply[16..18].copy_from_slice(&g.to_le_bytes());
-    reply[18..20].copy_from_slice(&b.to_le_bytes());
+    for (i, v) in [er, eg, eb, vr, vg, vb].into_iter().enumerate() {
+        reply[8 + 2 * i..10 + 2 * i].copy_from_slice(&v.to_le_bytes());
+    }
     stream.write_all(&reply)?;
     Ok(())
 }
@@ -5437,6 +5415,32 @@ mod core_request_tests {
         };
         assert_eq!(query(&mut a), wa);
         assert_eq!(query(&mut b), 0);
+    }
+
+    /// Named colors come from the full color database; unknown names are
+    /// BadName (Xlib then falls back), not black
+    #[test]
+    fn named_colors() {
+        let server = test_server();
+        let mut c = TestClient::connect(&server);
+        let named = |c: &mut TestClient, opcode: u8, name: &str| {
+            let mut body = 0x20u32.to_le_bytes().to_vec();
+            body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            body.extend_from_slice(&[0, 0]);
+            body.extend_from_slice(name.as_bytes());
+            c.request(opcode, 0, &body);
+            c.next()
+        };
+        for opcode in [85u8, 92] {
+            let r = named(&mut c, opcode, "Light Slate Gray");
+            assert_eq!(r[0], 1, "opcode {opcode}");
+            let red_at = if opcode == 85 { 12 } else { 8 };
+            assert_eq!(rd_u16(&r, red_at), 119 * 257);
+            let e = named(&mut c, opcode, "no-such-color");
+            assert_eq!((e[0], e[1], e[10]), (0, error_code::BAD_NAME, opcode));
+        }
+        let r = named(&mut c, 85, "gray90");
+        assert_eq!(rd_u32(&r, 8), 0xe5e5e5);
     }
 
     #[test]

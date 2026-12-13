@@ -12,6 +12,7 @@ pub mod events;
 pub mod limits;
 pub mod parser;
 pub mod requests;
+pub mod rgb;
 pub mod setup;
 pub mod types;
 
