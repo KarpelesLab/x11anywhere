@@ -1063,3 +1063,788 @@ mod tests {
         assert!(d.values(1).is_empty());
     }
 }
+
+/// Table-driven socket tests: GC depths, PutImage sizes and the ids of
+/// extension create requests (null backend, in-process listener)
+#[cfg(all(test, unix))]
+mod socket_tests {
+    use super::super::core_request_tests::{test_server, words, TestClient};
+    use super::*;
+    use crate::server::extensions::{
+        COMPOSITE_MAJOR, DAMAGE_MAJOR, RANDR_MAJOR, RENDER_MAJOR, SHM_MAJOR, SYNC_MAJOR,
+        XFIXES_MAJOR,
+    };
+    use error_code::{BAD_LENGTH, BAD_MATCH, BAD_VALUE, BAD_WINDOW};
+
+    /// (name, opcode, detail, body, expected (error code, bad value))
+    type Case = (&'static str, u8, u8, Vec<u8>, Option<(u8, u32)>);
+
+    fn run(c: &mut TestClient, cases: Vec<Case>) {
+        for (name, opcode, detail, body, expected) in cases {
+            let (errors, _) = c.try_request(opcode, detail, &body);
+            let got = errors.first().map(|e| {
+                let value = u32::from_le_bytes([e[4], e[5], e[6], e[7]]);
+                assert_eq!(e[10], opcode, "{name}: major opcode");
+                if opcode >= 128 {
+                    assert_eq!(e[8], detail, "{name}: minor opcode");
+                }
+                (e[1], value)
+            });
+            assert_eq!(got, expected, "{name}");
+        }
+    }
+
+    /// Resources shared by the tests
+    struct Ids {
+        base: u32,
+        win: u32,
+        pix24: u32,
+        bitmap: u32,
+        pix32: u32,
+        gc24: u32,
+        gc1: u32,
+        gc32: u32,
+        input_only: u32,
+    }
+
+    fn setup() -> (TestClient, Ids) {
+        let server = test_server();
+        let mut c = TestClient::connect(&server);
+        let base = c.resource_base;
+        let ids = Ids {
+            base,
+            win: base | 1,
+            pix24: base | 2,
+            bitmap: base | 3,
+            pix32: base | 4,
+            gc24: base | 5,
+            gc1: base | 6,
+            gc32: base | 7,
+            input_only: base | 8,
+        };
+        c.create_window(ids.win, 0);
+        c.request(8, 0, &words(&[ids.win], &[])); // MapWindow
+        c.request(53, 24, &words(&[ids.pix24, ids.win, 16 | 16 << 16], &[]));
+        c.request(53, 1, &words(&[ids.bitmap, ids.win, 16 | 16 << 16], &[]));
+        c.request(53, 32, &words(&[ids.pix32, ids.win, 16 | 16 << 16], &[]));
+        c.request(55, 0, &words(&[ids.gc24, ids.win, 0], &[]));
+        c.request(55, 0, &words(&[ids.gc1, ids.bitmap, 0], &[]));
+        c.request(55, 0, &words(&[ids.gc32, ids.pix32, 0], &[]));
+        let root = c.root;
+        c.request(
+            1,
+            0,
+            &words(
+                &[ids.input_only, root, 0, 10 | 10 << 16, 2 << 16, 0, 0],
+                &[],
+            ),
+        );
+        assert!(c.sync().iter().all(|e| e[0] != 0), "setup failed");
+        (c, ids)
+    }
+
+    /// PutImage body: drawable, gc, width x height at (0, 0), left-pad,
+    /// depth and `len` bytes of data
+    fn put(drawable: u32, gc: u32, w: u32, h: u32, left_pad: u8, depth: u8, len: usize) -> Vec<u8> {
+        let mut b = words(&[drawable, gc, w | h << 16, 0], &[left_pad, depth, 0, 0]);
+        b.resize(b.len() + len, 0);
+        b
+    }
+
+    /// Graphics requests need a GC of the drawable's depth; tiles must
+    /// have the GC's depth, stipples and clip masks depth 1
+    #[test]
+    fn gc_depth_must_match_the_drawable() {
+        let (mut c, i) = setup();
+        let m = Some((BAD_MATCH, 0));
+        let fresh = |n: u32| i.base | 0x100 | n;
+        let rect = |d: u32, gc: u32| words(&[d, gc, 0, 4 | 4 << 16], &[]);
+        let text = |d: u32, gc: u32| words(&[d, gc, 5 << 16], &[1, 0, b'a', 0]);
+        let cases: Vec<Case> = vec![
+            (
+                "PolyFillRectangle 24 gc on bitmap",
+                70,
+                0,
+                rect(i.bitmap, i.gc24),
+                m,
+            ),
+            (
+                "PolyFillRectangle 24 gc on pixmap",
+                70,
+                0,
+                rect(i.pix24, i.gc24),
+                None,
+            ),
+            (
+                "PolyFillRectangle 24 gc on window",
+                70,
+                0,
+                rect(i.win, i.gc24),
+                None,
+            ),
+            (
+                "PolyFillRectangle 32 gc on 32 pixmap",
+                70,
+                0,
+                rect(i.pix32, i.gc32),
+                None,
+            ),
+            (
+                "PolyFillRectangle 32 gc on window",
+                70,
+                0,
+                rect(i.win, i.gc32),
+                m,
+            ),
+            (
+                "PolyRectangle 1 gc on pixmap",
+                67,
+                0,
+                rect(i.pix24, i.gc1),
+                m,
+            ),
+            (
+                "PolyLine 1 gc on pixmap",
+                65,
+                0,
+                words(&[i.pix24, i.gc1, 0], &[]),
+                m,
+            ),
+            (
+                "PolyPoint on InputOnly",
+                64,
+                0,
+                words(&[i.input_only, i.gc24, 0], &[]),
+                m,
+            ),
+            (
+                "PolyText8 24 gc on bitmap",
+                74,
+                0,
+                text(i.bitmap, i.gc24),
+                m,
+            ),
+            (
+                "ImageText8 24 gc on 32 pixmap",
+                76,
+                1,
+                words(&[i.pix32, i.gc24, 5 << 16], b"a"),
+                m,
+            ),
+            (
+                "ClearArea on InputOnly",
+                61,
+                0,
+                words(&[i.input_only, 0, 0], &[]),
+                m,
+            ),
+            (
+                "ClearArea on window",
+                61,
+                0,
+                words(&[i.win, 0, 0], &[]),
+                None,
+            ),
+            (
+                "CopyArea with a 1 gc",
+                62,
+                0,
+                words(&[i.pix24, i.pix24, i.gc1, 0, 0, 1 | 1 << 16], &[]),
+                m,
+            ),
+            (
+                "CopyArea 24 to 24",
+                62,
+                0,
+                words(&[i.pix24, i.win, i.gc24, 0, 0, 1 | 1 << 16], &[]),
+                None,
+            ),
+            (
+                "CopyPlane bitmap to pixmap, gc of the destination",
+                63,
+                0,
+                words(&[i.bitmap, i.pix24, i.gc24, 0, 0, 1 | 1 << 16, 1], &[]),
+                None,
+            ),
+            (
+                "CopyPlane bitmap to pixmap, gc of the source",
+                63,
+                0,
+                words(&[i.bitmap, i.pix24, i.gc1, 0, 0, 1 | 1 << 16, 1], &[]),
+                m,
+            ),
+            (
+                "PutImage 24 gc on bitmap",
+                72,
+                2,
+                put(i.bitmap, i.gc24, 1, 1, 0, 1, 4),
+                m,
+            ),
+            // CreateGC: InputOnly windows have no depth
+            (
+                "CreateGC on InputOnly",
+                55,
+                0,
+                words(&[fresh(1), i.input_only, 0], &[]),
+                m,
+            ),
+            // tile (0x400) of the GC depth
+            (
+                "CreateGC bitmap tile",
+                55,
+                0,
+                words(&[fresh(2), i.win, 0x400, i.bitmap], &[]),
+                m,
+            ),
+            (
+                "CreateGC tile",
+                55,
+                0,
+                words(&[fresh(3), i.win, 0x400, i.pix24], &[]),
+                None,
+            ),
+            (
+                "ChangeGC 1 gc, bitmap tile",
+                56,
+                0,
+                words(&[i.gc1, 0x400, i.bitmap], &[]),
+                None,
+            ),
+            (
+                "ChangeGC 1 gc, 24 tile",
+                56,
+                0,
+                words(&[i.gc1, 0x400, i.pix24], &[]),
+                m,
+            ),
+            (
+                "ChangeGC 32 gc, 24 tile",
+                56,
+                0,
+                words(&[i.gc32, 0x400, i.pix24], &[]),
+                m,
+            ),
+            (
+                "ChangeGC missing tile",
+                56,
+                0,
+                words(&[i.gc24, 0x400, fresh(9)], &[]),
+                Some((BAD_PIXMAP, fresh(9))),
+            ),
+            // stipple (0x800) and clip-mask (0x80000) are bitmaps
+            (
+                "ChangeGC 24 stipple",
+                56,
+                0,
+                words(&[i.gc24, 0x800, i.pix24], &[]),
+                m,
+            ),
+            (
+                "ChangeGC bitmap stipple",
+                56,
+                0,
+                words(&[i.gc24, 0x800, i.bitmap], &[]),
+                None,
+            ),
+            (
+                "ChangeGC 24 clip-mask",
+                56,
+                0,
+                words(&[i.gc24, 0x80000, i.pix24], &[]),
+                m,
+            ),
+            (
+                "ChangeGC bitmap clip-mask",
+                56,
+                0,
+                words(&[i.gc24, 0x80000, i.bitmap], &[]),
+                None,
+            ),
+            (
+                "ChangeGC no clip-mask",
+                56,
+                0,
+                words(&[i.gc24, 0x80000, 0], &[]),
+                None,
+            ),
+            (
+                "CreateGC 32 clip-mask",
+                55,
+                0,
+                words(&[fresh(4), i.pix32, 0x80000, i.pix32], &[]),
+                m,
+            ),
+            // CopyGC between GCs of the same depth only
+            ("CopyGC 24 to 1", 57, 0, words(&[i.gc24, i.gc1, 1], &[]), m),
+            (
+                "CopyGC 24 to 24",
+                57,
+                0,
+                words(&[i.gc24, fresh(3), 1], &[]),
+                None,
+            ),
+        ];
+        run(&mut c, cases);
+        // A freed GC's depth goes with it: the id can be a GC of another depth
+        c.request(60, 0, &words(&[fresh(3)], &[]));
+        c.request(55, 0, &words(&[fresh(3), i.bitmap, 0], &[]));
+        assert!(c.sync().is_empty());
+        let cases: Vec<Case> = vec![
+            (
+                "Reused GC id on bitmap",
+                70,
+                0,
+                rect(i.bitmap, fresh(3)),
+                None,
+            ),
+            (
+                "Reused GC id on pixmap",
+                70,
+                0,
+                rect(i.pix24, fresh(3)),
+                Some((BAD_MATCH, 0)),
+            ),
+        ];
+        run(&mut c, cases);
+    }
+
+    /// PutImage data must be exactly the image, laid out as the pixmap
+    /// formats of the connection setup say; depth and left-pad must suit
+    /// the format
+    #[test]
+    fn put_image_sizes_and_formats() {
+        let (mut c, i) = setup();
+        let (m, l) = (Some((BAD_MATCH, 0)), Some((BAD_LENGTH, 0)));
+        let cases: Vec<Case> = vec![
+            // ZPixmap: depth 24 is 32 bits per pixel
+            (
+                "Z 24 3x2",
+                72,
+                2,
+                put(i.pix24, i.gc24, 3, 2, 0, 24, 24),
+                None,
+            ),
+            (
+                "Z 24 3x2 on window",
+                72,
+                2,
+                put(i.win, i.gc24, 3, 2, 0, 24, 24),
+                None,
+            ),
+            (
+                "Z 24 3x2 short",
+                72,
+                2,
+                put(i.pix24, i.gc24, 3, 2, 0, 24, 20),
+                l,
+            ),
+            (
+                "Z 24 3x2 long",
+                72,
+                2,
+                put(i.pix24, i.gc24, 3, 2, 0, 24, 28),
+                l,
+            ),
+            (
+                "Z 24 3x2 packed 24 bpp",
+                72,
+                2,
+                put(i.pix24, i.gc24, 3, 2, 0, 24, 20),
+                l,
+            ),
+            (
+                "Z 32 2x1",
+                72,
+                2,
+                put(i.pix32, i.gc32, 2, 1, 0, 32, 8),
+                None,
+            ),
+            (
+                "Z 1 33x1",
+                72,
+                2,
+                put(i.bitmap, i.gc1, 33, 1, 0, 1, 8),
+                None,
+            ),
+            (
+                "Z 1 33x1 short",
+                72,
+                2,
+                put(i.bitmap, i.gc1, 33, 1, 0, 1, 4),
+                l,
+            ),
+            ("Z 1 7x3", 72, 2, put(i.bitmap, i.gc1, 7, 3, 0, 1, 12), None),
+            (
+                "Z 1 empty",
+                72,
+                2,
+                put(i.bitmap, i.gc1, 7, 0, 0, 1, 0),
+                None,
+            ),
+            (
+                "Z left-pad",
+                72,
+                2,
+                put(i.pix24, i.gc24, 3, 2, 1, 24, 24),
+                m,
+            ),
+            (
+                "Z depth 1 on 24",
+                72,
+                2,
+                put(i.pix24, i.gc24, 1, 1, 0, 1, 4),
+                m,
+            ),
+            // XYBitmap: one bitmap with the left-pad
+            (
+                "XYBitmap 3x2 pad 5",
+                72,
+                0,
+                put(i.pix24, i.gc24, 3, 2, 5, 1, 8),
+                None,
+            ),
+            (
+                "XYBitmap 30x1 pad 5",
+                72,
+                0,
+                put(i.pix24, i.gc24, 30, 1, 5, 1, 8),
+                None,
+            ),
+            (
+                "XYBitmap 30x1 pad 5 short",
+                72,
+                0,
+                put(i.pix24, i.gc24, 30, 1, 5, 1, 4),
+                l,
+            ),
+            (
+                "XYBitmap pad 32",
+                72,
+                0,
+                put(i.pix24, i.gc24, 3, 2, 32, 1, 12),
+                m,
+            ),
+            (
+                "XYBitmap depth 24",
+                72,
+                0,
+                put(i.pix24, i.gc24, 3, 2, 0, 24, 8),
+                m,
+            ),
+            // XYPixmap: one bitmap per plane
+            (
+                "XYPixmap 24 33x1",
+                72,
+                1,
+                put(i.pix24, i.gc24, 33, 1, 0, 24, 192),
+                None,
+            ),
+            (
+                "XYPixmap 24 33x1 short",
+                72,
+                1,
+                put(i.pix24, i.gc24, 33, 1, 0, 24, 96),
+                l,
+            ),
+            (
+                "XYPixmap depth 1 on 24",
+                72,
+                1,
+                put(i.pix24, i.gc24, 1, 1, 0, 1, 4),
+                m,
+            ),
+            (
+                "Bad format",
+                72,
+                3,
+                put(i.pix24, i.gc24, 1, 1, 0, 24, 4),
+                Some((BAD_VALUE, 3)),
+            ),
+        ];
+        run(&mut c, cases);
+    }
+
+    /// The pixmap formats of the setup cover every pixmap depth
+    #[test]
+    fn pixmap_formats_cover_pixmap_depths() {
+        let formats = pixmap_formats(24);
+        assert_eq!(
+            formats,
+            vec![
+                (1, 1),
+                (4, 8),
+                (8, 8),
+                (15, 16),
+                (16, 16),
+                (24, 32),
+                (32, 32)
+            ]
+        );
+        assert!(pixmap_formats(30).contains(&(30, 32)));
+    }
+
+    /// Extension create requests take a new id in the client's range that
+    /// names no resource, core or of any extension; core create requests
+    /// see extension resources too
+    #[test]
+    fn extension_create_requests_check_their_ids() {
+        let (mut c, i) = setup();
+        let id = |e: u32| Some((BAD_ID_CHOICE, e));
+        let fresh = |n: u32| i.base | 0x200 | n;
+        let foreign = 0x100;
+        let (region, counter, picture, damage) = (fresh(1), fresh(2), fresh(3), fresh(4));
+        let solid = |pid: u32| words(&[pid, 0, 0], &[]);
+        let counter_req = |cid: u32| words(&[cid, 0, 0], &[]);
+        let barrier = |bid: u32| words(&[bid, i.win, 0, 10 << 16, 0, 0], &[]);
+        let fence = |d: u32, f: u32| words(&[d, f, 0], &[]);
+        let cases: Vec<Case> = vec![
+            // Resources the later cases collide with
+            (
+                "XFIXES CreateRegion",
+                XFIXES_MAJOR,
+                5,
+                words(&[region], &[]),
+                None,
+            ),
+            (
+                "SYNC CreateCounter",
+                SYNC_MAJOR,
+                2,
+                counter_req(counter),
+                None,
+            ),
+            (
+                "RENDER CreateSolidFill",
+                RENDER_MAJOR,
+                33,
+                solid(picture),
+                None,
+            ),
+            (
+                "DAMAGE Create",
+                DAMAGE_MAJOR,
+                1,
+                words(&[damage, i.win, 0], &[]),
+                None,
+            ),
+            // Outside the client's range
+            (
+                "XFIXES CreateRegion foreign",
+                XFIXES_MAJOR,
+                5,
+                words(&[foreign], &[]),
+                id(foreign),
+            ),
+            (
+                "SYNC CreateCounter foreign",
+                SYNC_MAJOR,
+                2,
+                counter_req(foreign),
+                id(foreign),
+            ),
+            (
+                "RENDER CreateSolidFill foreign",
+                RENDER_MAJOR,
+                33,
+                solid(foreign),
+                id(foreign),
+            ),
+            (
+                "RENDER CreateGlyphSet foreign",
+                RENDER_MAJOR,
+                17,
+                words(&[foreign, 0], &[]),
+                id(foreign),
+            ),
+            (
+                "SHM CreateSegment foreign",
+                SHM_MAJOR,
+                7,
+                words(&[foreign, 4096, 0], &[]),
+                id(foreign),
+            ),
+            (
+                "RANDR CreateLease foreign",
+                RANDR_MAJOR,
+                45,
+                words(&[i.win, foreign, 0], &[]),
+                id(foreign),
+            ),
+            // In use by another extension or the core protocol
+            (
+                "RENDER CreateSolidFill region",
+                RENDER_MAJOR,
+                33,
+                solid(region),
+                id(region),
+            ),
+            (
+                "RENDER CreateSolidFill twice",
+                RENDER_MAJOR,
+                33,
+                solid(picture),
+                id(picture),
+            ),
+            (
+                "XFIXES CreateRegion picture",
+                XFIXES_MAJOR,
+                5,
+                words(&[picture], &[]),
+                id(picture),
+            ),
+            (
+                "XFIXES CreateRegion window",
+                XFIXES_MAJOR,
+                5,
+                words(&[i.win], &[]),
+                id(i.win),
+            ),
+            (
+                "XFIXES CreatePointerBarrier region",
+                XFIXES_MAJOR,
+                31,
+                barrier(region),
+                id(region),
+            ),
+            (
+                "XFIXES CreateRegionFromWindow counter",
+                XFIXES_MAJOR,
+                7,
+                words(&[counter, i.win, 0], &[]),
+                id(counter),
+            ),
+            (
+                "SYNC CreateCounter damage",
+                SYNC_MAJOR,
+                2,
+                counter_req(damage),
+                id(damage),
+            ),
+            (
+                "SYNC CreateAlarm counter",
+                SYNC_MAJOR,
+                8,
+                words(&[counter, 0], &[]),
+                id(counter),
+            ),
+            (
+                "SYNC CreateFence pixmap",
+                SYNC_MAJOR,
+                14,
+                fence(i.win, i.pix24),
+                id(i.pix24),
+            ),
+            (
+                "SYNC CreateFence bad drawable first",
+                SYNC_MAJOR,
+                14,
+                fence(fresh(9), i.pix24),
+                Some((BAD_DRAWABLE, fresh(9))),
+            ),
+            (
+                "DAMAGE Create gc",
+                DAMAGE_MAJOR,
+                1,
+                words(&[i.gc24, i.win, 0], &[]),
+                id(i.gc24),
+            ),
+            (
+                "SHM Attach pixmap",
+                SHM_MAJOR,
+                1,
+                words(&[i.pix24, 0, 0], &[]),
+                id(i.pix24),
+            ),
+            (
+                "SHM CreatePixmap window",
+                SHM_MAJOR,
+                5,
+                words(&[i.win, i.win, 1 | 1 << 16, 24, region, 0], &[]),
+                id(i.win),
+            ),
+            (
+                "COMPOSITE CreateRegionFromBorderClip region",
+                COMPOSITE_MAJOR,
+                5,
+                words(&[region, i.win], &[]),
+                id(region),
+            ),
+            (
+                "COMPOSITE NameWindowPixmap bad window first",
+                COMPOSITE_MAJOR,
+                6,
+                words(&[fresh(9), i.gc24], &[]),
+                Some((BAD_WINDOW, fresh(9))),
+            ),
+            (
+                "COMPOSITE NameWindowPixmap gc",
+                COMPOSITE_MAJOR,
+                6,
+                words(&[i.win, i.gc24], &[]),
+                id(i.gc24),
+            ),
+            // Core create requests see extension resources
+            (
+                "CreatePixmap region",
+                53,
+                24,
+                words(&[region, i.win, 1 | 1 << 16], &[]),
+                id(region),
+            ),
+            (
+                "CreateGC counter",
+                55,
+                0,
+                words(&[counter, i.win, 0], &[]),
+                id(counter),
+            ),
+            (
+                "OpenFont picture",
+                45,
+                0,
+                words(&[picture, 5], b"fixed"),
+                id(picture),
+            ),
+            (
+                "CreateGC damage",
+                55,
+                0,
+                words(&[damage, i.win, 0], &[]),
+                id(damage),
+            ),
+        ];
+        run(&mut c, cases);
+        // Freed extension resources free their ids
+        let cases: Vec<Case> = vec![
+            (
+                "XFIXES DestroyRegion",
+                XFIXES_MAJOR,
+                10,
+                words(&[region], &[]),
+                None,
+            ),
+            (
+                "RENDER FreePicture",
+                RENDER_MAJOR,
+                7,
+                words(&[picture], &[]),
+                None,
+            ),
+            (
+                "CreatePixmap ex-region",
+                53,
+                24,
+                words(&[region, i.win, 1 | 1 << 16], &[]),
+                None,
+            ),
+            (
+                "XFIXES CreateRegion ex-picture",
+                XFIXES_MAJOR,
+                5,
+                words(&[picture], &[]),
+                None,
+            ),
+        ];
+        run(&mut c, cases);
+    }
+}

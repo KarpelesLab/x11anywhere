@@ -5444,16 +5444,16 @@ mod core_request_tests {
     use super::*;
     use std::io::Read;
 
-    struct TestClient {
+    pub(super) struct TestClient {
         stream: UnixStream,
-        resource_base: u32,
-        root: u32,
+        pub(super) resource_base: u32,
+        pub(super) root: u32,
         /// Sequence number of the last request sent
         seq: u16,
     }
 
     impl TestClient {
-        fn connect(server: &Arc<Mutex<Server>>) -> TestClient {
+        pub(super) fn connect(server: &Arc<Mutex<Server>>) -> TestClient {
             let (mut ours, theirs) = UnixStream::pair().unwrap();
             let server = Arc::clone(server);
             thread::spawn(move || {
@@ -5481,7 +5481,7 @@ mod core_request_tests {
             }
         }
 
-        fn request(&mut self, opcode: u8, detail: u8, body: &[u8]) {
+        pub(super) fn request(&mut self, opcode: u8, detail: u8, body: &[u8]) {
             self.seq = self.seq.wrapping_add(1);
             let mut req = vec![opcode, detail, 0, 0];
             req.extend_from_slice(body);
@@ -5494,7 +5494,7 @@ mod core_request_tests {
         }
 
         /// Read the next 32-byte packet (event, error or reply header)
-        fn next(&mut self) -> [u8; 32] {
+        pub(super) fn next(&mut self) -> [u8; 32] {
             let mut buf = [0u8; 32];
             self.stream.read_exact(&mut buf).unwrap();
             if buf[0] == 1 {
@@ -5506,7 +5506,7 @@ mod core_request_tests {
             buf
         }
 
-        fn create_window(&mut self, id: u32, event_mask: u32) {
+        pub(super) fn create_window(&mut self, id: u32, event_mask: u32) {
             let mut body = Vec::new();
             body.extend_from_slice(&id.to_le_bytes());
             body.extend_from_slice(&self.root.to_le_bytes());
@@ -5522,7 +5522,7 @@ mod core_request_tests {
         }
 
         /// Round trip (GetInputFocus) so earlier requests are processed
-        fn sync(&mut self) -> Vec<[u8; 32]> {
+        pub(super) fn sync(&mut self) -> Vec<[u8; 32]> {
             self.request(43, 0, &[]);
             let mut events = Vec::new();
             loop {
@@ -5535,7 +5535,7 @@ mod core_request_tests {
         }
     }
 
-    fn test_server() -> Arc<Mutex<Server>> {
+    pub(super) fn test_server() -> Arc<Mutex<Server>> {
         let backend = Box::new(crate::backend::null::NullBackend::new());
         Arc::new(Mutex::new(Server::new(backend).unwrap()))
     }
@@ -5820,7 +5820,7 @@ mod core_request_tests {
     }
 
     /// Little-endian words, followed by `tail` bytes
-    fn words(w: &[u32], tail: &[u8]) -> Vec<u8> {
+    pub(super) fn words(w: &[u32], tail: &[u8]) -> Vec<u8> {
         let mut v: Vec<u8> = w.iter().flat_map(|x| x.to_le_bytes()).collect();
         v.extend_from_slice(tail);
         v
@@ -5829,7 +5829,12 @@ mod core_request_tests {
     impl TestClient {
         /// Send a request followed by GetInputFocus; return the errors
         /// produced by the request and whether it sent a reply
-        fn try_request(&mut self, opcode: u8, detail: u8, body: &[u8]) -> (Vec<[u8; 32]>, bool) {
+        pub(super) fn try_request(
+            &mut self,
+            opcode: u8,
+            detail: u8,
+            body: &[u8],
+        ) -> (Vec<[u8; 32]>, bool) {
             self.request(opcode, detail, body);
             let seq = self.seq;
             self.request(43, 0, &[]);
