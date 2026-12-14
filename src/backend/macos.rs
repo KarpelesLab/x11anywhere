@@ -976,14 +976,13 @@ impl MacOSBackend {
     }
 
     /// Paint a window that became viewable: background (if it has one),
-    /// border, and the same for its mapped descendants
+    /// border, and the same for its mapped descendants. Top-levels get
+    /// their background too (their border is the NSWindow frame); with
+    /// background None their buffer keeps what it holds.
     fn paint_mapped_subtree(&mut self, id: usize) -> BackendResult<()> {
         let Some(data) = self.windows.get(&id) else {
             return Ok(());
         };
-        if data.parent_backend_id.is_none() {
-            return Ok(());
-        }
         if data.background != MacBackground::None {
             let rect = Rect::new(0, 0, data.width as i32, data.height as i32);
             self.paint_background(id, rect, false)?;
@@ -1403,21 +1402,25 @@ impl Backend for MacOSBackend {
     }
 
     fn map_window(&mut self, window: BackendWindow) -> BackendResult<()> {
-        unsafe {
-            if let Some(data) = self.windows.get_mut(&window.0) {
-                data.mapped = true;
-                // Only map top-level windows (child windows are rendered via parent)
-                if data.parent_backend_id.is_none() {
-                    macos_backend_map_window(self.handle, data.swift_id);
-                }
-                // Generate MapNotify event for all windows
-                self.event_queue.push(BackendEvent::MapNotify { window });
+        let Some(data) = self.windows.get_mut(&window.0) else {
+            return Ok(());
+        };
+        data.mapped = true;
+        let toplevel = data.parent_backend_id.is_none().then_some(data.swift_id);
+        self.invalidate_clip();
+        // A window becoming viewable gets its background and border
+        // painted (the server sends the Expose events); a top-level before
+        // it is shown, so it never appears without its background
+        self.paint_mapped_subtree(window.0)?;
+        // Only map top-level windows (child windows are rendered via parent)
+        if let Some(swift_id) = toplevel {
+            unsafe {
+                macos_backend_map_window(self.handle, swift_id);
             }
         }
-        self.invalidate_clip();
-        // A child becoming viewable gets its background and border painted
-        // (the server sends the Expose events)
-        self.paint_mapped_subtree(window.0)
+        // Generate MapNotify event for all windows
+        self.event_queue.push(BackendEvent::MapNotify { window });
+        Ok(())
     }
 
     fn unmap_window(&mut self, window: BackendWindow) -> BackendResult<()> {
@@ -1448,6 +1451,7 @@ impl Backend for MacOSBackend {
         config: WindowConfig,
     ) -> BackendResult<()> {
         let old_outer = self.mapped_child_outer(window.0);
+        let mut toplevel_resized = false;
         unsafe {
             if let Some(data) = self.windows.get_mut(&window.0) {
                 let x = config.x.unwrap_or(data.x);
@@ -1460,6 +1464,7 @@ impl Backend for MacOSBackend {
 
                 // Only configure the NSWindow for top-level windows
                 if data.parent_backend_id.is_none() {
+                    toplevel_resized = size_changed && data.mapped;
                     macos_backend_configure_window(
                         self.handle,
                         data.swift_id,
@@ -1501,6 +1506,12 @@ impl Backend for MacOSBackend {
             }
         }
         self.invalidate_clip();
+        // A resized top-level gets a new (white) buffer: paint its
+        // background and its mapped children again before the clients
+        // redraw on Expose
+        if toplevel_resized {
+            self.paint_mapped_subtree(window.0)?;
+        }
         // A mapped child moved or resized inside the shared buffer: repaint
         // the parent area it left and the area it covers now (the child's
         // contents do not move with it, so it is exposed)
