@@ -775,11 +775,291 @@ pub fn window_configured(
         old.width as i32 + bw2,
         old.height as i32 + bw2,
     );
+    // Moved or resized (not restacked) in its parent's backing pixmap: the
+    // window keeps what it showed, like the owner of a backing pixmap
+    if !own && !restacked && keep_contents(server, w, old, &new, gravitated) {
+        let new_rect = Rect::new(
+            new.x as i32,
+            new.y as i32,
+            new.width as i32 + 2 * new.border_width as i32,
+            new.height as i32 + 2 * new.border_width as i32,
+        );
+        let left = region::subtract(&[old_rect], &new_rect);
+        for r in &left {
+            expose_area(server, parent, *r);
+        }
+        expose_own(server, parent, &left);
+        return;
+    }
     expose_area(server, parent, old_rect);
+    expose_own(server, parent, &[old_rect]);
     if !own {
         paint_subtree(server, w);
         expose_subtree(server, w);
     }
+}
+
+/// Send Expose to `window` (in a redirected hierarchy) for the visible
+/// part of `area` (window coordinates)
+fn expose_own(server: &mut Server, window: u32, area: &[Rect]) {
+    if !server.is_viewable(Window::new(window)) {
+        return;
+    }
+    let Some(t) = target(server, window, Area::ClipByChildren, false) else {
+        return;
+    };
+    let visible: Vec<Rect> = t.clip.iter().map(|r| r.translate(-t.dx, -t.dy)).collect();
+    let exposed = region::intersect_regions(&visible, area);
+    let n = exposed.len();
+    for (i, r) in exposed.into_iter().enumerate() {
+        let ev = encode_expose_event(
+            Window::new(window),
+            r.x.max(0) as u16,
+            r.y.max(0) as u16,
+            r.w as u16,
+            r.h as u16,
+            (n - 1 - i) as u16,
+        );
+        server.deliver_to_selectors(Window::new(window), event_mask::EXPOSURE, ev);
+    }
+}
+
+/// Position and size fields of a window (x, y, width, height, border)
+type Geometry = (i16, i16, u16, u16, u16);
+
+fn set_geometry(server: &mut Server, window: Window, g: Geometry) -> Option<Geometry> {
+    let i = server.window_info.get_mut(&window)?;
+    let before = (i.x, i.y, i.width, i.height, i.border_width);
+    (i.x, i.y, i.width, i.height, i.border_width) = g;
+    Some(before)
+}
+
+/// Where a window shows in a backing pixmap: its border and its interior
+/// with the inferiors (pixmap coordinates), and its interior origin
+fn outer_target(server: &Server, root: u32, window: u32) -> (Vec<Rect>, (i32, i32)) {
+    let mut clip = Vec::new();
+    let mut origin = (0, 0);
+    for area in [Area::Border, Area::IncludeInferiors] {
+        if let Some(t) = target_in(server, root, window, area) {
+            clip.extend(t.clip);
+            origin = (t.dx, t.dy);
+        }
+    }
+    (clip, origin)
+}
+
+/// A window that does not own the backing pixmap it is drawn into was
+/// moved or resized (`old`: its state before, `gravitated`: its children
+/// moved by win-gravity, with their state before; the window tree already
+/// has the new state). Keep what it showed: its own contents where its
+/// bit-gravity puts them (none with Forget on a resize), each child's
+/// contents (inferiors included) where it moved. Only what was not kept is
+/// repainted, and exposed for the inferiors and for the window itself
+/// within the area of its old contents (ConfigureWindow exposes the
+/// rest). The caller exposes the parent area the window left. False: the
+/// contents could not be kept (the caller repaints everything).
+fn keep_contents(
+    server: &mut Server,
+    window: u32,
+    old: &WindowInfo,
+    new: &WindowInfo,
+    gravitated: &[(Window, WindowInfo)],
+) -> bool {
+    let Some(root) = backing_root(server, window) else {
+        return false;
+    };
+    let Some(pixmap) = server.ext.composite.backings.get(&root).map(|b| b.pixmap) else {
+        return false;
+    };
+    let resized = (old.width, old.height) != (new.width, new.height);
+    let wid = Window::new(window);
+    let children: Vec<u32> = server
+        .children
+        .get(&wid)
+        .map(|v| v.iter().map(|c| c.id().get()).collect())
+        .unwrap_or_default();
+
+    // The regions before the change: put the old geometry back for a while
+    let new_geometry = (new.x, new.y, new.width, new.height, new.border_width);
+    set_geometry(
+        server,
+        wid,
+        (old.x, old.y, old.width, old.height, old.border_width),
+    );
+    let mut moved_back = Vec::new();
+    for (c, before) in gravitated {
+        if let Some(i) = server.window_info.get_mut(c) {
+            moved_back.push((*c, i.x, i.y));
+            (i.x, i.y) = (before.x, before.y);
+        }
+    }
+    let own_before = target_in(server, root, window, Area::ClipByChildren);
+    let all_before = target_in(server, root, window, Area::IncludeInferiors);
+    let children_before: Vec<(Vec<Rect>, (i32, i32))> = children
+        .iter()
+        .map(|&c| outer_target(server, root, c))
+        .collect();
+    for (c, x, y) in moved_back {
+        if let Some(i) = server.window_info.get_mut(&c) {
+            (i.x, i.y) = (x, y);
+        }
+    }
+    set_geometry(server, wid, new_geometry);
+    let (Some(own_before), Some(all_before)) = (own_before, all_before) else {
+        return false;
+    };
+
+    // Snapshot of the old contents (bounding box of the visible interior)
+    let Some(bbox) = all_before.clip.iter().copied().reduce(|a, b| {
+        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
+        let (x1, y1) = (a.right().max(b.right()), a.bottom().max(b.bottom()));
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }) else {
+        return false;
+    };
+    let snap = match server
+        .backend
+        .create_pixmap(bbox.w as u16, bbox.h as u16, 24)
+    {
+        Ok(p) => p,
+        Err(e) => {
+            log::debug!("COMPOSITE: cannot keep the contents of a window: {}", e);
+            return false;
+        }
+    };
+    let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    if let Err(e) = server.backend.copy_area(
+        BackendDrawable::Pixmap(pixmap),
+        BackendDrawable::Pixmap(snap),
+        &BackendGC::default(),
+        c16(bbox.x),
+        c16(bbox.y),
+        bbox.w as u16,
+        bbox.h as u16,
+        0,
+        0,
+    ) {
+        log::debug!("COMPOSITE: cannot keep the contents of a window: {}", e);
+        let _ = server.backend.free_pixmap(snap);
+        return false;
+    }
+    // Copy `region` (old pixmap coordinates) moved by `shift`, within
+    // `visible` (new pixmap coordinates); returns what was copied
+    let copy = |server: &mut Server, region: &[Rect], shift: (i32, i32), visible: &[Rect]| {
+        let moved: Vec<Rect> = region
+            .iter()
+            .map(|r| r.translate(shift.0, shift.1))
+            .collect();
+        let dst = region::intersect_regions(&moved, visible);
+        if dst.is_empty() {
+            return dst;
+        }
+        let gc = BackendGC {
+            clip_rectangles: Some(to_rectangles(&dst)),
+            ..Default::default()
+        };
+        if let Err(e) = server.backend.copy_area(
+            BackendDrawable::Pixmap(snap),
+            BackendDrawable::Pixmap(pixmap),
+            &gc,
+            0,
+            0,
+            bbox.w as u16,
+            bbox.h as u16,
+            c16(bbox.x + shift.0),
+            c16(bbox.y + shift.1),
+        ) {
+            log::debug!("COMPOSITE: cannot keep the contents of a window: {}", e);
+        }
+        dst
+    };
+
+    let Some(own_now) = target_in(server, root, window, Area::ClipByChildren) else {
+        let _ = server.backend.free_pixmap(snap);
+        return false;
+    };
+    let moved = (own_now.dx - own_before.dx, own_now.dy - own_before.dy);
+    let gravity = if resized {
+        crate::server::dispatch::gravity_offset(
+            new.bit_gravity,
+            (old.width, old.height),
+            (new.width, new.height),
+            crate::server::dispatch::static_offset(old, new),
+        )
+    } else {
+        Some((0, 0))
+    };
+    let mut kept = Vec::new();
+    if let Some((gx, gy)) = gravity {
+        let shift = (moved.0 + gx, moved.1 + gy);
+        kept.extend(copy(server, &own_before.clip, shift, &own_now.clip));
+    }
+    for (&c, (before, origin_before)) in children.iter().zip(children_before) {
+        if before.is_empty() {
+            continue;
+        }
+        let (now, origin_now) = outer_target(server, root, c);
+        let shift = (
+            origin_now.0 - origin_before.0,
+            origin_now.1 - origin_before.1,
+        );
+        kept.extend(copy(server, &before, shift, &now));
+    }
+    let _ = server.backend.free_pixmap(snap);
+
+    // Repaint what was not kept; expose it
+    paint_border(server, window);
+    let old_contents = match gravity {
+        Some((gx, gy)) if resized => Some(Rect::new(gx, gy, old.width as i32, old.height as i32)),
+        Some(_) => Some(Rect::new(0, 0, new.width as i32, new.height as i32)),
+        None => None,
+    };
+    for u in preorder(server, window) {
+        if backing_root(server, u) != Some(root) {
+            continue;
+        }
+        if u != window {
+            let border = target_in(server, root, u, Area::Border)
+                .map(|t| region::subtract_region(&t.clip, &kept))
+                .unwrap_or_default();
+            if !border.is_empty() {
+                paint_border(server, u);
+            }
+        }
+        let Some(t) = target_in(server, root, u, Area::ClipByChildren) else {
+            continue;
+        };
+        let lost = region::subtract_region(&t.clip, &kept);
+        if lost.is_empty() {
+            continue;
+        }
+        if let Some(how) = background_fill(server, u) {
+            fill(server, t.pixmap, &lost, how);
+        }
+        let mut exposed: Vec<Rect> = lost.iter().map(|r| r.translate(-t.dx, -t.dy)).collect();
+        if u == window {
+            exposed = match old_contents {
+                Some(area) => region::intersect(&exposed, &area),
+                None => Vec::new(),
+            };
+        }
+        let n = exposed.len();
+        for (i, r) in exposed.into_iter().enumerate() {
+            let ev = encode_expose_event(
+                Window::new(u),
+                r.x.max(0) as u16,
+                r.y.max(0) as u16,
+                r.w as u16,
+                r.h as u16,
+                (n - 1 - i) as u16,
+            );
+            server.deliver_to_selectors(Window::new(u), event_mask::EXPOSURE, ev);
+        }
+    }
+    if let Some(b) = server.ext.composite.backings.get(&root) {
+        b.dirty.set(true);
+    }
+    true
 }
 
 fn resize_backing(
@@ -1587,6 +1867,68 @@ mod tests {
         s.configure_window(Window::new(0x4200), &shrink, 1).unwrap();
         assert_eq!(pixel(&mut s, win(0x4200), 1, 0), 0x55_5555);
         assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x10_4200);
+    }
+
+    #[test]
+    fn windows_inside_a_backing_keep_their_contents() {
+        let (mut s, _) = server();
+        window(&mut s, 0x4200, ROOT, 10, 10, 20, 20, 0);
+        window(&mut s, 0x4201, 0x4200, 2, 2, 6, 6, 0);
+        window(&mut s, 0x4202, 0x4201, 1, 1, 2, 2, 0);
+        redirect(&mut s, 1, 0x4200, MANUAL);
+        fill(&mut s, 0x4201, 0x44_4444, (0, 0, 6, 6));
+        fill(&mut s, 0x4201, 0x55_5555, (5, 5, 1, 1));
+        fill(&mut s, 0x4202, 0x66_6666, (0, 0, 2, 2));
+        s.take_client_events(1);
+        // Moved: everything kept, nothing exposed but the uncovered parent
+        let to = WindowChanges {
+            x: Some(10),
+            y: Some(4),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x4201), &to, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4201), 0, 0), 0x44_4444);
+        assert_eq!(pixel(&mut s, win(0x4201), 5, 5), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4202), 0, 0), 0x66_6666);
+        let events = s.take_client_events(1);
+        let exposed =
+            |events: &[Vec<u8>], w: u32| events.iter().any(|e| e[0] == 12 && r32(e, 4) == w);
+        assert!(exposed(&events, 0x4200));
+        assert!(!exposed(&events, 0x4201));
+        assert!(!exposed(&events, 0x4202));
+        // The parent area it left shows the parent's background
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 3), 0x10_4200);
+        // Grown with NorthWest bit gravity: contents kept, the new area
+        // painted and exposed
+        s.window_info
+            .get_mut(&Window::new(0x4201))
+            .unwrap()
+            .bit_gravity = 1;
+        let grow = WindowChanges {
+            width: Some(8),
+            height: Some(8),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x4201), &grow, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4201), 0, 0), 0x44_4444);
+        assert_eq!(pixel(&mut s, win(0x4201), 5, 5), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4202), 1, 1), 0x66_6666);
+        assert_eq!(pixel(&mut s, win(0x4201), 7, 7), 0x10_4201);
+        let events = s.take_client_events(1);
+        assert!(exposed(&events, 0x4201));
+        assert!(!exposed(&events, 0x4202));
+        // Forget: the window is repainted (and exposed by ConfigureWindow)
+        s.window_info
+            .get_mut(&Window::new(0x4201))
+            .unwrap()
+            .bit_gravity = 0;
+        let shrink = WindowChanges {
+            width: Some(7),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x4201), &shrink, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4201), 0, 0), 0x10_4201);
+        assert_eq!(pixel(&mut s, win(0x4202), 1, 1), 0x66_6666);
     }
 
     #[test]
