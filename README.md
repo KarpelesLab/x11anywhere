@@ -131,6 +131,7 @@ x11anywhere -display 1 -security strict
 - `-tcp` - Listen on TCP socket (port 6000 + display)
 - `-unix` - Listen on Unix socket (default on Unix)
 - `-security <level>` - Security level (permissive, default, strict)
+- `-show-root` - Show the X root window contents (background set by e.g. `xsetroot`) behind the X windows; X11 backend only (an upstream desktop-type window kept below the X windows), off by default
 - `-list-backends` - List available backends
 - `-h, --help` - Show help
 
