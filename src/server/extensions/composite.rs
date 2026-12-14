@@ -1090,14 +1090,101 @@ fn redirection_changed(server: &mut Server, keys: &[(u32, bool)]) {
         .iter()
         .map(|&w| (w, server.ext.composite.backings.contains_key(&w)))
         .collect();
-    sync_backings(server);
+    // Newly redirected windows start with what their native windows show
+    // (read before these are hidden)
+    let mut kept = HashSet::new();
+    for w in sync_backings(server) {
+        kept.extend(copy_native_contents(server, w));
+    }
     for &w in &affected {
         update_native(server, w);
         let now = server.ext.composite.backings.contains_key(&w);
         if before.get(&w) != Some(&now) {
-            expose_subtree(server, w);
+            for x in preorder(server, w) {
+                if !kept.contains(&x) {
+                    expose_window(server, x);
+                }
+            }
         }
     }
+}
+
+/// Send Expose for the whole of a viewable InputOutput window
+fn expose_window(server: &mut Server, window: u32) {
+    let w = Window::new(window);
+    if !server.is_viewable(w) {
+        return;
+    }
+    let Some(info) = server.window_info.get(&w) else {
+        return;
+    };
+    if info.class == WindowClass::InputOnly {
+        return;
+    }
+    let ev = encode_expose_event(w, 0, 0, info.width, info.height, 0);
+    server.deliver_to_selectors(w, event_mask::EXPOSURE, ev);
+}
+
+/// Copy what the native windows of the hierarchy drawn into the backing
+/// pixmap of `root` show into it (GetImage of each native window, PutImage
+/// into its visible part); returns the windows whose contents were kept.
+/// Native windows that are hidden or cannot be read are left out (the
+/// caller exposes them).
+fn copy_native_contents(server: &mut Server, root: u32) -> Vec<u32> {
+    let mut kept = Vec::new();
+    for w in preorder(server, root) {
+        if backing_root(server, w) != Some(root) || server.ext.composite.hidden.contains(&w) {
+            continue;
+        }
+        let Some(info) = server.window_info.get(&Window::new(w)) else {
+            continue;
+        };
+        if !server.is_viewable(Window::new(w)) || info.class == WindowClass::InputOnly {
+            continue;
+        }
+        let (width, height) = (info.width, info.height);
+        let Some(&native) = server.windows.get(&Window::new(w)) else {
+            continue;
+        };
+        let Some(t) = target_in(server, root, w, Area::ClipByChildren) else {
+            continue;
+        };
+        if t.clip.is_empty() || width == 0 || height == 0 {
+            kept.push(w);
+            continue;
+        }
+        let image =
+            server
+                .backend
+                .get_image(BackendDrawable::Window(native), 0, 0, width, height, !0, 2);
+        let (depth, _, data) = match image {
+            Ok(image) => image,
+            Err(e) => {
+                log::debug!("COMPOSITE: cannot read a redirected window: {}", e);
+                continue;
+            }
+        };
+        let gc = BackendGC {
+            clip_rectangles: Some(to_rectangles(&t.clip)),
+            ..Default::default()
+        };
+        let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        match server.backend.put_image(
+            BackendDrawable::Pixmap(t.pixmap),
+            &gc,
+            width,
+            height,
+            c16(t.dx),
+            c16(t.dy),
+            depth,
+            2,
+            &data,
+        ) {
+            Ok(()) => kept.push(w),
+            Err(e) => log::debug!("COMPOSITE: cannot keep a redirected window: {}", e),
+        }
+    }
+    kept
 }
 
 fn release_overlay(server: &mut Server, client: u32) {
@@ -1365,17 +1452,20 @@ mod tests {
         let (mut s, mapped) = server();
         window(&mut s, 0x4200, ROOT, 10, 10, 6, 4, 1);
         assert!(mapped.lock().unwrap().contains(&native(&s, 0x4200)));
+        fill(&mut s, 0x4200, 0x10_4200, (0, 0, 6, 4));
+        fill(&mut s, 0x4200, 0x77_7777, (5, 3, 1, 1));
         redirect(&mut s, 2, ROOT, MANUAL);
-        // The native window is hidden, the backing pixmap holds the
-        // background and border; the client is asked to redraw
+        // The native window is hidden, the backing pixmap holds its
+        // border and what the native window showed: no Expose
         assert!(!mapped.lock().unwrap().contains(&native(&s, 0x4200)));
         assert!(has_backing(&s, Window::new(0x4200)));
-        assert!(exposed(&mut s, 0x4200));
+        assert!(!exposed(&mut s, 0x4200));
         assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x10_4200);
+        assert_eq!(pixel(&mut s, win(0x4200), 5, 3), 0x77_7777);
         // Drawing lands in the pixmap, not in the native window
         fill(&mut s, 0x4200, 0x12_3456, (1, 1, 2, 1));
         assert_eq!(pixel(&mut s, win(0x4200), 2, 1), 0x12_3456);
-        assert_eq!(native_pixel(&mut s, 0x4200, 2, 1), 0);
+        assert_eq!(native_pixel(&mut s, 0x4200, 2, 1), 0x10_4200);
         // NameWindowPixmap: the backing pixmap itself, border included
         let mut d = 0x4200u32.to_le_bytes().to_vec();
         d.extend(0x40_0001u32.to_le_bytes());
@@ -1409,6 +1499,8 @@ mod tests {
         let (mut s, mapped) = server();
         window(&mut s, 0x4200, ROOT, 10, 10, 6, 4, 0);
         window(&mut s, 0x4201, 0x4200, 2, 1, 2, 2, 1);
+        // What the child shows natively is kept in the backing pixmap
+        fill(&mut s, 0x4201, 0x10_4201, (0, 0, 2, 2));
         redirect(&mut s, 1, 0x4200, AUTOMATIC);
         // The window stays shown natively, its child is drawn off-screen
         assert!(mapped.lock().unwrap().contains(&native(&s, 0x4200)));
