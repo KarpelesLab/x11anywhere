@@ -2148,8 +2148,8 @@ impl Server {
 
     /// `window` was resized from `old` to `new`: move its children by
     /// their win-gravity (GravityNotify) and unmap those with Unmap
-    /// gravity (UnmapNotify from-configure). Returns the moved children
-    /// with their previous state.
+    /// gravity (UnmapNotify from-configure). Returns the moved and the
+    /// unmapped children with their previous state.
     fn gravitate_children(
         &mut self,
         window: Window,
@@ -2166,6 +2166,10 @@ impl Server {
             };
             let Some((dx, dy)) = gravity_offset(info.win_gravity, old_size, new_size, fixed) else {
                 self.unmap_window_from(child, true)?;
+                if info.mapped {
+                    // COMPOSITE: its old area in the parent is not kept
+                    moved.push((child, info));
+                }
                 continue;
             };
             if (dx, dy) == (0, 0) {

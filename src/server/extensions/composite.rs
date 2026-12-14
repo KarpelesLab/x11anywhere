@@ -728,7 +728,8 @@ pub fn window_unmapped(server: &mut Server, parent: Window, rect: (i32, i32, i32
 }
 
 /// A window was configured (`old` = its state before; `moved` = the
-/// children its resize moved by win-gravity, with their previous state):
+/// children its resize moved or unmapped by win-gravity, with their
+/// previous state):
 /// reallocate its backing pixmap if it has one and was resized (keeping
 /// the contents by bit-gravity and the children's contents), and
 /// repaint/expose what moved inside a redirected hierarchy
@@ -797,6 +798,25 @@ pub fn window_configured(
         paint_subtree(server, w);
         expose_subtree(server, w);
     }
+}
+
+/// Former outer rectangles (parent coordinates) of the children a resize
+/// unmapped (win-gravity Unmap): in `gravitated`, mapped before and not now.
+/// Their area in the parent is not kept: it is repainted and exposed.
+fn unmapped_children(server: &Server, gravitated: &[(Window, WindowInfo)]) -> Vec<Rect> {
+    gravitated
+        .iter()
+        .filter(|(c, before)| before.mapped && server.window_info.get(c).is_some_and(|i| !i.mapped))
+        .map(|(_, b)| {
+            let b2 = 2 * b.border_width as i32;
+            Rect::new(
+                b.x as i32,
+                b.y as i32,
+                b.width as i32 + b2,
+                b.height as i32 + b2,
+            )
+        })
+        .collect()
 }
 
 /// Send Expose to `window` (in a redirected hierarchy) for the visible
@@ -905,9 +925,15 @@ fn keep_contents(
         }
     }
     set_geometry(server, wid, new_geometry);
-    let (Some(own_before), Some(all_before)) = (own_before, all_before) else {
+    let (Some(mut own_before), Some(all_before)) = (own_before, all_before) else {
         return false;
     };
+    // What children unmapped by the resize showed is not the window's own
+    let gone: Vec<Rect> = unmapped_children(server, gravitated)
+        .iter()
+        .map(|r| r.translate(own_before.dx, own_before.dy))
+        .collect();
+    own_before.clip = region::subtract_region(&own_before.clip, &gone);
 
     // Snapshot of the old contents (bounding box of the visible interior)
     let Some(bbox) = all_before.clip.iter().copied().reduce(|a, b| {
@@ -1151,7 +1177,13 @@ fn resize_backing(
     );
     if let Some((x, y)) = offset {
         let interior = Rect::new(old_bw, old_bw, old.width as i32, old.height as i32);
-        let own: Vec<Rect> = children.iter().map(|(_, before, _)| *before).collect();
+        // Children unmapped by the resize do not leave their pixels
+        let gone = unmapped_children(server, moved);
+        let own: Vec<Rect> = children
+            .iter()
+            .map(|(_, before, _)| *before)
+            .chain(gone.iter().map(|r| r.translate(old_bw, old_bw)))
+            .collect();
         let (dx, dy) = (bw + x - old_bw, bw + y - old_bw);
         let src: Vec<Rect> = region::subtract_region(&[interior], &own)
             .into_iter()
@@ -1162,6 +1194,9 @@ fn resize_backing(
             .unwrap_or_default();
         let clip = region::intersect_regions(&src, &visible);
         copy(server, &clip, interior, (bw + x, bw + y));
+        // Their area (repainted with the background) is exposed
+        let lost: Vec<Rect> = gone.iter().map(|r| r.translate(x, y)).collect();
+        expose_own(server, window, &lost);
     }
     // The children keep their contents where their win gravity put them
     for (c, before, now) in children {
@@ -1632,6 +1667,7 @@ mod tests {
     use crate::backend::null::NullBackend;
     use crate::protocol::{Drawable, GContext, Pixmap, VisualID};
     use crate::server::dispatch::{WindowAttributes, WindowChanges};
+    use crate::server::extensions::wire::r16;
     use std::sync::{Arc, Mutex};
 
     type Mapped = Arc<Mutex<HashSet<usize>>>;
@@ -1972,6 +2008,56 @@ mod tests {
         let ev = s.take_client_events(1);
         assert!(!ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4201));
         assert!(!ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4202));
+    }
+
+    /// A child unmapped by its parent's resize (Unmap win-gravity) leaves
+    /// no pixels in the parent's kept contents, whether the parent owns the
+    /// backing pixmap or is drawn into an ancestor's
+    #[test]
+    fn unmap_gravity_child_leaves_no_pixels() {
+        for nested in [false, true] {
+            let (mut s, _) = server();
+            let p = if nested {
+                window(&mut s, 0x4300, ROOT, 0, 0, 30, 30, 0);
+                window(&mut s, 0x4200, 0x4300, 2, 2, 10, 10, 0);
+                redirect(&mut s, 1, 0x4300, MANUAL);
+                0x4200
+            } else {
+                window(&mut s, 0x4200, ROOT, 10, 10, 10, 10, 0);
+                redirect(&mut s, 1, 0x4200, MANUAL);
+                0x4200
+            };
+            window(&mut s, 0x4201, p, 6, 6, 2, 2, 0);
+            s.window_info
+                .get_mut(&Window::new(0x4201))
+                .unwrap()
+                .win_gravity = 0;
+            fill(&mut s, p, 0x44_4444, (0, 0, 10, 10));
+            fill(&mut s, 0x4201, 0x55_5555, (0, 0, 2, 2));
+            assert_eq!(pixel(&mut s, win(p), 6, 6), 0x55_5555);
+            s.take_client_events(1);
+            // SouthEast bit gravity: the old contents move by (-4, -4)
+            s.window_info.get_mut(&Window::new(p)).unwrap().bit_gravity = 9;
+            let shrink = WindowChanges {
+                width: Some(6),
+                height: Some(6),
+                ..Default::default()
+            };
+            s.configure_window(Window::new(p), &shrink, 1).unwrap();
+            assert!(!s.window_info[&Window::new(0x4201)].mapped);
+            // The parent's own contents moved; where the child was shows
+            // the parent's background, and is exposed
+            assert_eq!(pixel(&mut s, win(p), 1, 1), 0x44_4444, "nested {nested}");
+            assert_eq!(pixel(&mut s, win(p), 2, 2), 0x10_4200, "nested {nested}");
+            assert_eq!(pixel(&mut s, win(p), 3, 3), 0x10_4200, "nested {nested}");
+            let ev = s.take_client_events(1);
+            let covers = |e: &Vec<u8>| {
+                let (x, y) = (r16(e, 8), r16(e, 10));
+                let (w, h) = (r16(e, 12), r16(e, 14));
+                e[0] == 12 && r32(e, 4) == p && x <= 2 && y <= 2 && x + w >= 4 && y + h >= 4
+            };
+            assert!(ev.iter().any(covers), "nested {nested}");
+        }
     }
 
     #[test]
