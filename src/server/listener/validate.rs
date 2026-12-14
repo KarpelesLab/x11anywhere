@@ -919,7 +919,8 @@ pub fn check_extension_request(
 }
 
 /// Whether graphics request `opcode` reads or draws a window that has no
-/// backend surface (the root window), so there is nothing to do
+/// backend surface (the root window when its contents could not be
+/// allocated), so there is nothing to do
 pub fn draws_on_unbacked_window(server: &Server, opcode: u8, data: &[u8]) -> bool {
     let d = Body(data);
     let drawables: &[usize] = match opcode {
@@ -929,7 +930,7 @@ pub fn draws_on_unbacked_window(server: &Server, opcode: u8, data: &[u8]) -> boo
     };
     drawables.iter().any(|&off| {
         let window = Window::new(d.u32(off));
-        server.window_info.contains_key(&window) && !server.windows.contains_key(&window)
+        server.window_info.contains_key(&window) && server.window_drawable(window).is_none()
     })
 }
 

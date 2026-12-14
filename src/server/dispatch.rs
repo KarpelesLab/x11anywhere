@@ -4385,6 +4385,7 @@ impl Server {
             _ => false,
         };
         if resized {
+            self.resize_root_backing(width, height);
             self.notify_structure(root, |ev| {
                 encode_configure_notify(ev, root, Window::NONE, 0, 0, width, height, 0, false)
             });

@@ -287,6 +287,21 @@ impl Backend for NullBackend {
         if gc.function != GCFunction::Copy || gc.fill_style != FillStyle::Solid {
             return Ok(());
         }
+        if gc.foreground & 0xff_ffff == 0 {
+            // Unwritten pixels read as 0: forget the covered ones (cheap
+            // for large fills such as the initial root background)
+            let (x0, y0) = (x as i32, y as i32);
+            let (x1, y1) = (x0 + width as i32, y0 + height as i32);
+            pixels.retain(|&(d, px, py), _| {
+                d != drawable
+                    || px < x0
+                    || py < y0
+                    || px >= x1
+                    || py >= y1
+                    || !Self::clipped_in(gc, px, py)
+            });
+            return Ok(());
+        }
         for py in y as i32..y as i32 + height as i32 {
             for px in x as i32..x as i32 + width as i32 {
                 if Self::clipped_in(gc, px, py) {

@@ -13,6 +13,7 @@ pub mod dispatch;
 pub mod extensions;
 mod keyboard;
 pub mod listener;
+mod root;
 pub mod text;
 
 use crate::backend::region::{Area, Rect};
@@ -277,6 +278,9 @@ pub struct Server {
     /// Root backend window
     root_backend_window: Option<BackendWindow>,
 
+    /// Contents of the root window (see `root.rs`)
+    root: root::RootBacking,
+
     /// Next resource ID to allocate
     next_resource_id: u32,
 
@@ -415,6 +419,7 @@ impl Server {
             render: Default::default(),
             root_window,
             root_backend_window: None,
+            root: root::RootBacking::default(),
             next_resource_id: 0x200, // Start after reserved IDs
             atom_names: HashMap::new(),
             atom_ids: HashMap::new(),
@@ -461,6 +466,7 @@ impl Server {
         let mut root_info = WindowInfo::new(Window::NONE, 0, 0, screen.width, screen.height, 0);
         root_info.mapped = true;
         server.window_info.insert(root_window, root_info);
+        server.init_root_backing();
 
         // Register predefined atoms
         server.init_predefined_atoms();
@@ -1163,10 +1169,11 @@ impl Server {
             return Ok(());
         }
         let (w, h) = ((cx1 - cx0) as u16, (cy1 - cy0) as u16);
-        // Redirected windows are cleared in their backing pixmap
-        let redirected =
-            extensions::composite::clear_area(self, window, cx0 as i16, cy0 as i16, w, h);
-        if !redirected {
+        if window == self.root_window {
+            self.paint_root_background(cx0 as i16, cy0 as i16, w, h);
+            self.backend.flush()?;
+        } else if !extensions::composite::clear_area(self, window, cx0 as i16, cy0 as i16, w, h) {
+            // (redirected windows are cleared in their backing pixmap)
             if let Some(&backend_window) = self.windows.get(&window) {
                 self.backend
                     .clear_area(backend_window, cx0 as i16, cy0 as i16, w, h)?;
@@ -1523,6 +1530,47 @@ impl Server {
         Ok((self.get_backend_drawable(drawable)?, 0, 0))
     }
 
+    /// Source of a CopyArea/CopyPlane: the backend drawable and the
+    /// position of (`x`, `y`) in it, and a temporary pixmap to release
+    /// with `release_copy_source`. The root copied with an IncludeInferiors
+    /// GC is read as the screen (its contents and the windows on it).
+    #[allow(clippy::type_complexity)]
+    fn copy_source(
+        &mut self,
+        drawable: Drawable,
+        gc: GContext,
+        x: i16,
+        y: i16,
+        width: u16,
+        height: u16,
+    ) -> Result<
+        ((crate::backend::BackendDrawable, i16, i16), Option<usize>),
+        Box<dyn Error + Send + Sync>,
+    > {
+        let inferiors = self.gcs.get(&gc).is_some_and(|g| g.subwindow_mode == 1);
+        if inferiors && drawable == Drawable::Window(self.root_window) {
+            if let Some(temp) = self.root_source(x, y, width, height)? {
+                return Ok((
+                    (crate::backend::BackendDrawable::Pixmap(temp), 0, 0),
+                    Some(temp),
+                ));
+            }
+        }
+        let (src, dx, dy) = self.read_target(drawable)?;
+        Ok(((src, shift(x, dx), shift(y, dy)), None))
+    }
+
+    /// Free the temporary pixmap of `copy_source`
+    fn release_copy_source(
+        &mut self,
+        temp: Option<usize>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        if let Some(temp) = temp {
+            self.backend.free_pixmap(temp)?;
+        }
+        Ok(())
+    }
+
     /// `gc` for drawing into a backing pixmap at `t`: clip (rectangles or
     /// mask) intersected with the window's visible part, tile/stipple and
     /// clip origins offset. None: nothing remains visible.
@@ -1803,22 +1851,24 @@ impl Server {
         if !self.gcs.contains_key(&gc) {
             return Err("Invalid GC".into());
         }
-        let (backend_src, sdx, sdy) = self.read_target(src_drawable)?;
+        let (src, temp) = self.copy_source(src_drawable, gc, src_x, src_y, width, height)?;
         let Some(t) = self.draw_target(dst_drawable, gc)? else {
-            return Ok(());
+            return self.release_copy_source(temp);
         };
         let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
-        self.backend.copy_area(
-            backend_src,
+        let result = self.backend.copy_area(
+            src.0,
             t.drawable,
             backend_gc,
-            shift(src_x, sdx),
-            shift(src_y, sdy),
+            src.1,
+            src.2,
             width,
             height,
             t.x(dst_x),
             t.y(dst_y),
-        )?;
+        );
+        self.release_copy_source(temp)?;
+        result?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1842,23 +1892,25 @@ impl Server {
         if !self.gcs.contains_key(&gc) {
             return Err("Invalid GC".into());
         }
-        let (backend_src, sdx, sdy) = self.read_target(src_drawable)?;
+        let (src, temp) = self.copy_source(src_drawable, gc, src_x, src_y, width, height)?;
         let Some(t) = self.draw_target(dst_drawable, gc)? else {
-            return Ok(());
+            return self.release_copy_source(temp);
         };
         let backend_gc = t.gc.as_ref().unwrap_or(&self.gcs[&gc]);
-        self.backend.copy_plane(
-            backend_src,
+        let result = self.backend.copy_plane(
+            src.0,
             t.drawable,
             backend_gc,
-            shift(src_x, sdx),
-            shift(src_y, sdy),
+            src.1,
+            src.2,
             width,
             height,
             t.x(dst_x),
             t.y(dst_y),
             plane,
-        )?;
+        );
+        self.release_copy_source(temp)?;
+        result?;
         self.backend.flush()?;
         Ok(())
     }
@@ -1928,6 +1980,10 @@ impl Server {
         plane_mask: u32,
         format: u8,
     ) -> Result<(u8, u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
+        // The root reads as the screen: its contents and the windows on it
+        if drawable == Drawable::Window(self.root_window) {
+            return self.get_root_image(x, y, width, height, plane_mask, format);
+        }
         let (backend_drawable, dx, dy) = self.read_target(drawable)?;
         self.backend.get_image(
             backend_drawable,
@@ -2361,10 +2417,9 @@ impl Server {
         drawable: Drawable,
     ) -> Result<crate::backend::BackendDrawable, Box<dyn Error + Send + Sync>> {
         match drawable {
-            Drawable::Window(w) => match self.windows.get(&w) {
-                Some(backend_window) => {
-                    Ok(crate::backend::BackendDrawable::Window(*backend_window))
-                }
+            // The root window is drawn into its server-side contents
+            Drawable::Window(w) => match self.window_drawable(w) {
+                Some(d) => Ok(d),
                 None => Err("Invalid window".into()),
             },
             Drawable::Pixmap(p) => {

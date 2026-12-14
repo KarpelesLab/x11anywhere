@@ -491,10 +491,8 @@ fn decode_pixel(format: Format, depth: u8, p: u32) -> u32 {
 
 fn backend_drawable(server: &Server, target: &Target) -> Option<BackendDrawable> {
     match target {
-        Target::Window(w) => server
-            .windows
-            .get(&Window::new(*w))
-            .map(|bw| BackendDrawable::Window(*bw)),
+        // (the root window has server-side contents)
+        Target::Window(w) => server.window_drawable(Window::new(*w)),
         Target::Pixmap { backend, .. } => Some(BackendDrawable::Pixmap(*backend)),
     }
 }
@@ -1267,6 +1265,11 @@ impl DstBuf {
         // IncludeInferiors: draw into the mapped descendants as well
         if let (true, Target::Window(w)) = (self.inferiors, &self.target) {
             for (child, r) in mapped_descendants(server, *w) {
+                // Windows hidden by a manual COMPOSITE redirection are not
+                // on the screen: drawing does not go through them
+                if super::composite::hidden(server, Window::new(child)) {
+                    continue;
+                }
                 let depth = server
                     .drawable_geometry(Drawable::Window(Window::new(child)))
                     .map(|g| g.2);

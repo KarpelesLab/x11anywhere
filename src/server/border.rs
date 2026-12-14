@@ -152,6 +152,11 @@ impl Server {
         if let Some(info) = self.window_info.get_mut(&window) {
             info.background = background_attribute(attrs);
         }
+        if window == self.root_window {
+            // Painted into the server-side root contents (see root.rs)
+            self.set_root_background(attrs.background_pixel, attrs.background_pixmap);
+            return Ok(());
+        }
         let Some(&backend_window) = self.windows.get(&window) else {
             return Ok(());
         };
