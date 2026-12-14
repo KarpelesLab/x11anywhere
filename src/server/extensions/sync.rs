@@ -155,7 +155,7 @@ impl SyncState {
         self.waits.contains_key(&client)
     }
 
-    fn id_in_use(&self, id: u32) -> bool {
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
         id == 0
             || self.counters.contains_key(&id)
             || self.alarms.contains_key(&id)
@@ -424,13 +424,6 @@ pub fn client_gone(server: &mut Server, client: u32) {
     }
 }
 
-impl Server {
-    /// Whether `id` names a SYNC counter, alarm or fence
-    pub(crate) fn sync_id_in_use(&self, id: u32) -> bool {
-        id != 0 && self.ext.sync.id_in_use(id)
-    }
-}
-
 fn owned<T>(map: &HashMap<u32, T>, client: u32, owner: impl Fn(&T) -> u32) -> Vec<u32> {
     map.iter()
         .filter(|(_, v)| owner(v) == client)
@@ -570,7 +563,7 @@ pub fn handle(
         2 => {
             // CreateCounter: id, initial value
             let id = r32(data, 0);
-            if server.ext.sync.id_in_use(id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             let value = r64(data, 4);
@@ -655,7 +648,7 @@ pub fn handle(
         8 => {
             // CreateAlarm: id, value-mask, values
             let id = r32(data, 0);
-            if server.ext.sync.id_in_use(id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             let mut alarm = Alarm {
@@ -763,7 +756,7 @@ pub fn handle(
             if super::drawable_geometry(server, drawable).is_none() {
                 return out.extend(bad(err::BAD_DRAWABLE, drawable));
             }
-            if server.ext.sync.id_in_use(id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             server.ext.sync.fences.insert(

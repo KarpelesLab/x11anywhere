@@ -22,7 +22,7 @@ pub(crate) mod render;
 mod shape;
 mod shm;
 mod sync;
-mod wire;
+pub(crate) mod wire;
 mod xfixes;
 mod xinput;
 mod xkb;
@@ -76,6 +76,18 @@ pub struct ExtState {
 }
 
 impl ExtState {
+    /// Whether `id` names a resource of an extension: SHM segments, damage
+    /// objects, XFIXES regions and barriers, SYNC counters, alarms and
+    /// fences, RANDR modes (RENDER pictures and glyph sets are in
+    /// `Server::render`)
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.shm.id_in_use(id)
+            || self.damage.id_in_use(id)
+            || self.xfixes.id_in_use(id)
+            || self.sync.id_in_use(id)
+            || self.randr.id_in_use(id)
+    }
+
     /// Release everything owned by a disconnected client (SHM segments,
     /// damage objects, regions, selections, cursor hides).
     pub fn client_disconnected(&mut self, client: u32) {
@@ -710,21 +722,11 @@ pub fn handle_extension_request<S: Write>(
 /// does not have, `BadLength` for requests shorter than their fixed part.
 /// RENDER validates its own requests.
 fn request_check(major: u8, minor: u8, seq: u16, len: usize) -> Option<Vec<u8>> {
-    use crate::protocol::limits::{ext_request_min_len, Ext};
-    let ext = match major {
-        SHAPE_MAJOR => Ext::Shape,
-        SHM_MAJOR => Ext::Shm,
-        XI_MAJOR => Ext::XInput,
-        XTEST_MAJOR => Ext::XTest,
-        BIG_REQUESTS_MAJOR => Ext::BigRequests,
-        SYNC_MAJOR => Ext::Sync,
-        XKB_MAJOR => Ext::Xkb,
-        XFIXES_MAJOR => Ext::XFixes,
-        RANDR_MAJOR => Ext::RandR,
-        COMPOSITE_MAJOR => Ext::Composite,
-        DAMAGE_MAJOR => Ext::Damage,
-        RENDER_MAJOR => return None,
-        _ => {
+    use crate::protocol::limits::ext_request_min_len;
+    let ext = match limits_ext(major) {
+        Some(ext) => ext,
+        None if major == RENDER_MAJOR => return None,
+        None => {
             log::debug!("Request for unknown major opcode {}", major);
             return Some(wire::error(
                 wire::err::BAD_REQUEST,
@@ -748,6 +750,31 @@ fn request_check(major: u8, minor: u8, seq: u16, len: usize) -> Option<Vec<u8>> 
         code
     );
     Some(wire::error(code, seq, 0, minor as u16, major))
+}
+
+/// The `protocol::limits` table of an extension (RENDER has none: it
+/// validates its own requests)
+fn limits_ext(major: u8) -> Option<crate::protocol::limits::Ext> {
+    use crate::protocol::limits::Ext;
+    Some(match major {
+        SHAPE_MAJOR => Ext::Shape,
+        SHM_MAJOR => Ext::Shm,
+        XI_MAJOR => Ext::XInput,
+        XTEST_MAJOR => Ext::XTest,
+        BIG_REQUESTS_MAJOR => Ext::BigRequests,
+        SYNC_MAJOR => Ext::Sync,
+        XKB_MAJOR => Ext::Xkb,
+        XFIXES_MAJOR => Ext::XFixes,
+        RANDR_MAJOR => Ext::RandR,
+        COMPOSITE_MAJOR => Ext::Composite,
+        DAMAGE_MAJOR => Ext::Damage,
+        _ => return None,
+    })
+}
+
+/// Size of the fixed part of extension request `major`/`minor`, if known
+pub(crate) fn request_min_len(major: u8, minor: u8) -> Option<usize> {
+    crate::protocol::limits::ext_request_min_len(limits_ext(major)?, minor)
 }
 
 /// Handle BIG-REQUESTS extension
@@ -2959,7 +2986,10 @@ mod tests {
         assert!(randr(&s, 17, &mode.to_le_bytes()).is_empty());
         assert_eq!(randr(&s, 17, &mode.to_le_bytes())[1], RANDR_ERROR_BASE + 2);
         // Leases are not supported
-        assert_eq!(randr(&s, 45, &le(&[&root, &[0; 8]]))[1], 8);
+        assert_eq!(
+            randr(&s, 45, &le(&[&root, &0x200_0001u32.to_le_bytes(), &[0; 4]]))[1],
+            8
+        );
         assert_eq!(randr(&s, 46, &[0; 8])[1], RANDR_ERROR_BASE + 4);
         // Offload not supported
         let p = le(&[

@@ -174,6 +174,11 @@ pub struct RenderState {
 }
 
 impl RenderState {
+    /// Whether `id` names a picture or a glyph set
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.pictures.contains_key(&id) || self.glyphset_ids.contains_key(&id)
+    }
+
     fn pixmap_in_use(&self, backend: usize) -> bool {
         self.pictures
             .values()
@@ -1325,6 +1330,18 @@ pub fn handle(
     data: &[u8],
     out: &mut Vec<u8>,
 ) {
+    // Requests creating a picture, glyph set or cursor: its id first
+    let creates = matches!(minor, 4 | 17 | 18 | 27 | 31 | 33..=36);
+    if creates && server.resource_id_in_use(r32(data, 0)) {
+        let id = r32(data, 0);
+        return out.extend(error(
+            err::BAD_ID_CHOICE,
+            seq,
+            id,
+            minor as u16,
+            RENDER_MAJOR,
+        ));
+    }
     let res = match minor {
         0 => {
             out.extend(encode_query_version(seq));
@@ -2843,18 +2860,18 @@ mod tests {
     #[test]
     fn alpha_map_write_and_read() {
         let mut s = server();
-        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        pixmap_picture(&mut s, 0x10, 0x2f, 4, 1, 32);
         pixmap_picture(&mut s, 0x11, 0x21, 4, 1, 8);
         pixmap_picture(&mut s, 0x12, 0x22, 4, 1, 32);
         // A window picture or the picture itself is not a valid alpha map
         let bad = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &2u32.to_le_bytes(),
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
         ]);
         assert_eq!(req(&mut s, 5, &bad)[1], err::BAD_MATCH);
         let bad = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &2u32.to_le_bytes(),
             &0x99u32.to_le_bytes(),
         ]);
@@ -2862,7 +2879,7 @@ mod tests {
         // Clear the alpha map, then attach it at alpha origin (1, 0)
         assert!(fill(&mut s, 1, 0x21, &color(0, 0, 0, 0), &rect(0, 0, 4, 1)).is_empty());
         let set = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &0b1110u32.to_le_bytes(),
             &0x21u32.to_le_bytes(),
             &1u32.to_le_bytes(),
@@ -2873,7 +2890,7 @@ mod tests {
         assert!(fill(
             &mut s,
             1,
-            0x20,
+            0x2f,
             &color(0xffff, 0xffff, 0, 0),
             &rect(0, 0, 4, 1)
         )
@@ -2885,7 +2902,7 @@ mod tests {
         // Change one alpha map pixel to 0x80
         assert!(fill(&mut s, 1, 0x21, &color(0x8080, 0, 0, 0), &rect(1, 0, 1, 1)).is_empty());
         // Reading: alpha from the map, 0 outside it, colour kept
-        assert!(composite(&mut s, 1, 0x20, 0, 0x22, (0, 0), (0, 0), (4, 1)).is_empty());
+        assert!(composite(&mut s, 1, 0x2f, 0, 0x22, (0, 0), (0, 0), (4, 1)).is_empty());
         assert_eq!(
             shadow_of(&s, 0x12),
             vec![0x00ff_0000, 0xffff_0000, 0x80ff_0000, 0xffff_0000]
@@ -2895,27 +2912,27 @@ mod tests {
     #[test]
     fn source_clip_limits_drawing() {
         let mut s = server();
-        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        pixmap_picture(&mut s, 0x10, 0x2f, 4, 1, 32);
         pixmap_picture(&mut s, 0x11, 0x21, 4, 1, 32);
         let green = color(0xffff, 0, 0xffff, 0);
         let black = color(0xffff, 0, 0, 0);
-        assert!(fill(&mut s, 1, 0x20, &green, &rect(0, 0, 4, 1)).is_empty());
+        assert!(fill(&mut s, 1, 0x2f, &green, &rect(0, 0, 4, 1)).is_empty());
         // Source clip: x in [1, 3)
-        let clip = le(&[&0x20u32.to_le_bytes(), &[0, 0, 0, 0], &rect(1, 0, 2, 1)]);
+        let clip = le(&[&0x2fu32.to_le_bytes(), &[0, 0, 0, 0], &rect(1, 0, 2, 1)]);
         assert!(req(&mut s, 6, &clip).is_empty());
         assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
-        assert!(composite(&mut s, 1, 0x20, 0, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
+        assert!(composite(&mut s, 1, 0x2f, 0, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
         let (k, g) = (0xff00_0000, 0xff00_ff00);
         assert_eq!(shadow_of(&s, 0x11), vec![k, g, g, k]);
         // Source offset by one: destination x = source x - 1
         assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
-        assert!(composite(&mut s, 1, 0x20, 0, 0x21, (1, 0), (0, 0), (3, 1)).is_empty());
+        assert!(composite(&mut s, 1, 0x2f, 0, 0x21, (1, 0), (0, 0), (3, 1)).is_empty());
         assert_eq!(shadow_of(&s, 0x11), vec![g, g, k, k]);
         // The mask clip applies the same way
         assert!(fill(&mut s, 1, 0x21, &black, &rect(0, 0, 4, 1)).is_empty());
         pixmap_picture(&mut s, 0x12, 0x22, 4, 1, 32);
         assert!(fill(&mut s, 1, 0x22, &green, &rect(0, 0, 4, 1)).is_empty());
-        assert!(composite(&mut s, 3, 0x22, 0x20, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
+        assert!(composite(&mut s, 3, 0x22, 0x2f, 0x21, (0, 0), (0, 0), (4, 1)).is_empty());
         assert_eq!(shadow_of(&s, 0x11), vec![k, g, g, k]);
     }
 
@@ -2958,7 +2975,7 @@ mod tests {
         s.map_window(parent, 1).unwrap();
         s.map_window(child, 1).unwrap();
         let data = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &0x300u32.to_le_bytes(),
             &2u32.to_le_bytes(),
             &0u32.to_le_bytes(),
@@ -2971,7 +2988,7 @@ mod tests {
         assert!(out.is_empty());
         let red = color(0xffff, 0xffff, 0, 0);
         // ClipByChildren: the child's outer area (2,1)-(7,5) is left alone
-        assert!(fill(&mut s, 1, 0x20, &red, &rect(0, 0, 10, 4)).is_empty());
+        assert!(fill(&mut s, 1, 0x2f, &red, &rect(0, 0, 10, 4)).is_empty());
         let full = Region::from_rect(Rect::new(0, 0, 10, 4));
         let kids = Region::from_rect(Rect::new(2, 1, 5, 4));
         assert_eq!(s.ext.damage.objs[&0x400].region, full.subtract(&kids));
@@ -2979,12 +2996,12 @@ mod tests {
         // IncludeInferiors: drawn through the child (interior at (3, 2))
         s.ext.damage.objs.get_mut(&0x400).unwrap().region = Region::empty();
         let mode = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &0x100u32.to_le_bytes(),
             &1u32.to_le_bytes(),
         ]);
         assert!(req(&mut s, 5, &mode).is_empty());
-        assert!(fill(&mut s, 1, 0x20, &red, &rect(0, 0, 10, 4)).is_empty());
+        assert!(fill(&mut s, 1, 0x2f, &red, &rect(0, 0, 10, 4)).is_empty());
         assert!(s.ext.damage.objs[&0x400].region.contains_point(4, 2));
         assert_eq!(
             s.ext.damage.objs[&0x401].region.extents(),
@@ -3020,7 +3037,7 @@ mod tests {
     #[test]
     fn xfixes_region_becomes_picture_clip() {
         let mut s = server();
-        pixmap_picture(&mut s, 0x10, 0x20, 4, 1, 32);
+        pixmap_picture(&mut s, 0x10, 0x2f, 4, 1, 32);
         // XFIXES CreateRegion 0x500 = (1,0) 2x1
         let mut out = Vec::new();
         let create = le(&[&0x500u32.to_le_bytes(), &rect(1, 0, 2, 1)]);
@@ -3028,16 +3045,16 @@ mod tests {
         assert!(out.is_empty());
         let set =
             |pic: u32, region: u32| le(&[&pic.to_le_bytes(), &[2, 0, 0, 0], &region.to_le_bytes()]);
-        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x500), &mut out);
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x2f, 0x500), &mut out);
         assert!(out.is_empty());
-        let pic = &s.render.pictures[&0x20];
+        let pic = &s.render.pictures[&0x2f];
         assert_eq!(pic.clip_origin, (2, 0));
         assert_eq!(pic.clip, Some(Region::from_rect(Rect::new(1, 0, 2, 1))));
         // Drawing is clipped to (3,0)-(5,1)
         assert!(fill(
             &mut s,
             1,
-            0x20,
+            0x2f,
             &color(0xffff, 0, 0, 0xffff),
             &rect(0, 0, 4, 1)
         )
@@ -3046,7 +3063,7 @@ mod tests {
         assert_eq!(shadow_of(&s, 0x10)[2], 0xff00_0000);
         // CreateRegionFromPicture: the clip, relative to the clip origin
         let from_pic = |region: u32, pic: u32| le(&[&region.to_le_bytes(), &pic.to_le_bytes()]);
-        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x502, 0x20), &mut out);
+        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x502, 0x2f), &mut out);
         assert!(out.is_empty());
         assert_eq!(
             super::super::xfixes::region(&s, 0x502),
@@ -3056,7 +3073,7 @@ mod tests {
         assert_eq!((out[1], out[10]), (BAD_PICTURE, super::super::XFIXES_MAJOR));
         out.clear();
         // Errors: BadRegion, BadPicture (with the XFIXES opcodes)
-        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0x501), &mut out);
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x2f, 0x501), &mut out);
         assert_eq!(
             (out[1], out[10]),
             (super::super::XFIXES_ERROR_BASE, super::super::XFIXES_MAJOR)
@@ -3066,11 +3083,11 @@ mod tests {
         assert_eq!(out[1], BAD_PICTURE);
         // None removes the clip
         out.clear();
-        xfixes_set_picture_clip_region(&mut s, 1, &set(0x20, 0), &mut out);
+        xfixes_set_picture_clip_region(&mut s, 1, &set(0x2f, 0), &mut out);
         assert!(out.is_empty());
-        assert!(s.render.pictures[&0x20].clip.is_none());
+        assert!(s.render.pictures[&0x2f].clip.is_none());
         // Unclipped: an empty region
-        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x504, 0x20), &mut out);
+        super::super::xfixes::handle(&mut s, 1, 9, 1, &from_pic(0x504, 0x2f), &mut out);
         assert!(out.is_empty());
         assert!(super::super::xfixes::region(&s, 0x504).unwrap().is_empty());
     }
@@ -3078,7 +3095,7 @@ mod tests {
     #[test]
     fn shm_hooks_keep_the_shadow() {
         let mut s = server();
-        pixmap_picture(&mut s, 0x10, 0x20, 2, 1, 32);
+        pixmap_picture(&mut s, 0x10, 0x2f, 2, 1, 32);
         // A segment upload (whole pixmap, ZPixmap) creates the shadow
         let pixels = le(&[&0x8011_2233u32.to_le_bytes(), &0xff44_5566u32.to_le_bytes()]);
         shm_uploaded(&mut s, 0x10, &pixels);
@@ -3136,7 +3153,7 @@ mod tests {
         // The segment contents (with alpha) are RENDER's view of the pixmap
         assert_eq!(shadow_of(&s, 0x10), vec![0x4000_0040, 0x8080_0000]);
         let data = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &0x10u32.to_le_bytes(),
             &1u32.to_le_bytes(),
             &0u32.to_le_bytes(),
@@ -3144,14 +3161,14 @@ mod tests {
         assert!(req(&mut s, 4, &data).is_empty());
         // The client changes the segment: RENDER reads the new contents
         file.write_all_at(&0x2000_0020u32.to_le_bytes(), 0).unwrap();
-        assert!(fill(&mut s, 12, 0x20, &color(0, 0, 0, 0), &rect(1, 0, 1, 1)).is_empty());
+        assert!(fill(&mut s, 12, 0x2f, &color(0, 0, 0, 0), &rect(1, 0, 1, 1)).is_empty());
         assert_eq!(shadow_of(&s, 0x10)[0], 0x2000_0020);
         // RENDER drawing is written back to the segment, alpha included
         // (the null backend itself keeps nothing)
         assert!(fill(
             &mut s,
             1,
-            0x20,
+            0x2f,
             &color(0x4040, 0, 0x4040, 0),
             &rect(1, 0, 1, 1)
         )
@@ -3167,7 +3184,7 @@ mod tests {
     #[test]
     fn all_drawing_reports_damage() {
         let mut s = server();
-        pixmap_picture(&mut s, 0x10, 0x20, 8, 8, 32);
+        pixmap_picture(&mut s, 0x10, 0x2f, 8, 8, 32);
         pixmap_picture(&mut s, 0x11, 0x21, 8, 8, 32);
         let mut out = Vec::new();
         let create = le(&[
@@ -3186,20 +3203,20 @@ mod tests {
         assert!(fill(
             &mut s,
             3,
-            0x20,
+            0x2f,
             &color(0x8000, 0x8000, 0, 0),
             &rect(1, 1, 2, 2)
         )
         .is_empty());
         assert_eq!(take(&mut s).extents(), Rect::new(1, 1, 2, 2));
-        assert!(composite(&mut s, 3, 0x21, 0, 0x20, (0, 0), (4, 4), (3, 3)).is_empty());
+        assert!(composite(&mut s, 3, 0x21, 0, 0x2f, (0, 0), (4, 4), (3, 3)).is_empty());
         assert_eq!(take(&mut s).extents(), Rect::new(4, 4, 3, 3));
         // Triangles: one triangle (0,0) (4,0) (0,4), no mask format
         let fx = |v: i32| (v << 16).to_le_bytes();
         let tri = le(&[
             &[3, 0, 0, 0],
             &0x21u32.to_le_bytes(),
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &0u32.to_le_bytes(),
             &[0, 0, 0, 0],
             &fx(0),
@@ -3213,7 +3230,7 @@ mod tests {
         assert!(!take(&mut s).is_empty());
         // AddTraps
         let traps = le(&[
-            &0x20u32.to_le_bytes(),
+            &0x2fu32.to_le_bytes(),
             &[0, 0, 0, 0],
             &fx(0),
             &fx(2),

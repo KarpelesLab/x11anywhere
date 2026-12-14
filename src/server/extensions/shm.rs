@@ -132,6 +132,11 @@ pub struct ShmState {
 }
 
 impl ShmState {
+    /// Whether `id` names a segment
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.segs.contains_key(&id)
+    }
+
     pub fn client_gone(&mut self, client: u32) {
         self.segs.retain(|_, s| s.client != client);
         self.pixmaps.retain(|_, p| p.client != client);
@@ -529,7 +534,7 @@ pub fn handle(
         1 => {
             // Attach: shmseg, shmid, readOnly
             let (id, shmid, ro) = (r32(data, 0), r32(data, 4), r8(data, 8) != 0);
-            if server.ext.shm.segs.contains_key(&id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             match sys::attach(shmid, ro) {
@@ -561,7 +566,7 @@ pub fn handle(
             // AttachFd: shmseg, readOnly + one passed descriptor
             let (id, ro) = (r32(data, 0), r8(data, 4) != 0);
             let fd = server.ext.shm.pop_fd(client);
-            if server.ext.shm.segs.contains_key(&id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             let Some(fd) = fd else {
@@ -586,7 +591,7 @@ pub fn handle(
             // CreateSegment: shmseg, size, readOnly. The reply carries the
             // descriptor of a new segment (sent by the listener).
             let (id, size, ro) = (r32(data, 0), r32(data, 4) as usize, r8(data, 8) != 0);
-            if server.ext.shm.segs.contains_key(&id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             if size == 0 {
@@ -638,6 +643,9 @@ fn create_pixmap(
     let (pid, drawable) = (r32(data, 0), r32(data, 4));
     let (w, h, depth) = (r16(data, 8), r16(data, 10), r8(data, 12));
     let (seg_id, offset) = (r32(data, 16), r32(data, 20) as usize);
+    if server.resource_id_in_use(pid) {
+        return out.extend(bad(err::BAD_ID_CHOICE, pid));
+    }
     if drawable_geometry(server, drawable).is_none() {
         return out.extend(bad(err::BAD_DRAWABLE, drawable));
     }

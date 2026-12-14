@@ -214,6 +214,12 @@ pub struct RandrState {
 }
 
 impl RandrState {
+    /// Whether `id` names a mode created with CreateMode (no lease is
+    /// ever created)
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.user_modes.contains_key(&id)
+    }
+
     pub fn client_gone(&mut self, client: u32) {
         for sel in self.selections.values_mut() {
             sel.remove(&client);
@@ -879,6 +885,9 @@ pub fn handle(
         }
         45 => {
             // CreateLease: the CRTC and output are not leasable
+            if server.resource_id_in_use(r32(data, 4)) {
+                return out.extend(bad(err::BAD_ID_CHOICE, r32(data, 4)));
+            }
             window!(0);
             out.extend(bad(err::BAD_MATCH, r32(data, 4)));
         }

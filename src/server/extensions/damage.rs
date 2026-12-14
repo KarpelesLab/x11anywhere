@@ -32,6 +32,11 @@ pub struct DamageState {
 }
 
 impl DamageState {
+    /// Whether `id` names a damage object
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.objs.contains_key(&id)
+    }
+
     pub fn client_gone(&mut self, client: u32) {
         self.objs.retain(|_, o| o.client != client);
     }
@@ -193,7 +198,7 @@ pub fn handle(
         1 => {
             // Create: damage, drawable, level
             let (id, drawable, level) = (r32(data, 0), r32(data, 4), r8(data, 8));
-            if server.ext.damage.objs.contains_key(&id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             if drawable_geometry(server, drawable).is_none() {

@@ -100,6 +100,11 @@ pub struct XFixesState {
 }
 
 impl XFixesState {
+    /// Whether `id` names a region or a pointer barrier
+    pub(crate) fn id_in_use(&self, id: u32) -> bool {
+        self.regions.contains_key(&id) || self.barriers.contains_key(&id)
+    }
+
     pub fn client_gone(&mut self, client: u32) {
         self.regions.retain(|_, (c, _)| *c != client);
         self.hide_counts.remove(&client);
@@ -182,7 +187,7 @@ pub fn create_region_from_window(
     if window_geometry(server, window).is_none() {
         return out.extend(error(err::BAD_WINDOW, seq, window, minor as u16, major));
     }
-    if server.ext.xfixes.regions.contains_key(&id) {
+    if server.resource_id_in_use(id) {
         return out.extend(error(err::BAD_ID_CHOICE, seq, id, minor as u16, major));
     }
     let r = shape::effective_region(server, window, shape::KIND_BOUNDING);
@@ -886,15 +891,11 @@ pub fn handle(
             id
         }};
     }
-    let create = |server: &mut Server, out: &mut Vec<u8>, id: u32, r: Region| match server
-        .ext
-        .xfixes
-        .regions
-        .entry(id)
-    {
-        std::collections::hash_map::Entry::Occupied(_) => out.extend(bad(err::BAD_ID_CHOICE, id)),
-        std::collections::hash_map::Entry::Vacant(v) => {
-            v.insert((client, r));
+    let create = |server: &mut Server, out: &mut Vec<u8>, id: u32, r: Region| {
+        if server.resource_id_in_use(id) {
+            out.extend(bad(err::BAD_ID_CHOICE, id));
+        } else {
+            server.ext.xfixes.regions.insert(id, (client, r));
         }
     };
     match minor {
@@ -1224,7 +1225,7 @@ pub fn handle(
             if data.len() < 24 + pad4(ndev * 2) {
                 return out.extend(bad(err::BAD_LENGTH, 0));
             }
-            if server.ext.xfixes.barriers.contains_key(&id) {
+            if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
             match parse_barrier(client, data) {

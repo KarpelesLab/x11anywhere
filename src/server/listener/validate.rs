@@ -102,19 +102,24 @@ impl Body<'_> {
 }
 
 impl Server {
-    /// Whether `id` names any resource (core resources and SYNC objects)
+    /// Whether `id` names any resource: a core resource or one of an
+    /// extension (RENDER, XFIXES, DAMAGE, SYNC, MIT-SHM, RANDR); all share
+    /// one id space
     pub(crate) fn resource_id_in_use(&self, id: u32) -> bool {
-        self.window_info.contains_key(&Window::new(id))
+        id == 0
+            || self.window_info.contains_key(&Window::new(id))
             || self.pixmaps.contains_key(&id)
             || self.gcs.contains_key(&GContext::new(id))
             || self.fonts.get(id).is_some()
             || self.cursors.contains_key(&id)
             || self.colormap_exists(id)
-            || self.sync_id_in_use(id)
+            || self.ext.id_in_use(id)
+            || self.render.id_in_use(id)
     }
 
     /// Whether a client may create a resource with `id` (else BadIDChoice):
-    /// it must lie in the client's resource-ID range and not be in use
+    /// it must lie in the client's resource-ID range and not be in use.
+    /// Every create request (core and extensions) checks this.
     pub(crate) fn legal_new_id(&self, client: u32, id: u32) -> bool {
         id & !Server::RESOURCE_ID_MASK == Server::resource_id_base_for(client)
             && !self.resource_id_in_use(id)
@@ -846,6 +851,71 @@ pub fn check_core_request(
         }
         _ => Ok(()),
     }
+}
+
+/// Checks the X.Org server makes before the new id of an extension
+/// request: given the request's first word, whether they pass (if not, the
+/// extension reports the error)
+type Precheck = fn(&Server, u32) -> bool;
+
+/// Where extension request `major`/`minor` carries the id of a resource it
+/// creates: (offset of the new id, checks made before the id's)
+fn extension_new_id(major: u8, minor: u8) -> Option<(usize, Option<Precheck>)> {
+    use crate::server::extensions::*;
+    let at = |off: usize| Some((off, None));
+    let drawable_exists: Precheck = |s, id| s.drawable_depth(id).is_some();
+    let window_viewable: Precheck = |s, id| s.is_viewable(Window::new(id));
+    match (major, minor) {
+        // MIT-SHM Attach, CreatePixmap, AttachFd, CreateSegment
+        (SHM_MAJOR, 1 | 5 | 6 | 7) => at(0),
+        // SYNC CreateCounter, CreateAlarm; CreateFence (after its drawable)
+        (SYNC_MAJOR, 2 | 8) => at(0),
+        (SYNC_MAJOR, 14) => Some((4, Some(drawable_exists))),
+        // XFIXES CreateRegion*, CreatePointerBarrier
+        (XFIXES_MAJOR, 5..=9 | 31) => at(0),
+        // RENDER CreatePicture, CreateGlyphSet, ReferenceGlyphSet,
+        // CreateCursor, CreateAnimCursor, Create*Gradient / SolidFill
+        (RENDER_MAJOR, 4 | 17 | 18 | 27 | 31 | 33..=36) => at(0),
+        // RANDR CreateLease
+        (RANDR_MAJOR, 45) => at(4),
+        // COMPOSITE CreateRegionFromBorderClip; NameWindowPixmap (after
+        // its window, which must be viewable)
+        (COMPOSITE_MAJOR, 5) => at(0),
+        (COMPOSITE_MAJOR, 6) => Some((4, Some(window_viewable))),
+        // DAMAGE Create
+        (DAMAGE_MAJOR, 1) => at(0),
+        _ => None,
+    }
+}
+
+/// Validate the id of the resource an extension request creates: it must
+/// lie in the client's range and not name any resource, of the core
+/// protocol or of any extension (BadIDChoice). Requests too short for
+/// their fixed part are left to the extension (BadLength comes first).
+pub fn check_extension_request(
+    server: &Server,
+    client: u32,
+    major: u8,
+    minor: u8,
+    data: &[u8],
+) -> Result<(), Reject> {
+    let Some((id_off, precheck)) = extension_new_id(major, minor) else {
+        return Ok(());
+    };
+    let min_len = crate::server::extensions::request_min_len(major, minor).unwrap_or(0);
+    if data.len() < min_len.max(id_off + 4) {
+        return Ok(());
+    }
+    let d = Body(data);
+    if precheck.is_some_and(|passes| !passes(server, d.u32(0))) {
+        return Ok(());
+    }
+    let c = Ctx {
+        s: server,
+        client,
+        d,
+    };
+    c.new_id(id_off)
 }
 
 /// Whether graphics request `opcode` reads or draws a window that has no

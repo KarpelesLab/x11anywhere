@@ -1188,7 +1188,7 @@ pub fn handle(
                 return out.extend(bad(err::BAD_MATCH, window));
             };
             let (backend, w, h) = (b.pixmap, b.width, b.height);
-            if pixmap == 0 || server.pixmaps.contains_key(&pixmap) {
+            if server.resource_id_in_use(pixmap) {
                 return out.extend(bad(err::BAD_ID_CHOICE, pixmap));
             }
             server.pixmaps.insert(pixmap, backend);

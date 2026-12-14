@@ -456,6 +456,31 @@ fn handle_client<S: TimeoutStream>(
             continue;
         }
 
+        // New resource ids of extension create requests
+        if opcode >= 128 {
+            let checked = validate::check_extension_request(
+                &server.lock().unwrap(),
+                client_id,
+                opcode,
+                header[1],
+                &request_data,
+            );
+            if let Err(e) = checked {
+                let seq = sequence_number;
+                let error = crate::server::extensions::wire::error(
+                    e.code,
+                    seq,
+                    e.value,
+                    header[1] as u16,
+                    opcode,
+                );
+                if stream.write_all(&error).is_err() {
+                    break;
+                }
+                continue;
+            }
+        }
+
         // Resource lookups and argument checks of core requests
         if opcode < 128 {
             let checked = validate::check_core_request(
