@@ -818,11 +818,14 @@ fn create_setup_response(server: &Server, client_id: u32) -> SetupResponse {
         min_keycode: server.keyboard_layout().min_keycode(),
         max_keycode: server.keyboard_layout().max_keycode(),
         vendor: "X11Anywhere".to_string(),
-        pixmap_formats: vec![Format {
-            depth: 24,
-            bits_per_pixel: 32,
-            scanline_pad: 32,
-        }],
+        pixmap_formats: validate::pixmap_formats(screen_info.root_depth)
+            .into_iter()
+            .map(|(depth, bits_per_pixel)| Format {
+                depth,
+                bits_per_pixel,
+                scanline_pad: 32,
+            })
+            .collect(),
         roots: vec![Screen {
             root: server.root_window(),
             default_colormap: Colormap::new(0x20),

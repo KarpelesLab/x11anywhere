@@ -678,16 +678,10 @@ pub fn check_core_request(
             value_if(d.u8(9) > 1, d.u8(9) as u32)
         }
         72 => {
-            // PutImage: format, drawable, gc, ..., left-pad, depth
-            value_if(detail > 2, detail as u32)?;
+            // PutImage: format, drawable, gc, width, height, dst-x, dst-y,
+            // left-pad, depth, data (exactly the image size)
             let depth = c.draw(0, 4)?;
-            let (left_pad, image_depth) = (d.u8(16), d.u8(17));
-            match detail {
-                0 => match_if(image_depth != 1)?,
-                1 => match_if(image_depth != depth)?,
-                _ => match_if(image_depth != depth || left_pad != 0)?,
-            }
-            match_if(left_pad >= 32)
+            put_image_length(d, detail, depth)
         }
         73 => {
             // GetImage: format, drawable, x, y, width, height
@@ -867,6 +861,59 @@ pub fn draws_on_unbacked_window(server: &Server, opcode: u8, data: &[u8]) -> boo
         let window = Window::new(d.u32(off));
         server.window_info.contains_key(&window) && !server.windows.contains_key(&window)
     })
+}
+
+/// Bits per pixel of ZPixmap images of `depth` (the pixmap formats
+/// announced in the connection setup; scanlines are padded to 32 bits)
+pub fn bits_per_pixel(depth: u8) -> u8 {
+    match depth {
+        1 => 1,
+        2..=8 => 8,
+        9..=16 => 16,
+        _ => 32,
+    }
+}
+
+/// The pixmap formats announced in the connection setup: (depth,
+/// bits-per-pixel), one per depth pixmaps can have
+pub fn pixmap_formats(root_depth: u8) -> Vec<(u8, u8)> {
+    let mut depths = PIXMAP_DEPTHS.to_vec();
+    if !depths.contains(&root_depth) {
+        depths.push(root_depth);
+        depths.sort_unstable();
+    }
+    depths.into_iter().map(|d| (d, bits_per_pixel(d))).collect()
+}
+
+/// PutImage of `format` on a drawable of `depth`: the depth and left-pad
+/// must suit the format, and the data must be exactly the image, as the
+/// X.Org server checks
+fn put_image_length(d: &Body, format: u8, depth: u8) -> Check {
+    let (width, height) = (d.u16(8) as u64, d.u16(10) as u64);
+    let (left_pad, image_depth) = (d.u8(16), d.u8(17));
+    let bitmap_row = |w: u64| w.div_ceil(32) * 4;
+    let row = match format {
+        0 => {
+            match_if(image_depth != 1 || left_pad >= 32)?;
+            bitmap_row(width + left_pad as u64)
+        }
+        1 => {
+            match_if(image_depth != depth || left_pad >= 32)?;
+            bitmap_row(width + left_pad as u64) * image_depth as u64
+        }
+        2 => {
+            match_if(image_depth != depth || left_pad != 0)?;
+            bitmap_row(width * bits_per_pixel(image_depth) as u64)
+        }
+        _ => return reject(error_code::BAD_VALUE, format as u32),
+    };
+    if height != 0 && row >= i32::MAX as u64 / height {
+        return reject(error_code::BAD_LENGTH, 0);
+    }
+    if d.0.len() as u64 != 20 + (row * height).next_multiple_of(4) {
+        return reject(error_code::BAD_LENGTH, 0);
+    }
+    Ok(())
 }
 
 /// GetImage: the rectangle must lie inside a pixmap, or inside a viewable
