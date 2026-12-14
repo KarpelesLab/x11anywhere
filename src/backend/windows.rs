@@ -120,7 +120,8 @@ struct InputShapeEntry {
 /// bounding shape is the window region, which Windows hit-tests itself)
 static INPUT_SHAPES: std::sync::Mutex<Vec<InputShapeEntry>> = std::sync::Mutex::new(Vec::new());
 
-/// Timer polling the pointer while a top-level lets clicks through
+/// Timer polling the pointer while a top-level lets clicks through (a
+/// fallback: the low-level mouse hook normally switches it back first)
 const CLICK_THROUGH_TIMER: usize = 0x5348;
 
 /// Whether a client-area point of a window is outside its input shape
@@ -156,6 +157,7 @@ unsafe fn set_input_shape_entry(
         }
     }
     KillTimer(hwnd, CLICK_THROUGH_TIMER);
+    sync_click_through_hook();
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     let layered = shaped && toplevel;
     let new = if layered {
@@ -188,7 +190,8 @@ unsafe fn mouse_buttons_down() -> bool {
 
 /// Update the click-through state of an input-shaped top-level for the
 /// pointer at `screen` (screen coordinates): set or clear
-/// WS_EX_TRANSPARENT and run the polling timer while it is set
+/// WS_EX_TRANSPARENT; the fallback polling timer runs while it is set.
+/// Runs on the window's thread.
 unsafe fn update_click_through(hwnd: HWND, screen: POINT) {
     use super::clickthrough::{classify, decide, POLL_MS};
     let mut pt = screen;
@@ -196,7 +199,7 @@ unsafe fn update_click_through(hwnd: HWND, screen: POINT) {
     let mut client: RECT = mem::zeroed();
     GetClientRect(hwnd, &mut client);
     let buttons = mouse_buttons_down();
-    let change = {
+    let (change, through) = {
         let mut entries = INPUT_SHAPES.lock().unwrap();
         let Some(e) = entries.iter_mut().find(|e| e.hwnd == hwnd && e.toplevel) else {
             KillTimer(hwnd, CLICK_THROUGH_TIMER);
@@ -207,20 +210,186 @@ unsafe fn update_click_through(hwnd: HWND, screen: POINT) {
         if let Some(through) = change {
             e.through = through;
         }
-        change
+        (change, e.through)
     };
+    // The mouse hook may have switched it off already
+    if !through {
+        KillTimer(hwnd, CLICK_THROUGH_TIMER);
+    }
     // Styles are changed with the lock released (it sends messages)
     let Some(through) = change else {
         return;
     };
-    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    set_transparent(hwnd, through);
     if through {
-        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_TRANSPARENT) as i32);
         SetTimer(hwnd, CLICK_THROUGH_TIMER, POLL_MS, None);
-    } else {
-        SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_TRANSPARENT) as i32);
-        KillTimer(hwnd, CLICK_THROUGH_TIMER);
     }
+    sync_click_through_hook();
+}
+
+/// Set or clear WS_EX_TRANSPARENT (from any thread: the style change is
+/// synchronous, the window's thread handles WM_STYLECHANGING/ED)
+unsafe fn set_transparent(hwnd: HWND, on: bool) {
+    let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let new = if on {
+        ex | WS_EX_TRANSPARENT
+    } else {
+        ex & !WS_EX_TRANSPARENT
+    };
+    if new != ex {
+        SetWindowLongW(hwnd, GWL_EXSTYLE, new as i32);
+    }
+}
+
+/// Message posted to the click-through hook thread's message window:
+/// install or remove the low-level mouse hook to match INPUT_SHAPES
+const WM_CLICK_THROUGH_HOOK: u32 = WM_APP + 0x53;
+
+/// Message-only window of the click-through hook thread (0 = not started)
+static HOOK_WINDOW: std::sync::OnceLock<HWND> = std::sync::OnceLock::new();
+
+thread_local! {
+    /// The hook is running on this thread (SetWindowLongW waits for the
+    /// window's thread, during which the hook may be called again)
+    static IN_MOUSE_HOOK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some top-level lets clicks through
+fn any_click_through() -> bool {
+    INPUT_SHAPES.lock().unwrap().iter().any(|e| e.through)
+}
+
+/// Have the low-level mouse hook installed while some top-level lets
+/// clicks through, and removed otherwise (backend::clickthrough). The
+/// hook lives on a dedicated thread, started on first use, whose only
+/// job is to pump its messages: hooks are called through the message
+/// loop of the installing thread, and the backend's threads poll theirs
+/// only now and then, which would delay every mouse input system-wide.
+unsafe fn sync_click_through_hook() {
+    if !any_click_through() && HOOK_WINDOW.get().is_none() {
+        return;
+    }
+    let hwnd = *HOOK_WINDOW.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("click-through-hook".into())
+            .spawn(move || click_through_hook_thread(tx));
+        if spawned.is_err() {
+            return 0;
+        }
+        rx.recv().unwrap_or(0)
+    });
+    if hwnd != 0 {
+        PostMessageW(hwnd, WM_CLICK_THROUGH_HOOK, 0, 0);
+    }
+}
+
+unsafe fn click_through_hook_thread(ready: std::sync::mpsc::Sender<HWND>) {
+    use super::clickthrough::{HookAction, HookControl};
+    let class: Vec<u16> = OsStr::new("STATIC").encode_wide().chain(once(0)).collect();
+    let hwnd = CreateWindowExW(
+        0,
+        class.as_ptr(),
+        ptr::null(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        0,
+        GetModuleHandleW(ptr::null()),
+        ptr::null(),
+    );
+    let _ = ready.send(hwnd);
+    if hwnd == 0 {
+        log::warn!("click-through: no hook thread window, falling back to polling");
+        return;
+    }
+    let mut control = HookControl::default();
+    let mut hook: HHOOK = 0;
+    let mut msg: MSG = mem::zeroed();
+    while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+        if msg.hwnd == hwnd && msg.message == WM_CLICK_THROUGH_HOOK {
+            // The system silently removes a hook that timed out too
+            // often: reinstall it when it is wanted again
+            match control.update(any_click_through()) {
+                Some(HookAction::Install) => {
+                    hook = SetWindowsHookExW(
+                        WH_MOUSE_LL,
+                        Some(click_through_mouse_hook),
+                        GetModuleHandleW(ptr::null()),
+                        0,
+                    );
+                    if hook == 0 {
+                        log::warn!("click-through: SetWindowsHookExW failed, polling only");
+                        control.lost();
+                    }
+                }
+                Some(HookAction::Remove) => {
+                    if hook != 0 && UnhookWindowsHookEx(hook) == 0 {
+                        log::debug!("click-through: the mouse hook was already gone");
+                    }
+                    hook = 0;
+                }
+                None => {}
+            }
+            continue;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+/// WH_MOUSE_LL hook, called before the system hit-tests the input: the
+/// pointer moved or a button was pressed inside the input shape (or off
+/// the client area) of a top-level letting clicks through, so make it
+/// opaque to the pointer again before the input is routed
+unsafe extern "system" fn click_through_mouse_hook(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    use super::clickthrough::{classify, decide_in_hook, HookInput};
+    if code == HC_ACTION as i32 && !IN_MOUSE_HOOK.with(|f| f.replace(true)) {
+        let input = match wparam as u32 {
+            WM_MOUSEMOVE => HookInput::Move,
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL
+            | WM_MOUSEHWHEEL => HookInput::Press,
+            _ => HookInput::Other,
+        };
+        if input != HookInput::Other {
+            let info = &*(lparam as *const MSLLHOOKSTRUCT);
+            let buttons = mouse_buttons_down();
+            let released: Vec<HWND> = {
+                let mut entries = INPUT_SHAPES.lock().unwrap();
+                entries
+                    .iter_mut()
+                    .filter(|e| e.toplevel && e.through)
+                    .filter_map(|e| {
+                        let mut pt = info.pt;
+                        ScreenToClient(e.hwnd, &mut pt);
+                        let mut client: RECT = mem::zeroed();
+                        GetClientRect(e.hwnd, &mut client);
+                        let pointer = classify(&e.shapes, client.right, client.bottom, pt.x, pt.y);
+                        decide_in_hook(e.through, pointer, input, buttons)?;
+                        e.through = false;
+                        Some(e.hwnd)
+                    })
+                    .collect()
+            };
+            // Synchronously, with the lock released: the input is routed
+            // once the hook returns
+            for &hwnd in &released {
+                set_transparent(hwnd, false);
+            }
+            if !released.is_empty() {
+                sync_click_through_hook();
+            }
+        }
+        IN_MOUSE_HOOK.with(|f| f.set(false));
+    }
+    CallNextHookEx(0, code, wparam, lparam)
 }
 
 /// GDI region (union of rectangles, offset by (dx, dy)); the caller owns it

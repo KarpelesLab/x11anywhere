@@ -12,12 +12,19 @@
 //! * the switch on happens immediately, from the WM_NCHITTEST of a point
 //!   outside the input shape (the system then retries the hit-test on the
 //!   windows below);
-//! * once transparent the window gets no pointer messages at all, so a
-//!   low-frequency timer (`POLL_MS`), running only while transparent, polls
-//!   the pointer and switches back as soon as it is inside the input shape
-//!   or off the client area (the native title bar and the frame must stay
-//!   usable). A click within one poll interval of entering the input shape
-//!   may still go to the window below;
+//! * once transparent the window gets no pointer messages at all, so while
+//!   any window lets clicks through a low-level mouse hook (WH_MOUSE_LL,
+//!   on a dedicated thread so that it is called without delay) watches
+//!   every pointer move and button press. It runs before the system
+//!   hit-tests the input, and switches WS_EX_TRANSPARENT off synchronously
+//!   as soon as the pointer is inside the input shape or off the client
+//!   area (the native title bar and the frame must stay usable): a click
+//!   right after entering the input shape reaches the window. The hook is
+//!   removed when no window lets clicks through, so it costs nothing
+//!   otherwise;
+//! * a slow timer (`POLL_MS`), running only while transparent, polls the
+//!   pointer as a fallback should the hook be unavailable (it failed to
+//!   install, or the system removed it after a timeout);
 //! * nothing changes while a mouse button is held: the window that got the
 //!   press keeps the implicit grab, as in X11.
 //!
@@ -30,8 +37,9 @@
 
 use super::softraster::WindowShapes;
 
-/// Poll interval of the pointer while a window lets clicks through (ms)
-pub const POLL_MS: u32 = 50;
+/// Fallback poll interval of the pointer while a window lets clicks
+/// through (ms); the low-level mouse hook normally reacts first
+pub const POLL_MS: u32 = 250;
 
 /// Where the pointer is relative to an input-shaped top-level window
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +73,74 @@ pub fn decide(through: bool, pointer: Pointer, buttons_down: bool) -> Option<boo
     }
     let want = pointer == Pointer::OutsideInput;
     (want != through).then_some(want)
+}
+
+/// A low-level mouse hook event, as far as click-through cares
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookInput {
+    /// Pointer motion
+    Move,
+    /// Button press or wheel: the input the window must not miss
+    Press,
+    /// Anything else (button release)
+    Other,
+}
+
+/// Decision taken in the low-level mouse hook, before the system
+/// hit-tests the input, for a window letting clicks through (`through`):
+/// Some(false) = stop letting them through, now. The hook only switches
+/// click-through off; switching on is decided by WM_NCHITTEST.
+/// `buttons_down`: buttons held before this input.
+pub fn decide_in_hook(
+    through: bool,
+    pointer: Pointer,
+    input: HookInput,
+    buttons_down: bool,
+) -> Option<bool> {
+    if input == HookInput::Other {
+        return None;
+    }
+    decide(through, pointer, buttons_down).filter(|&t| !t)
+}
+
+/// Change to make to the low-level mouse hook
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookAction {
+    Install,
+    Remove,
+}
+
+/// Lifetime of the low-level mouse hook: installed only while some
+/// window lets clicks through
+#[derive(Debug, Default)]
+pub struct HookControl {
+    installed: bool,
+}
+
+impl HookControl {
+    pub fn installed(&self) -> bool {
+        self.installed
+    }
+
+    /// The hook change to make now that `any_through` windows let clicks
+    /// through; the hook is then considered (un)installed
+    pub fn update(&mut self, any_through: bool) -> Option<HookAction> {
+        if any_through == self.installed {
+            return None;
+        }
+        self.installed = any_through;
+        Some(if any_through {
+            HookAction::Install
+        } else {
+            HookAction::Remove
+        })
+    }
+
+    /// Installing the hook failed (or the system removed it): the next
+    /// update installs it again
+    pub fn lost(&mut self) {
+        self.installed = false;
+    }
 }
 
 #[cfg(test)]
@@ -108,5 +184,39 @@ mod tests {
         // Held buttons freeze the state
         assert_eq!(decide(false, OutsideInput, true), None);
         assert_eq!(decide(true, InsideInput, true), None);
+    }
+
+    #[test]
+    fn hook_decisions() {
+        use HookInput::*;
+        use Pointer::*;
+        // Entering the input shape: off at once, on a move or a press
+        assert_eq!(decide_in_hook(true, InsideInput, Move, false), Some(false));
+        assert_eq!(decide_in_hook(true, InsideInput, Press, false), Some(false));
+        assert_eq!(decide_in_hook(true, OffClient, Move, false), Some(false));
+        // Still outside: stays through
+        assert_eq!(decide_in_hook(true, OutsideInput, Move, false), None);
+        assert_eq!(decide_in_hook(true, OutsideInput, Press, false), None);
+        // The hook never switches click-through on
+        assert_eq!(decide_in_hook(false, OutsideInput, Move, false), None);
+        assert_eq!(decide_in_hook(false, InsideInput, Press, false), None);
+        // Releases and held buttons change nothing
+        assert_eq!(decide_in_hook(true, InsideInput, Other, false), None);
+        assert_eq!(decide_in_hook(true, InsideInput, Move, true), None);
+    }
+
+    #[test]
+    fn hook_lifetime() {
+        let mut h = HookControl::default();
+        assert_eq!(h.update(false), None);
+        assert_eq!(h.update(true), Some(HookAction::Install));
+        assert!(h.installed());
+        assert_eq!(h.update(true), None);
+        assert_eq!(h.update(false), Some(HookAction::Remove));
+        assert_eq!(h.update(false), None);
+        // A lost hook is installed again on the next update
+        assert_eq!(h.update(true), Some(HookAction::Install));
+        h.lost();
+        assert_eq!(h.update(true), Some(HookAction::Install));
     }
 }
