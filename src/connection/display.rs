@@ -502,7 +502,13 @@ mod tests {
     }
 
     /// PID of a process that has exited
+    /// Held while forking and while a test relies on a dropped listener
+    /// being gone: a fork from a parallel test briefly inherits open
+    /// sockets, which then still accept connections
+    static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn dead_pid() -> u32 {
+        let _fork = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
@@ -562,6 +568,7 @@ mod tests {
 
     #[test]
     fn stale_socket_reused_and_live_socket_refused() {
+        let _fork = FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("socket");
         let paths = DisplayPaths::under(&dir, 3);
         // Stale: the file exists but nobody listens
