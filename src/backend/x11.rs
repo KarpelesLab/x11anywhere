@@ -75,8 +75,80 @@ pub struct X11Backend {
     window_cursors: HashMap<usize, u32>,
     // Upstream CLIPBOARD/PRIMARY bridge (see x11_clipboard.rs)
     clipboard: clipboard::X11Clipboard,
+    // Show the root window contents in an upstream desktop window
+    // (`-show-root`)
+    show_root: bool,
+    // That window: (upstream XID, background pixmap XID, width, height)
+    root_mirror: Option<(u32, u32, u16, u16)>,
 
     debug: bool,
+}
+
+/// Build a CreateWindow request (opcode 1) for the root mirror: an
+/// InputOutput child of `parent` covering the screen, with `pixmap` as
+/// background, no border and no events
+fn root_mirror_request(
+    wid: u32,
+    parent: u32,
+    visual: u32,
+    pixmap: u32,
+    width: u16,
+    height: u16,
+) -> Vec<u8> {
+    let mut req = vec![1, 24];
+    req.extend_from_slice(&9u16.to_le_bytes());
+    req.extend_from_slice(&wid.to_le_bytes());
+    req.extend_from_slice(&parent.to_le_bytes());
+    req.extend_from_slice(&[0; 4]); // x, y
+    req.extend_from_slice(&width.max(1).to_le_bytes());
+    req.extend_from_slice(&height.max(1).to_le_bytes());
+    req.extend_from_slice(&0u16.to_le_bytes()); // border width
+    req.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
+    req.extend_from_slice(&visual.to_le_bytes());
+    req.extend_from_slice(&0x1u32.to_le_bytes()); // CWBackPixmap
+    req.extend_from_slice(&pixmap.to_le_bytes());
+    req
+}
+
+/// Build a ChangeProperty request (opcode 18) replacing a property with
+/// 32-bit values
+fn change_property32_request(window: u32, property: u32, type_: u32, values: &[u32]) -> Vec<u8> {
+    let mut req = vec![18, 0];
+    req.extend_from_slice(&((6 + values.len()) as u16).to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&property.to_le_bytes());
+    req.extend_from_slice(&type_.to_le_bytes());
+    req.extend_from_slice(&[32, 0, 0, 0]);
+    req.extend_from_slice(&(values.len() as u32).to_le_bytes());
+    for v in values {
+        req.extend_from_slice(&v.to_le_bytes());
+    }
+    req
+}
+
+/// Build an InternAtom request (opcode 16)
+fn intern_atom_request(name: &str, only_if_exists: bool) -> Vec<u8> {
+    let mut req = vec![16, only_if_exists as u8];
+    req.extend_from_slice(&((2 + name.len().div_ceil(4)) as u16).to_le_bytes());
+    req.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    req.extend_from_slice(&[0; 2]);
+    req.extend_from_slice(name.as_bytes());
+    while req.len() % 4 != 0 {
+        req.push(0);
+    }
+    req
+}
+
+/// Build a ConfigureWindow request (opcode 12) setting the stack mode
+/// (0 = Above, 1 = Below)
+fn stack_mode_request(window: u32, mode: u32) -> Vec<u8> {
+    let mut req = vec![12, 0];
+    req.extend_from_slice(&4u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&0x0040u16.to_le_bytes());
+    req.extend_from_slice(&[0u8; 2]);
+    req.extend_from_slice(&mode.to_le_bytes());
+    req
 }
 
 /// Build a ReparentWindow request (opcode 7)
@@ -410,6 +482,8 @@ impl X11Backend {
             invisible_cursor: None,
             window_cursors: HashMap::new(),
             clipboard: clipboard::X11Clipboard::default(),
+            show_root: false,
+            root_mirror: None,
             debug: true,
         }
     }
@@ -417,6 +491,65 @@ impl X11Backend {
     pub fn with_debug(mut self, debug: bool) -> Self {
         self.debug = debug;
         self
+    }
+
+    /// Show the X root window contents (`-show-root`): an upstream
+    /// desktop window kept below the X windows, whose background is the
+    /// root contents
+    pub fn with_show_root(mut self, show_root: bool) -> Self {
+        self.show_root = show_root;
+        self
+    }
+
+    /// Upstream atom for `name` (created if needed)
+    fn intern_atom(&mut self, name: &str) -> BackendResult<u32> {
+        let reply = self.send_request_with_reply(&intern_atom_request(name, false))?;
+        if reply.len() < 12 {
+            return Err("InternAtom reply too short".into());
+        }
+        Ok(u32::from_le_bytes([
+            reply[8], reply[9], reply[10], reply[11],
+        ]))
+    }
+
+    /// Create the root mirror window with `pixmap` as background, typed as
+    /// a desktop window (window managers keep it below everything, without
+    /// decorations), mapped and lowered
+    fn create_root_mirror(&mut self, pixmap: u32, width: u16, height: u16) -> BackendResult<u32> {
+        let (root, visual) = match self.setup_info {
+            Some(ref setup) => (
+                setup.roots[0].root.id().get(),
+                setup.roots[0].root_visual.get(),
+            ),
+            None => return Err("Not initialized".into()),
+        };
+        let wid = self.allocate_server_resource_id();
+        self.send_request(&root_mirror_request(
+            wid, root, visual, pixmap, width, height,
+        ))?;
+        let window_type = self.intern_atom("_NET_WM_WINDOW_TYPE")?;
+        let desktop = self.intern_atom("_NET_WM_WINDOW_TYPE_DESKTOP")?;
+        const ATOM: u32 = 4;
+        self.send_request(&change_property32_request(
+            wid,
+            window_type,
+            ATOM,
+            &[desktop],
+        ))?;
+        let mut map = vec![8, 0];
+        map.extend_from_slice(&2u16.to_le_bytes());
+        map.extend_from_slice(&wid.to_le_bytes());
+        self.send_request(&map)?;
+        self.send_request(&stack_mode_request(wid, 1))?;
+        Ok(wid)
+    }
+
+    /// Keep the root mirror below the X windows (after one was lowered)
+    fn lower_root_mirror(&mut self) -> BackendResult<()> {
+        match self.root_mirror {
+            Some((wid, ..)) => self.send_request(&stack_mode_request(wid, 1)),
+            None => Ok(()),
+        }
     }
 
     /// Allocate a resource ID on the connected X server
@@ -1437,6 +1570,7 @@ impl Backend for X11Backend {
         req.extend_from_slice(&1u32.to_le_bytes()); // Stack mode: Below = 1
 
         self.send_request(&req)?;
+        self.lower_root_mirror()?;
         self.flush()?;
 
         if self.debug {
@@ -2234,6 +2368,48 @@ impl Backend for X11Backend {
         }
 
         Ok(())
+    }
+
+    /// `-show-root`: the root mirror window shows the root contents as its
+    /// background; it is created on the first call, follows the pixmap
+    /// (reallocated on screen resizes) and is cleared to repaint it
+    fn show_root(&mut self, pixmap: usize, width: u16, height: u16) -> BackendResult<()> {
+        if !self.show_root {
+            return Ok(());
+        }
+        let upstream = self
+            .server_pixmap_id(Some(pixmap))
+            .ok_or("Unknown root contents pixmap")?;
+        let wid = match self.root_mirror {
+            None => {
+                let wid = self.create_root_mirror(upstream, width, height)?;
+                log::info!(
+                    "Showing the root window contents (upstream window 0x{:x})",
+                    wid
+                );
+                wid
+            }
+            Some((wid, p, w, h)) => {
+                if p != upstream {
+                    self.send_request(&change_window_attribute_request(wid, 0x1, upstream))?;
+                }
+                if (w, h) != (width, height) {
+                    let config = WindowConfig {
+                        x: None,
+                        y: None,
+                        width: Some(width),
+                        height: Some(height),
+                        border_width: None,
+                        stack_mode: None,
+                    };
+                    self.send_request(&configure_window_request(wid, &config))?;
+                }
+                wid
+            }
+        };
+        self.root_mirror = Some((wid, upstream, width, height));
+        self.send_request(&clear_area_request(wid, 0, 0, 0, 0))?;
+        self.flush()
     }
 
     /// The upstream server returns the children's contents in GetImage
@@ -4094,6 +4270,25 @@ mod gc_tests {
         // an error of the awaited request is reported
         let mut conn = std::io::Cursor::new(packet(0, 6, 0));
         assert!(read_reply_header(&mut conn, 6, &mut pending).is_err());
+    }
+
+    #[test]
+    fn root_mirror_request_layouts() {
+        let req = root_mirror_request(0x20_0001, 0x100, 0x21, 0x20_0002, 640, 480);
+        assert_eq!(req.len(), 36);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        assert_eq!(&req[0..2], &[1, 24]);
+        assert_eq!(u32::from_le_bytes(req[28..32].try_into().unwrap()), 1);
+        assert_eq!(
+            u32::from_le_bytes(req[32..36].try_into().unwrap()),
+            0x20_0002
+        );
+        let req = change_property32_request(1, 2, 4, &[7]);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        let req = intern_atom_request("_NET_WM_WINDOW_TYPE", false);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
+        let req = stack_mode_request(1, 1);
+        assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
     }
 
     #[test]

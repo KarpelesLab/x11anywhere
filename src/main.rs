@@ -30,6 +30,8 @@ fn print_usage() {
     println!("  -tcp                  Listen on TCP (port 6000 + display)");
     println!("  -unix                 Listen on Unix socket (default on Unix)");
     println!("  -security <level>     Security level: permissive, default, strict");
+    println!("  -show-root            Show the root window contents behind the windows");
+    println!("                        (X11 backend: an upstream desktop window)");
     println!("  -list-backends        List available backends");
     println!("  -h, --help            Show this help message");
     println!();
@@ -73,6 +75,8 @@ struct Config {
     listen_tcp: bool,
     listen_unix: bool,
     security: SecurityPolicy,
+    /// Show the root window contents natively (X11 backend)
+    show_root: bool,
 }
 
 impl Default for Config {
@@ -89,6 +93,7 @@ impl Default for Config {
             #[cfg(not(unix))]
             listen_unix: false,
             security: SecurityPolicy::default(),
+            show_root: false,
         }
     }
 }
@@ -129,6 +134,9 @@ fn parse_args() -> Result<Config, String> {
             }
             "-unix" => {
                 config.listen_unix = true;
+            }
+            "-show-root" => {
+                config.show_root = true;
             }
             "-security" => {
                 i += 1;
@@ -205,7 +213,9 @@ fn auto_detect_backend() -> Option<String> {
 
 /// Create the requested backend on Unix-like systems (X11 or Wayland)
 #[cfg(all(unix, not(target_os = "macos")))]
-fn create_unix_backend(backend_type: &str) -> Box<dyn backend::Backend> {
+fn create_unix_backend(backend_type: &str, show_root: bool) -> Box<dyn backend::Backend> {
+    // (only the X11 backend shows the root)
+    let _ = show_root;
     #[cfg(feature = "backend-wayland")]
     if backend_type == "wayland" {
         log::info!("Initializing Wayland backend");
@@ -220,7 +230,7 @@ fn create_unix_backend(backend_type: &str) -> Box<dyn backend::Backend> {
             "Initializing X11 backend, connecting to display {}",
             target_display
         );
-        return Box::new(backend::x11::X11Backend::new(&target_display));
+        return Box::new(backend::x11::X11Backend::new(&target_display).with_show_root(show_root));
     }
 
     log::warn!(
@@ -277,6 +287,9 @@ fn main() {
     log::info!("Backend: {}", backend_type);
     log::info!("TCP listening: {}", config.listen_tcp);
     log::info!("Unix socket listening: {}", config.listen_unix);
+    if config.show_root && backend_type != "x11" {
+        log::warn!("-show-root is only supported by the X11 backend: ignored");
+    }
     log::info!(
         "Security policy: window_isolation={}, global_selections={}",
         config.security.window_isolation,
@@ -317,7 +330,7 @@ fn main() {
 
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            create_unix_backend(&backend_type)
+            create_unix_backend(&backend_type, config.show_root)
         }
 
         #[cfg(not(any(
