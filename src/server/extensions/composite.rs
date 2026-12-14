@@ -44,7 +44,7 @@ use crate::backend::region::{self, Area, ClipNode, ClipTree, Rect};
 use crate::backend::{BackendDrawable, BackendGC};
 use crate::protocol::{FillStyle, Rectangle, Window, WindowClass};
 use crate::server::dispatch::{encode_expose_event, event_mask};
-use crate::server::Server;
+use crate::server::{Server, WindowInfo};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -226,6 +226,12 @@ pub(crate) fn has_backing(server: &Server, window: Window) -> bool {
         .composite
         .backings
         .contains_key(&window.id().get())
+}
+
+/// Whether `window` is drawn into a backing pixmap (it or an ancestor is
+/// redirected and viewable)
+pub(crate) fn in_redirected_hierarchy(server: &Server, window: Window) -> bool {
+    backing_root(server, window.id().get()).is_some()
 }
 
 /// Nearest ancestor-or-self of `window` owning a backing pixmap
@@ -721,32 +727,17 @@ pub fn window_unmapped(server: &mut Server, parent: Window, rect: (i32, i32, i32
     }
 }
 
-/// Offset of the old interior in the new one for a resize from
-/// (ow, oh) to (nw, nh) with bit gravity `gravity` (None: Forget)
-fn gravity_offset(gravity: u8, ow: i32, oh: i32, nw: i32, nh: i32) -> Option<(i32, i32)> {
-    let (dw, dh) = (nw - ow, nh - oh);
-    let x = match gravity {
-        0 => return None,
-        1 | 4 | 7 | 10 => 0,
-        2 | 5 | 8 => dw / 2,
-        _ => dw,
-    };
-    let y = match gravity {
-        1..=3 | 10 => 0,
-        4..=6 => dh / 2,
-        _ => dh,
-    };
-    Some((x, y))
-}
-
-/// A window was configured (`old` = its state before): reallocate its
-/// backing pixmap if it has one and was resized, and repaint/expose what
-/// moved inside a redirected hierarchy
+/// A window was configured (`old` = its state before; `moved` = the
+/// children its resize moved by win-gravity, with their previous state):
+/// reallocate its backing pixmap if it has one and was resized (keeping
+/// the contents by bit-gravity and the children's contents), and
+/// repaint/expose what moved inside a redirected hierarchy
 pub fn window_configured(
     server: &mut Server,
     window: Window,
-    old: &crate::server::WindowInfo,
+    old: &WindowInfo,
     restacked: bool,
+    gravitated: &[(Window, WindowInfo)],
 ) {
     let st = &server.ext.composite;
     if st.backings.is_empty() {
@@ -764,7 +755,7 @@ pub fn window_configured(
     }
     let own = server.ext.composite.backings.contains_key(&w);
     if own && resized {
-        resize_backing(server, w, old, &new);
+        resize_backing(server, w, old, &new, gravitated);
     }
     if own {
         if let Some(b) = server.ext.composite.backings.get(&w) {
@@ -794,8 +785,9 @@ pub fn window_configured(
 fn resize_backing(
     server: &mut Server,
     window: u32,
-    old: &crate::server::WindowInfo,
-    new: &crate::server::WindowInfo,
+    old: &WindowInfo,
+    new: &WindowInfo,
+    moved: &[(Window, WindowInfo)],
 ) {
     let bw = new.border_width;
     let (ow, oh) = (new.width + 2 * bw, new.height + 2 * bw);
@@ -813,52 +805,93 @@ fn resize_backing(
     let old_bw = std::mem::replace(&mut b.border, bw) as i32;
     b.width = ow;
     b.height = oh;
+    let bw = bw as i32;
     paint_subtree(server, window);
-    let (nw, nh) = (new.width as i32, new.height as i32);
-    let static_offset = (
-        (old.x as i32 + old_bw) - (new.x as i32 + bw as i32),
-        (old.y as i32 + old_bw) - (new.y as i32 + bw as i32),
-    );
-    let offset =
-        gravity_offset(new.bit_gravity, old.width as i32, old.height as i32, nw, nh).map(|o| {
-            if new.bit_gravity == 10 {
-                static_offset
-            } else {
-                o
+
+    // Mapped children: outer rectangle before (in the old pixmap) and now
+    // (in the new one), bottom-most first
+    let children: Vec<(u32, Rect, Rect)> = server
+        .children
+        .get(&Window::new(window))
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| {
+            let info = server.window_info.get(&c)?;
+            if !info.mapped || info.class == WindowClass::InputOnly {
+                return None;
             }
-        });
-    match offset {
-        Some((x, y)) => {
-            let gc = BackendGC {
-                clip_rectangles: Some(to_rectangles(&[Rect::new(bw as i32, bw as i32, nw, nh)])),
-                ..Default::default()
+            let before = moved.iter().find(|(m, _)| *m == c).map_or(info, |(_, i)| i);
+            let size = |i: &WindowInfo| {
+                let b2 = 2 * i.border_width as i32;
+                (i.width as i32 + b2, i.height as i32 + b2)
             };
-            let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            if let Err(e) = server.backend.copy_area(
-                BackendDrawable::Pixmap(old_pixmap),
-                BackendDrawable::Pixmap(pixmap),
-                &gc,
-                old_bw as i16,
-                old_bw as i16,
-                old.width,
-                old.height,
-                c16(bw as i32 + x),
-                c16(bw as i32 + y),
-            ) {
-                log::debug!("COMPOSITE: cannot keep the contents on resize: {}", e);
+            let (w0, h0) = size(before);
+            let (w1, h1) = size(info);
+            Some((
+                c.id().get(),
+                Rect::new(before.x as i32 + old_bw, before.y as i32 + old_bw, w0, h0),
+                Rect::new(info.x as i32 + bw, info.y as i32 + bw, w1, h1),
+            ))
+        })
+        .collect();
+
+    let copy = |server: &mut Server, clip: &[Rect], src: Rect, dst: (i32, i32)| {
+        if clip.is_empty() || src.is_empty() {
+            return;
+        }
+        let gc = BackendGC {
+            clip_rectangles: Some(to_rectangles(clip)),
+            ..Default::default()
+        };
+        let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        if let Err(e) = server.backend.copy_area(
+            BackendDrawable::Pixmap(old_pixmap),
+            BackendDrawable::Pixmap(pixmap),
+            &gc,
+            c16(src.x),
+            c16(src.y),
+            src.w as u16,
+            src.h as u16,
+            c16(dst.0),
+            c16(dst.1),
+        ) {
+            log::debug!("COMPOSITE: cannot keep the contents on resize: {}", e);
+        }
+    };
+
+    // The window's own contents follow its bit gravity (Forget: the
+    // window is exposed by ConfigureWindow): only what was the window's
+    // own (not its children's) lands where the window is visible now
+    let offset = crate::server::dispatch::gravity_offset(
+        new.bit_gravity,
+        (old.width, old.height),
+        (new.width, new.height),
+        crate::server::dispatch::static_offset(old, new),
+    );
+    if let Some((x, y)) = offset {
+        let interior = Rect::new(old_bw, old_bw, old.width as i32, old.height as i32);
+        let own: Vec<Rect> = children.iter().map(|(_, before, _)| *before).collect();
+        let (dx, dy) = (bw + x - old_bw, bw + y - old_bw);
+        let src: Vec<Rect> = region::subtract_region(&[interior], &own)
+            .into_iter()
+            .map(|r| r.translate(dx, dy))
+            .collect();
+        let visible = target_in(server, window, window, Area::ClipByChildren)
+            .map(|t| t.clip)
+            .unwrap_or_default();
+        let clip = region::intersect_regions(&src, &visible);
+        copy(server, &clip, interior, (bw + x, bw + y));
+    }
+    // The children keep their contents where their win gravity put them
+    for (c, before, now) in children {
+        let mut clip = Vec::new();
+        for area in [Area::Border, Area::IncludeInferiors] {
+            if let Some(t) = target_in(server, window, c, area) {
+                clip.extend(t.clip);
             }
         }
-        None => {
-            // Forget: the window itself is exposed by ConfigureWindow
-            let children: Vec<u32> = server
-                .children
-                .get(&Window::new(window))
-                .map(|v| v.iter().map(|c| c.id().get()).collect())
-                .unwrap_or_default();
-            for c in children {
-                expose_subtree(server, c);
-            }
-        }
+        copy(server, &clip, before, (now.x, now.y));
     }
     release_pixmap(server, old_pixmap);
 }
@@ -1462,6 +1495,69 @@ mod tests {
         s.configure_window(Window::new(0x4200), &shrink, 1).unwrap();
         assert_eq!(pixel(&mut s, win(0x4200), 1, 0), 0x55_5555);
         assert_eq!(pixel(&mut s, win(0x4200), 3, 2), 0x10_4200);
+    }
+
+    #[test]
+    fn resize_keeps_children_contents_by_win_gravity() {
+        let (mut s, _) = server();
+        window(&mut s, 0x4200, ROOT, 10, 10, 10, 10, 0);
+        window(&mut s, 0x4201, 0x4200, 1, 1, 2, 2, 0);
+        window(&mut s, 0x4202, 0x4200, 6, 6, 2, 2, 0);
+        s.window_info
+            .get_mut(&Window::new(0x4201))
+            .unwrap()
+            .win_gravity = 9;
+        redirect(&mut s, 1, 0x4200, MANUAL);
+        fill(&mut s, 0x4200, 0x44_4444, (0, 0, 10, 10));
+        fill(&mut s, 0x4201, 0x55_5555, (0, 0, 2, 2));
+        fill(&mut s, 0x4202, 0x66_6666, (0, 0, 2, 2));
+        s.take_client_events(1);
+        // NorthWest bit gravity for the parent, SouthEast win gravity for
+        // the first child
+        s.window_info
+            .get_mut(&Window::new(0x4200))
+            .unwrap()
+            .bit_gravity = 1;
+        let grow = WindowChanges {
+            width: Some(14),
+            height: Some(12),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x4200), &grow, 1).unwrap();
+        assert_eq!(s.window_info[&Window::new(0x4201)].x, 5);
+        assert_eq!(s.window_info[&Window::new(0x4201)].y, 3);
+        // Both children keep their contents, the moved one at its new
+        // place; its old place shows the parent's contents again
+        assert_eq!(pixel(&mut s, win(0x4201), 0, 0), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4200), 6, 4), 0x55_5555);
+        assert_eq!(pixel(&mut s, win(0x4202), 1, 1), 0x66_6666);
+        assert_ne!(pixel(&mut s, win(0x4200), 1, 1), 0x55_5555);
+        // The parent's own contents stay, the new strips get its background
+        assert_eq!(pixel(&mut s, win(0x4200), 0, 0), 0x44_4444);
+        assert_eq!(pixel(&mut s, win(0x4200), 12, 11), 0x10_4200);
+        let ev = s.take_client_events(1);
+        assert!(!ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4201));
+        assert!(!ev.iter().any(|e| e[0] == 12 && r32(e, 4) == 0x4202));
+    }
+
+    #[test]
+    fn circulate_repaints_inside_redirected_window() {
+        let (mut s, _) = server();
+        window(&mut s, 0x4200, ROOT, 10, 10, 10, 10, 0);
+        window(&mut s, 0x4201, 0x4200, 0, 0, 4, 4, 0);
+        window(&mut s, 0x4202, 0x4200, 2, 2, 4, 4, 0);
+        redirect(&mut s, 1, 0x4200, MANUAL);
+        fill(&mut s, 0x4202, 0x66_6666, (0, 0, 4, 4));
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 3), 0x66_6666);
+        s.take_client_events(1);
+        // RaiseLowest: 0x4201 comes on top and is painted there
+        s.circulate_window(Window::new(0x4200), 0, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 3), 0x10_4201);
+        assert!(exposed(&mut s, 0x4201));
+        // LowerHighest: 0x4202's background shows again over the overlap
+        s.circulate_window(Window::new(0x4200), 1, 1).unwrap();
+        assert_eq!(pixel(&mut s, win(0x4200), 3, 3), 0x10_4202);
+        assert!(exposed(&mut s, 0x4202));
     }
 
     const ROOT: u32 = crate::server::dispatch::ROOT_WINDOW_ID;

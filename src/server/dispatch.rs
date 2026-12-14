@@ -86,6 +86,7 @@ pub mod event_code {
     pub const REPARENT_NOTIFY: u8 = 21;
     pub const CONFIGURE_NOTIFY: u8 = 22;
     pub const CONFIGURE_REQUEST: u8 = 23;
+    pub const GRAVITY_NOTIFY: u8 = 24;
     pub const CIRCULATE_NOTIFY: u8 = 26;
     pub const CIRCULATE_REQUEST: u8 = 27;
     pub const PROPERTY_NOTIFY: u8 = 28;
@@ -658,6 +659,58 @@ pub fn encode_unmap_notify(event: Window, window: Window, from_configure: bool) 
     put_u32(&mut b, 8, win(window));
     b[12] = from_configure as u8;
     b
+}
+
+/// Encode a GravityNotify event (`x`, `y`: the window's new position in
+/// its parent)
+pub fn encode_gravity_notify(event: Window, window: Window, x: i16, y: i16) -> EventBytes {
+    let mut b = [0u8; 32];
+    b[0] = event_code::GRAVITY_NOTIFY;
+    put_u32(&mut b, 4, win(event));
+    put_u32(&mut b, 8, win(window));
+    put_i16(&mut b, 12, x);
+    put_i16(&mut b, 14, y);
+    b
+}
+
+/// Offset applied by a gravity when a window's interior is resized from
+/// `old` to `new` (width, height): where its old contents go in it
+/// (bit-gravity), or how much its children move (win-gravity). `fixed` is
+/// the offset that keeps them in place on the screen (Static gravity): the
+/// old interior origin minus the new one. None for gravity 0 (Forget for
+/// bit-gravity, Unmap for win-gravity).
+pub(crate) fn gravity_offset(
+    gravity: u8,
+    old: (u16, u16),
+    new: (u16, u16),
+    fixed: (i32, i32),
+) -> Option<(i32, i32)> {
+    let (dw, dh) = (new.0 as i32 - old.0 as i32, new.1 as i32 - old.1 as i32);
+    if gravity == 10 {
+        return Some(fixed);
+    }
+    let x = match gravity {
+        0 => return None,
+        1 | 4 | 7 => 0,
+        2 | 5 | 8 => dw / 2,
+        _ => dw,
+    };
+    let y = match gravity {
+        1..=3 => 0,
+        4..=6 => dh / 2,
+        _ => dh,
+    };
+    Some((x, y))
+}
+
+/// Static-gravity offset of a window configured from `old` to `new`: the
+/// old interior origin minus the new one (parent coordinates)
+pub(crate) fn static_offset(old: &WindowInfo, new: &WindowInfo) -> (i32, i32) {
+    let (obw, nbw) = (old.border_width as i32, new.border_width as i32);
+    (
+        (old.x as i32 + obw) - (new.x as i32 + nbw),
+        (old.y as i32 + obw) - (new.y as i32 + nbw),
+    )
 }
 
 /// Encode a MapNotify event
@@ -1487,6 +1540,16 @@ impl Server {
 
     /// Unmap a window, generating UnmapNotify and exposing the parent area
     pub fn unmap_window(&mut self, window: Window) -> Result<(), Box<dyn Error + Send + Sync>> {
+        self.unmap_window_from(window, false)
+    }
+
+    /// `unmap_window`; `from_configure` is set for a window unmapped by
+    /// its parent's resize (win-gravity Unmap)
+    fn unmap_window_from(
+        &mut self,
+        window: Window,
+        from_configure: bool,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let Some(info) = self.window_info.get(&window) else {
             return Ok(());
         };
@@ -1512,7 +1575,7 @@ impl Server {
             }
             None => return Ok(()),
         };
-        self.notify_structure(window, |ev| encode_unmap_notify(ev, window, false));
+        self.notify_structure(window, |ev| encode_unmap_notify(ev, window, from_configure));
         super::extensions::composite::window_unmapped(self, parent, (x, y, w, h));
 
         if was_viewable {
@@ -1817,6 +1880,14 @@ impl Server {
         self.notify_structure(target, |ev| {
             encode_circulate_event(false, ev, target, place)
         });
+        // Inside a redirected hierarchy COMPOSITE repaints the backing
+        // pixmap and exposes what changed
+        if super::extensions::composite::in_redirected_hierarchy(self, window) {
+            if let Some(info) = self.window_info.get(&target).cloned() {
+                super::extensions::composite::window_configured(self, target, &info, true, &[]);
+            }
+            return Ok(());
+        }
         for w in exposed {
             let Some(info) = self.window_info.get(&w) else {
                 continue;
@@ -1865,8 +1936,11 @@ impl Server {
     ///
     /// Redirected to a ConfigureRequest if another client holds
     /// SubstructureRedirect on the parent. Otherwise geometry and stacking
-    /// are updated, ConfigureNotify is generated, and Expose is sent if the
-    /// size changed (bit-gravity Forget discards the contents).
+    /// are updated and ConfigureNotify is generated. A resize then applies
+    /// the gravities: the children move by their win-gravity (GravityNotify,
+    /// or unmapped with Unmap gravity), the contents follow the bit-gravity
+    /// and Expose is sent for what they do not cover (the whole window with
+    /// Forget).
     pub fn configure_window(
         &mut self,
         window: Window,
@@ -1899,6 +1973,35 @@ impl Server {
             }
         }
 
+        let mut updated = info.clone();
+        updated.x = changes.x.unwrap_or(info.x);
+        updated.y = changes.y.unwrap_or(info.y);
+        updated.width = changes.width.unwrap_or(info.width);
+        updated.height = changes.height.unwrap_or(info.height);
+        updated.border_width = changes.border_width.unwrap_or(info.border_width);
+        let resized = updated.width != info.width || updated.height != info.height;
+        let old_size = (info.width, info.height);
+        let new_size = (updated.width, updated.height);
+        // Where the old contents go (None: Forget, everything is exposed)
+        let contents = if resized {
+            gravity_offset(
+                info.bit_gravity,
+                old_size,
+                new_size,
+                static_offset(&info, &updated),
+            )
+        } else {
+            Some((0, 0))
+        };
+        // Contents drawn natively are shifted in the native window (a
+        // redirected hierarchy is handled by COMPOSITE)
+        let shift = contents.filter(|&o| {
+            o != (0, 0)
+                && info.class != WindowClass::InputOnly
+                && self.is_viewable(window)
+                && !super::extensions::composite::in_redirected_hierarchy(self, window)
+        });
+
         if let Some(&backend_window) = self.windows.get(&window) {
             let config = crate::backend::WindowConfig {
                 x: changes.x,
@@ -1908,6 +2011,11 @@ impl Server {
                 border_width: changes.border_width,
                 stack_mode: None,
             };
+            // Shifts towards the origin are done while the old contents
+            // are still there, the others once the window has grown
+            if let Some((dx, dy)) = shift {
+                self.shift_native_contents(backend_window, old_size, (dx.min(0), dy.min(0)));
+            }
             if changes.x.is_some()
                 || changes.y.is_some()
                 || changes.width.is_some()
@@ -1915,6 +2023,9 @@ impl Server {
                 || changes.border_width.is_some()
             {
                 self.backend.configure_window(backend_window, config)?;
+            }
+            if let Some((dx, dy)) = shift {
+                self.shift_native_contents(backend_window, new_size, (dx.max(0), dy.max(0)));
             }
             if let Some(width) = changes.border_width.filter(|w| *w != info.border_width) {
                 self.backend
@@ -1927,37 +2038,19 @@ impl Server {
             }
         }
 
-        let updated = {
-            let Some(entry) = self.window_info.get_mut(&window) else {
-                return Ok(());
-            };
-            if let Some(v) = changes.x {
-                entry.x = v;
+        match self.window_info.get_mut(&window) {
+            Some(entry) => {
+                entry.x = updated.x;
+                entry.y = updated.y;
+                entry.width = updated.width;
+                entry.height = updated.height;
+                entry.border_width = updated.border_width;
             }
-            if let Some(v) = changes.y {
-                entry.y = v;
-            }
-            if let Some(v) = changes.width {
-                entry.width = v;
-            }
-            if let Some(v) = changes.height {
-                entry.height = v;
-            }
-            if let Some(v) = changes.border_width {
-                entry.border_width = v;
-            }
-            entry.clone()
-        };
+            None => return Ok(()),
+        }
         if let Some(mode) = changes.stack_mode {
             self.restack(window, changes.sibling, mode);
         }
-
-        super::extensions::composite::window_configured(
-            self,
-            window,
-            &info,
-            changes.stack_mode.is_some(),
-        );
 
         let above = self.sibling_below(window);
         self.notify_structure(window, |ev| {
@@ -1974,15 +2067,128 @@ impl Server {
             )
         });
 
-        let resized = updated.width != info.width || updated.height != info.height;
+        let moved = if resized {
+            self.gravitate_children(window, &info, &updated)?
+        } else {
+            Vec::new()
+        };
+        super::extensions::composite::window_configured(
+            self,
+            window,
+            &info,
+            changes.stack_mode.is_some(),
+            &moved,
+        );
+
         if resized && updated.class != WindowClass::InputOnly && self.is_viewable(window) {
-            let grew = updated.width > info.width || updated.height > info.height;
-            if grew || updated.bit_gravity == 0 {
-                let event = encode_expose_event(window, 0, 0, updated.width, updated.height, 0);
+            let all = crate::backend::region::Rect::new(
+                0,
+                0,
+                updated.width as i32,
+                updated.height as i32,
+            );
+            let exposed = match contents {
+                None => vec![all],
+                Some((dx, dy)) => crate::backend::region::subtract(
+                    &[all],
+                    &crate::backend::region::Rect::new(
+                        dx,
+                        dy,
+                        info.width as i32,
+                        info.height as i32,
+                    ),
+                ),
+            };
+            let n = exposed.len();
+            for (i, r) in exposed.into_iter().enumerate() {
+                let event = encode_expose_event(
+                    window,
+                    r.x as u16,
+                    r.y as u16,
+                    r.w as u16,
+                    r.h as u16,
+                    (n - 1 - i) as u16,
+                );
                 self.deliver_to_selectors(window, event_mask::EXPOSURE, event);
             }
         }
         Ok(())
+    }
+
+    /// Move the contents of a native window of size `size` by `offset`
+    /// (bit-gravity on resize)
+    fn shift_native_contents(
+        &mut self,
+        window: BackendWindow,
+        size: (u16, u16),
+        offset: (i32, i32),
+    ) {
+        if offset == (0, 0) {
+            return;
+        }
+        let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+        let drawable = crate::backend::BackendDrawable::Window(window);
+        if let Err(e) = self.backend.copy_area(
+            drawable,
+            drawable,
+            &crate::backend::BackendGC::default(),
+            0,
+            0,
+            size.0,
+            size.1,
+            c16(offset.0),
+            c16(offset.1),
+        ) {
+            log::debug!("Cannot keep the contents of a resized window: {}", e);
+        }
+    }
+
+    /// `window` was resized from `old` to `new`: move its children by
+    /// their win-gravity (GravityNotify) and unmap those with Unmap
+    /// gravity (UnmapNotify from-configure). Returns the moved children
+    /// with their previous state.
+    fn gravitate_children(
+        &mut self,
+        window: Window,
+        old: &WindowInfo,
+        new: &WindowInfo,
+    ) -> Result<Vec<(Window, WindowInfo)>, Box<dyn Error + Send + Sync>> {
+        let old_size = (old.width, old.height);
+        let new_size = (new.width, new.height);
+        let fixed = static_offset(old, new);
+        let mut moved = Vec::new();
+        for child in self.get_children(window) {
+            let Some(info) = self.window_info.get(&child).cloned() else {
+                continue;
+            };
+            let Some((dx, dy)) = gravity_offset(info.win_gravity, old_size, new_size, fixed) else {
+                self.unmap_window_from(child, true)?;
+                continue;
+            };
+            if (dx, dy) == (0, 0) {
+                continue;
+            }
+            let c16 = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let (x, y) = (c16(info.x as i32 + dx), c16(info.y as i32 + dy));
+            if let Some(entry) = self.window_info.get_mut(&child) {
+                entry.x = x;
+                entry.y = y;
+            }
+            if let Some(&backend_window) = self.windows.get(&child) {
+                let config = crate::backend::WindowConfig {
+                    x: Some(x),
+                    y: Some(y),
+                    width: None,
+                    height: None,
+                    border_width: None,
+                    stack_mode: None,
+                };
+                self.backend.configure_window(backend_window, config)?;
+            }
+            self.notify_structure(child, |ev| encode_gravity_notify(ev, child, x, y));
+            moved.push((child, info));
+        }
+        Ok(moved)
     }
 
     // -----------------------------------------------------------------------
@@ -4100,18 +4306,19 @@ impl Server {
                 let Some(w) = self.x11_window_for(&window) else {
                     return;
                 };
-                let updated = match self.window_info.get_mut(&w) {
+                let (old, updated) = match self.window_info.get_mut(&w) {
                     Some(info)
                         if info.x != x
                             || info.y != y
                             || info.width != width
                             || info.height != height =>
                     {
+                        let old = info.clone();
                         info.x = x;
                         info.y = y;
                         info.width = width;
                         info.height = height;
-                        info.clone()
+                        (old, info.clone())
                     }
                     _ => return, // unchanged (e.g. echo of our own ConfigureWindow)
                 };
@@ -4129,6 +4336,20 @@ impl Server {
                         updated.override_redirect,
                     )
                 });
+                // Resized natively (the backend keeps or exposes the
+                // contents): the children still follow their win-gravity
+                let moved = if old.width != width || old.height != height {
+                    match self.gravitate_children(w, &old, &updated) {
+                        Ok(moved) => moved,
+                        Err(e) => {
+                            log::debug!("Window gravity failed: {}", e);
+                            Vec::new()
+                        }
+                    }
+                } else {
+                    Vec::new()
+                };
+                super::extensions::composite::window_configured(self, w, &old, false, &moved);
             }
             BackendEvent::DestroyNotify { window } => {
                 if let Some(w) = self.x11_window_for(&window) {
@@ -5625,5 +5846,275 @@ mod tests {
         s.set_security_policy(crate::security::SecurityPolicy::permissive());
         assert_eq!(s.check_request_policy(C1, 15, &req(0x20)), None);
         assert!(!s.isolated_from(C1, w(0x20)));
+    }
+
+    /// Parent 0x10 (100x100 at 0,0) with one 10x10 child at (10, 10) per
+    /// win-gravity (0x20 + gravity), all mapped, StructureNotify selected
+    /// on the children by C1
+    fn gravity_family(s: &mut Server) {
+        let root = s.root_window();
+        create(s, C1, 0x10, root, 0, 0, 100, 100);
+        s.map_window(w(0x10), C1).unwrap();
+        for g in 0..=10u8 {
+            let id = 0x20 + g as u32;
+            create(s, C1, id, w(0x10), 10, 10, 10, 10);
+            s.window_info.get_mut(&w(id)).unwrap().win_gravity = g;
+            s.map_window(w(id), C1).unwrap();
+            select(s, C1, w(id), event_mask::STRUCTURE_NOTIFY);
+        }
+        s.take_client_events(C1);
+    }
+
+    fn pos(s: &Server, id: u32) -> (i16, i16) {
+        let i = &s.window_info[&w(id)];
+        (i.x, i.y)
+    }
+
+    #[test]
+    fn resize_moves_children_by_win_gravity() {
+        let mut s = server();
+        gravity_family(&mut s);
+        // Grow by (40, 20) and move the parent by (5, 7)
+        let changes = WindowChanges {
+            x: Some(5),
+            y: Some(7),
+            width: Some(140),
+            height: Some(120),
+            ..Default::default()
+        };
+        s.configure_window(w(0x10), &changes, C1).unwrap();
+        let expected = [
+            (1, (10, 10)), // NorthWest
+            (2, (30, 10)), // North
+            (3, (50, 10)), // NorthEast
+            (4, (10, 20)), // West
+            (5, (30, 20)), // Center
+            (6, (50, 20)), // East
+            (7, (10, 30)), // SouthWest
+            (8, (30, 30)), // South
+            (9, (50, 30)), // SouthEast
+            (10, (5, 3)),  // Static: same place on the screen
+        ];
+        for (g, p) in expected {
+            assert_eq!(pos(&s, 0x20 + g), p, "gravity {}", g);
+        }
+        // Unmap gravity
+        assert!(!s.window_info[&w(0x20)].mapped);
+        let ev = s.take_client_events(C1);
+        let unmap: Vec<_> = ev
+            .iter()
+            .filter(|e| e[0] == event_code::UNMAP_NOTIFY)
+            .collect();
+        assert_eq!(unmap.len(), 1);
+        assert_eq!(u32_at(unmap[0], 8), 0x20);
+        assert_eq!(unmap[0][12], 1); // from-configure
+                                     // GravityNotify for every moved child (not NorthWest), with the
+                                     // new position
+        let gravity: Vec<_> = ev
+            .iter()
+            .filter(|e| e[0] == event_code::GRAVITY_NOTIFY)
+            .map(|e| (u32_at(e, 8), i16_at(e, 12), i16_at(e, 14)))
+            .collect();
+        assert_eq!(gravity.len(), 9);
+        for (g, (x, y)) in expected.iter().skip(1) {
+            assert!(gravity.contains(&(0x20 + g, *x, *y)), "gravity {}", g);
+        }
+        // A move without a resize moves no child
+        let changes = WindowChanges {
+            x: Some(50),
+            ..Default::default()
+        };
+        s.configure_window(w(0x10), &changes, C1).unwrap();
+        assert_eq!(pos(&s, 0x2a), (5, 3));
+        assert!(codes(&s.take_client_events(C1)).is_empty());
+    }
+
+    #[test]
+    fn shrink_moves_children_and_selects_on_parent() {
+        let mut s = server();
+        gravity_family(&mut s);
+        select(
+            &mut s,
+            C2,
+            w(0x10),
+            event_mask::STRUCTURE_NOTIFY | event_mask::SUBSTRUCTURE_NOTIFY,
+        );
+        let changes = WindowChanges {
+            width: Some(61),
+            height: Some(81),
+            ..Default::default()
+        };
+        s.configure_window(w(0x10), &changes, C1).unwrap();
+        // dw = -39, dh = -19 (half: -19, -9)
+        assert_eq!(pos(&s, 0x25), (-9, 1)); // Center
+        assert_eq!(pos(&s, 0x29), (-29, -9)); // SouthEast
+        assert_eq!(pos(&s, 0x2a), (10, 10)); // Static, parent not moved
+                                             // SubstructureNotify on the parent: ConfigureNotify first, then
+                                             // UnmapNotify / GravityNotify for the children
+        let ev = s.take_client_events(C2);
+        assert_eq!(ev[0][0], event_code::CONFIGURE_NOTIFY);
+        assert_eq!(
+            ev.iter()
+                .filter(|e| e[0] == event_code::GRAVITY_NOTIFY)
+                .count(),
+            8
+        );
+        let g = ev
+            .iter()
+            .find(|e| e[0] == event_code::GRAVITY_NOTIFY && u32_at(e, 8) == 0x29)
+            .unwrap();
+        assert_eq!(u32_at(g, 4), 0x10); // event window: the parent
+    }
+
+    #[test]
+    fn native_resize_moves_children_by_win_gravity() {
+        let mut s = server();
+        gravity_family(&mut s);
+        let native = s.windows[&w(0x10)];
+        s.process_backend_event(BackendEvent::Configure {
+            window: native,
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 100,
+        });
+        assert_eq!(pos(&s, 0x29), (30, 10));
+        assert!(!s.window_info[&w(0x20)].mapped);
+        let ev = s.take_client_events(C1);
+        assert!(ev
+            .iter()
+            .any(|e| e[0] == event_code::GRAVITY_NOTIFY && u32_at(e, 8) == 0x29));
+    }
+
+    /// Expose rectangles (x, y, w, h) queued for C1 on `id`
+    fn exposures(s: &mut Server, id: u32) -> Vec<(u16, u16, u16, u16)> {
+        s.take_client_events(C1)
+            .iter()
+            .filter(|e| e[0] == event_code::EXPOSE && u32_at(e, 4) == id)
+            .map(|e| {
+                let u = |o: usize| u16::from_le_bytes([e[o], e[o + 1]]);
+                (u(8), u(10), u(12), u(14))
+            })
+            .collect()
+    }
+
+    fn native_pixel(s: &mut Server, id: u32, x: i16, y: i16) -> u32 {
+        let bw = s.windows[&w(id)];
+        let d = s
+            .backend
+            .get_image(
+                crate::backend::BackendDrawable::Window(bw),
+                x,
+                y,
+                1,
+                1,
+                !0,
+                2,
+            )
+            .unwrap()
+            .2;
+        u32::from_le_bytes([d[0], d[1], d[2], d[3]])
+    }
+
+    fn put_pixel(s: &mut Server, id: u32, x: i16, y: i16, p: u32) {
+        let gc = GContext::new(0x50_0000);
+        s.create_gc(gc, Drawable::Window(w(id)), &[]).unwrap();
+        s.put_image(
+            Drawable::Window(w(id)),
+            gc,
+            1,
+            1,
+            x,
+            y,
+            24,
+            2,
+            &p.to_le_bytes(),
+        )
+        .unwrap();
+        s.free_gc(gc);
+    }
+
+    fn resize(s: &mut Server, id: u32, width: u16, height: u16) {
+        let changes = WindowChanges {
+            width: Some(width),
+            height: Some(height),
+            ..Default::default()
+        };
+        s.configure_window(w(id), &changes, C1).unwrap();
+    }
+
+    #[test]
+    fn resize_keeps_contents_by_bit_gravity() {
+        let mut s = Server::new(Box::new(NullBackend::new().with_pixel_store())).unwrap();
+        assert_eq!(s.register_client(), C1);
+        let root = s.root_window();
+        create(&mut s, C1, 0x10, root, 0, 0, 4, 3);
+        s.map_window(w(0x10), C1).unwrap();
+        select(&mut s, C1, w(0x10), event_mask::EXPOSURE);
+        s.take_client_events(C1);
+
+        // Forget (the default): everything is exposed, even when shrinking
+        resize(&mut s, 0x10, 3, 3);
+        assert_eq!(exposures(&mut s, 0x10), vec![(0, 0, 3, 3)]);
+        resize(&mut s, 0x10, 4, 3);
+        assert_eq!(exposures(&mut s, 0x10), vec![(0, 0, 4, 3)]);
+
+        // NorthWest: the contents stay, only the new strips are exposed
+        s.window_info.get_mut(&w(0x10)).unwrap().bit_gravity = 1;
+        put_pixel(&mut s, 0x10, 0, 0, 0x11_1111);
+        resize(&mut s, 0x10, 6, 4);
+        let mut ex = exposures(&mut s, 0x10);
+        ex.sort();
+        assert_eq!(ex, vec![(0, 3, 6, 1), (4, 0, 2, 3)]);
+        assert_eq!(native_pixel(&mut s, 0x10, 0, 0), 0x11_1111);
+        resize(&mut s, 0x10, 4, 3);
+        assert!(exposures(&mut s, 0x10).is_empty());
+
+        // SouthEast: the contents follow the bottom-right corner
+        s.window_info.get_mut(&w(0x10)).unwrap().bit_gravity = 9;
+        put_pixel(&mut s, 0x10, 3, 2, 0x22_2222);
+        resize(&mut s, 0x10, 6, 5);
+        assert_eq!(native_pixel(&mut s, 0x10, 5, 4), 0x22_2222);
+        let mut ex = exposures(&mut s, 0x10);
+        ex.sort();
+        assert_eq!(ex, vec![(0, 0, 6, 2), (0, 2, 2, 3)]);
+        resize(&mut s, 0x10, 4, 3);
+        assert_eq!(native_pixel(&mut s, 0x10, 3, 2), 0x22_2222);
+        assert!(exposures(&mut s, 0x10).is_empty());
+
+        // Center, growing by an odd amount
+        s.window_info.get_mut(&w(0x10)).unwrap().bit_gravity = 5;
+        put_pixel(&mut s, 0x10, 0, 0, 0x33_3333);
+        resize(&mut s, 0x10, 7, 3);
+        assert_eq!(native_pixel(&mut s, 0x10, 1, 0), 0x33_3333);
+        assert_eq!(exposures(&mut s, 0x10).len(), 2);
+
+        // Static: the contents keep their place on the screen
+        s.window_info.get_mut(&w(0x10)).unwrap().bit_gravity = 10;
+        put_pixel(&mut s, 0x10, 2, 2, 0x44_4444);
+        let changes = WindowChanges {
+            x: Some(-2),
+            width: Some(9),
+            ..Default::default()
+        };
+        s.configure_window(w(0x10), &changes, C1).unwrap();
+        assert_eq!(native_pixel(&mut s, 0x10, 4, 2), 0x44_4444);
+    }
+
+    #[test]
+    fn gravity_offsets() {
+        let f = (3, -4);
+        let g = |gravity| gravity_offset(gravity, (10, 10), (15, 21), f);
+        assert_eq!(g(0), None);
+        assert_eq!(g(1), Some((0, 0)));
+        assert_eq!(g(2), Some((2, 0)));
+        assert_eq!(g(3), Some((5, 0)));
+        assert_eq!(g(4), Some((0, 5)));
+        assert_eq!(g(5), Some((2, 5)));
+        assert_eq!(g(6), Some((5, 5)));
+        assert_eq!(g(7), Some((0, 11)));
+        assert_eq!(g(8), Some((2, 11)));
+        assert_eq!(g(9), Some((5, 11)));
+        assert_eq!(g(10), Some(f));
     }
 }
