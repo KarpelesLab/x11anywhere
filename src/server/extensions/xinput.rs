@@ -9,10 +9,13 @@
 //! the core events. Raw events go to root-window selectors regardless of
 //! grabs. XIGrabDevice, XIAllowEvents and XI2 passive button/keycode grabs
 //! use the core grab machinery (an `ActiveGrab` / `PassiveGrab` carrying an
-//! XI2 mask).
+//! XI2 mask). XI 2.3 pointer barrier events (BarrierHit / BarrierLeave)
+//! come from the XFIXES barriers and XIBarrierReleasePointer releases the
+//! pointer through a barrier for one crossing.
 
 use super::input::{self, InputEvent};
 use super::wire::{err, error, r16, r32, r8, Buf};
+use super::xfixes::BarrierNotify;
 use super::{atom, queue_to, window_abs_origin, window_geometry};
 use super::{XI_ERROR_BASE, XI_EVENT_BASE, XI_MAJOR};
 use crate::backend::BackendEvent;
@@ -41,6 +44,12 @@ pub const XI_FOCUS_IN: u16 = 9;
 pub const XI_FOCUS_OUT: u16 = 10;
 pub const XI_RAW_KEY_PRESS: u16 = 13;
 pub const XI_RAW_MOTION: u16 = 17;
+pub const XI_BARRIER_HIT: u16 = 25;
+pub const XI_BARRIER_LEAVE: u16 = 26;
+
+/// XIBarrierEvent flags
+pub const XI_BARRIER_POINTER_RELEASED: u32 = 1 << 0;
+pub const XI_BARRIER_DEVICE_IS_GRABBED: u32 = 1 << 1;
 
 const GENERIC_EVENT: u8 = 35;
 const NUM_BUTTONS: u16 = 10;
@@ -87,6 +96,18 @@ fn is_pointer(d: &Device) -> bool {
 
 fn device(id: u16) -> Option<&'static Device> {
     DEVICES.iter().find(|d| d.id == id)
+}
+
+/// A device of an XFIXES CreatePointerBarrier device list: None for a
+/// device that is not a master (BadDevice), otherwise whether it covers
+/// the master pointer. XIAllDevices / XIAllMasterDevices cover it.
+pub fn barrier_device(id: u16) -> Option<bool> {
+    if id == ALL_DEVICES || id == ALL_MASTER_DEVICES {
+        return Some(true);
+    }
+    device(id)
+        .filter(|d| d.use_ <= 2)
+        .map(|d| d.id == MASTER_POINTER)
 }
 
 #[derive(Debug, Default)]
@@ -415,6 +436,74 @@ pub fn encode_raw_event(
         }
     }
     b.finish_generic_event()
+}
+
+/// Encode an XIBarrierEvent (XI_BarrierHit / XI_BarrierLeave).
+pub fn encode_barrier_event(e: &BarrierNotify, root: u32, flags: u32) -> Vec<u8> {
+    let mut b = Buf::new();
+    b.u8(GENERIC_EVENT)
+        .u8(XI_MAJOR)
+        .u16(0)
+        .u32(0)
+        .u16(if e.hit {
+            XI_BARRIER_HIT
+        } else {
+            XI_BARRIER_LEAVE
+        })
+        .u16(MASTER_POINTER)
+        .u32(e.time)
+        .u32(e.event_id)
+        .u32(root)
+        .u32(e.window)
+        .u32(e.barrier)
+        .u32(e.dtime)
+        .u32(flags)
+        .u16(XTEST_POINTER) // sourceid
+        .u16(0)
+        .u32(fp1616(e.root.0))
+        .u32(fp1616(e.root.1))
+        // dx, dy: FP3232 (integer part, fraction)
+        .i32(e.delta.0)
+        .u32(0)
+        .i32(e.delta.1)
+        .u32(0);
+    b.finish_generic_event()
+}
+
+/// Deliver a barrier event. Like Xorg's ProcessBarrierEvent, only the
+/// client that created the barrier receives it: through its pointer grab
+/// if it grabbed the pointer on the barrier window with an XI2 mask
+/// including the event, otherwise if it selected the event on the
+/// barrier window (normally the root) with XISelectEvents.
+pub fn deliver_barrier_event(server: &mut Server, e: &BarrierNotify) {
+    let evtype = if e.hit {
+        XI_BARRIER_HIT
+    } else {
+        XI_BARRIER_LEAVE
+    };
+    let mut flags = 0;
+    if e.released {
+        flags |= XI_BARRIER_POINTER_RELEASED;
+    }
+    let via_grab = match &server.pointer_grab {
+        Some(g) => {
+            flags |= XI_BARRIER_DEVICE_IS_GRABBED;
+            g.client == e.owner
+                && g.window.id().get() == e.window
+                && g.xi2.as_ref().is_some_and(|m| m.has(evtype))
+        }
+        None => false,
+    };
+    let selected = || {
+        let mask = server.ext.xi.client_mask(e.window, e.owner, MASTER_POINTER);
+        mask.get(evtype as usize / 8)
+            .is_some_and(|b| b & (1 << (evtype % 8)) != 0)
+    };
+    if !via_grab && !selected() {
+        return;
+    }
+    let root = server.root_window().id().get();
+    queue_to(server, e.owner, encode_barrier_event(e, root, flags));
 }
 
 /// Deliver the XI2 raw event of a device event to the clients that
@@ -1087,7 +1176,26 @@ pub fn handle(
             // XIChangeHierarchy: the device hierarchy is fixed
             out.extend(bad(err::BAD_IMPLEMENTATION, 0));
         }
-        42 | 57 | 58 | 61 => {}
+        61 => {
+            // XIBarrierReleasePointer: num_barriers, then (deviceid, pad,
+            // barrier, eventid) entries
+            let num = r32(data, 0) as usize;
+            if data.len() < 4 + num.saturating_mul(12) {
+                return out.extend(bad(err::BAD_LENGTH, 0));
+            }
+            for i in 0..num {
+                let off = 4 + i * 12;
+                let (dev, barrier, eventid) =
+                    (r16(data, off), r32(data, off + 4), r32(data, off + 8));
+                if device(dev).is_none() {
+                    return out.extend(bad_device(dev as u32));
+                }
+                if let Err(code) = server.ext.xfixes.release_barrier(client, barrier, eventid) {
+                    return out.extend(bad(code, barrier));
+                }
+            }
+        }
+        42 | 57 | 58 => {}
         _ => out.extend(bad(err::BAD_REQUEST, 0)),
     }
 }
@@ -1095,6 +1203,123 @@ pub fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn barrier_events_end_to_end() {
+        use crate::backend::null::NullBackend;
+        use crate::server::extensions::{handle_extension_request, XFIXES_MAJOR};
+        use std::sync::{Arc, Mutex};
+        let mut srv = Server::new(Box::new(NullBackend::new())).unwrap();
+        assert_eq!(srv.register_client(), 1);
+        assert_eq!(srv.register_client(), 2);
+        let root = srv.root_window();
+        let rid = root.id().get();
+        let s = Arc::new(Mutex::new(srv));
+        let req = |major: u8, minor: u8, client: u32, data: &[u8]| {
+            let mut out = Vec::new();
+            handle_extension_request(&mut out, &[major, minor, 7, 0], data, major, client, &s)
+                .unwrap();
+            out
+        };
+        let barrier = |id: u32, devs: &[u16]| {
+            let mut b = Vec::new();
+            b.extend(id.to_le_bytes());
+            b.extend(rid.to_le_bytes());
+            for v in [100u16, 0, 100, 400] {
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(0u32.to_le_bytes()); // directions
+            b.extend([0u8; 2]);
+            b.extend((devs.len() as u16).to_le_bytes());
+            for d in devs {
+                b.extend(d.to_le_bytes());
+            }
+            b.resize(b.len().div_ceil(4) * 4, 0);
+            b
+        };
+        // Slave devices are refused; client 1's barrier names the pointer
+        let e = req(XFIXES_MAJOR, 31, 1, &barrier(0x20_0001, &[XTEST_POINTER]));
+        assert_eq!((e[0], e[1]), (0, XI_ERROR_BASE));
+        assert!(req(XFIXES_MAJOR, 31, 1, &barrier(0x20_0001, &[MASTER_POINTER])).is_empty());
+        // Client 2 selects barrier events too, but only the creator gets them
+        let mut sel = Vec::new();
+        sel.extend(rid.to_le_bytes());
+        sel.extend(1u16.to_le_bytes());
+        sel.extend([0u8; 2]);
+        sel.extend(ALL_MASTER_DEVICES.to_le_bytes());
+        sel.extend(1u16.to_le_bytes());
+        sel.extend([0, 0, 0, 0x06]); // bits 25 (hit) and 26 (leave)
+        assert!(req(XI_MAJOR, 46, 1, &sel).is_empty());
+        assert!(req(XI_MAJOR, 46, 2, &sel).is_empty());
+        let motion = |x: i16, time: u32| {
+            s.lock().unwrap().handle_pointer_input(
+                root,
+                DeviceInput {
+                    code: input::MOTION_NOTIFY,
+                    detail: 0,
+                    time,
+                    root_x: x,
+                    root_y: 50,
+                    state: 0,
+                },
+            );
+        };
+        let barrier_events = |client: u32| -> Vec<Vec<u8>> {
+            s.lock()
+                .unwrap()
+                .take_client_events(client)
+                .into_iter()
+                .filter(|e| e[0] == GENERIC_EVENT && r16(e, 8) >= XI_BARRIER_HIT)
+                .collect()
+        };
+        motion(90, 10);
+        motion(120, 20);
+        assert_eq!(s.lock().unwrap().get_pointer_position().0, 99);
+        let ev = barrier_events(1);
+        assert_eq!(ev.len(), 1);
+        let e = &ev[0];
+        assert_eq!(e.len(), 68);
+        assert_eq!(r32(e, 4), 9);
+        assert_eq!((r16(e, 8), r16(e, 10), r32(e, 12)), (XI_BARRIER_HIT, 2, 20));
+        assert_eq!((r32(e, 16), r32(e, 20), r32(e, 24)), (1, rid, rid));
+        assert_eq!((r32(e, 28), r32(e, 32), r32(e, 36)), (0x20_0001, 0, 0));
+        assert_eq!((r32(e, 44), r32(e, 48)), (99 << 16, 50 << 16));
+        // dx = 30 (unclamped), FP3232
+        assert_eq!((r32(e, 52), r32(e, 56), r32(e, 60)), (30, 0, 0));
+        assert!(barrier_events(2).is_empty());
+        // Release for the current event id, another client can't
+        let rel = |dev: u16, id: u32, eventid: u32| {
+            let mut d = Vec::new();
+            d.extend(1u32.to_le_bytes());
+            d.extend(dev.to_le_bytes());
+            d.extend([0u8; 2]);
+            d.extend(id.to_le_bytes());
+            d.extend(eventid.to_le_bytes());
+            d
+        };
+        let e = req(XI_MAJOR, 61, 2, &rel(MASTER_POINTER, 0x20_0001, 1));
+        assert_eq!((e[0], e[1]), (0, err::BAD_ACCESS));
+        let e = req(XI_MAJOR, 61, 1, &rel(MASTER_POINTER, 0x20_0009, 1));
+        assert_eq!((e[0], e[1]), (0, super::super::XFIXES_ERROR_BASE + 1));
+        let e = req(XI_MAJOR, 61, 1, &rel(42, 0x20_0001, 1));
+        assert_eq!((e[0], e[1]), (0, XI_ERROR_BASE));
+        assert!(req(XI_MAJOR, 61, 1, &rel(MASTER_POINTER, 0x20_0001, 1)).is_empty());
+        motion(130, 30);
+        assert_eq!(s.lock().unwrap().get_pointer_position().0, 130);
+        let ev = barrier_events(1);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(r16(&ev[0], 8), XI_BARRIER_LEAVE);
+        assert_eq!(
+            (r32(&ev[0], 16), r32(&ev[0], 36)),
+            (1, XI_BARRIER_POINTER_RELEASED)
+        );
+        // A barrier for the master keyboard only does not block
+        assert!(req(XFIXES_MAJOR, 32, 1, &0x20_0001u32.to_le_bytes()).is_empty());
+        assert!(req(XFIXES_MAJOR, 31, 1, &barrier(0x20_0002, &[MASTER_KEYBOARD])).is_empty());
+        motion(60, 40);
+        assert_eq!(s.lock().unwrap().get_pointer_position().0, 60);
+        assert!(barrier_events(1).is_empty());
+    }
 
     #[test]
     fn device_event_layout() {

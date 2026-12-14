@@ -8,7 +8,7 @@
 use super::region::{Rect, Region};
 use super::shape::{self, parse_rects};
 use super::wire::{err, error, pad4, r16, r32, r8, ri16, Buf};
-use super::{queue_to, window_geometry, XFIXES_ERROR_BASE, XFIXES_MAJOR};
+use super::{queue_to, window_geometry, XFIXES_ERROR_BASE, XFIXES_MAJOR, XI_ERROR_BASE};
 use crate::protocol::{Atom, Drawable, GContext, Pixmap, Rectangle, Window};
 use crate::server::Server;
 use std::collections::HashMap;
@@ -61,20 +61,98 @@ struct CursorMeta {
 }
 
 /// A pointer barrier, normalized so that x1 <= x2 and y1 <= y2
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Barrier {
     pub owner: u32,
+    /// Window given at creation (the `event` window of barrier events)
+    pub window: u32,
     pub x1: i32,
     pub y1: i32,
     pub x2: i32,
     pub y2: i32,
     pub directions: u32,
+    /// Whether the barrier applies to the master pointer: its device list
+    /// is empty or names it (a barrier for the master keyboard only is
+    /// accepted but constrains nothing)
+    pub pointer: bool,
+    /// XI 2.3 barrier event state
+    pub track: BarrierTrack,
 }
 
 impl Barrier {
     fn vertical(&self) -> bool {
         self.x1 == self.x2
     }
+
+    /// Xorg's barrier_inside_hit_box: the barrier plus 2 pixels on each
+    /// blocking side. The pointer leaves the barrier (BarrierLeave) when
+    /// it moves out of this box.
+    fn inside_hit_box(&self, x: i32, y: i32) -> bool {
+        const EXTENT: i32 = 2;
+        let (mut x1, mut x2, mut y1, mut y2) = (self.x1, self.x2, self.y1, self.y2);
+        let blocked = !self.directions;
+        if self.vertical() {
+            if blocked & BARRIER_POSITIVE_X != 0 {
+                x1 -= EXTENT;
+            }
+            if blocked & BARRIER_NEGATIVE_X != 0 {
+                x2 += EXTENT;
+            }
+        } else {
+            if blocked & BARRIER_POSITIVE_Y != 0 {
+                y1 -= EXTENT;
+            }
+            if blocked & BARRIER_NEGATIVE_Y != 0 {
+                y2 += EXTENT;
+            }
+        }
+        x >= x1 && x <= x2 && y >= y1 && y <= y2
+    }
+}
+
+/// Per-barrier XI 2.3 event state (Xorg's PointerBarrierClient fields)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierTrack {
+    /// The pointer is at the barrier (hit or released through it) and has
+    /// not left its hit box yet
+    pub hit: bool,
+    /// Event id of the current hit sequence; a new one after each leave
+    pub event_id: u32,
+    /// XIBarrierReleasePointer: the pointer passes the barrier while
+    /// `event_id` equals this
+    pub released_id: Option<u32>,
+    /// Time of the last event of this sequence (for dtime)
+    pub last_time: Option<u32>,
+}
+
+impl Default for BarrierTrack {
+    fn default() -> Self {
+        BarrierTrack {
+            hit: false,
+            event_id: 1,
+            released_id: None,
+            last_time: None,
+        }
+    }
+}
+
+/// An XI_BarrierHit / XI_BarrierLeave event to deliver
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BarrierNotify {
+    pub barrier: u32,
+    pub owner: u32,
+    pub window: u32,
+    /// BarrierHit (else BarrierLeave)
+    pub hit: bool,
+    pub event_id: u32,
+    pub time: u32,
+    pub dtime: u32,
+    /// XIBarrierPointerReleased
+    pub released: bool,
+    /// Pointer position after the barriers constrained it
+    pub root: (i32, i32),
+    /// Unconstrained motion of the device
+    pub delta: (i32, i32),
 }
 
 #[derive(Debug, Default)]
@@ -770,35 +848,154 @@ pub fn constrain_motion<'a>(
     from: (i32, i32),
     to: (i32, i32),
 ) -> (i32, i32) {
+    constrain_with(barriers.enumerate(), from, to, |_| false).0
+}
+
+/// `constrain_motion` over keyed barriers, where `passes(key)` lets the
+/// pointer through a barrier (XIBarrierReleasePointer). Also returns the
+/// barriers met on the way: (key, blocked).
+fn constrain_with<'a, K: Copy + PartialEq>(
+    barriers: impl Iterator<Item = (K, &'a Barrier)> + Clone,
+    from: (i32, i32),
+    to: (i32, i32),
+    passes: impl Fn(K) -> bool,
+) -> ((i32, i32), Vec<(K, bool)>) {
     let mut to = to;
-    for _ in 0..4 {
+    let mut met: Vec<(K, bool)> = Vec::new();
+    let mut clamps = 0;
+    while clamps < 4 {
         let nearest = barriers
             .clone()
-            .filter_map(|b| barrier_hit(b, from, to).map(|(t, c)| (t, c, b.vertical())))
+            .filter(|(k, _)| !met.iter().any(|(m, _)| m == k))
+            .filter_map(|(k, b)| barrier_hit(b, from, to).map(|(t, c)| (t, k, c, b.vertical())))
             .min_by(|a, b| a.0.total_cmp(&b.0));
-        match nearest {
-            Some((_, c, true)) => to.0 = c,
-            Some((_, c, false)) => to.1 = c,
-            None => break,
+        let Some((_, k, c, vertical)) = nearest else {
+            break;
+        };
+        if passes(k) {
+            met.push((k, false));
+            continue;
+        }
+        met.push((k, true));
+        clamps += 1;
+        if vertical {
+            to.0 = c;
+        } else {
+            to.1 = c;
         }
     }
-    to
+    (to, met)
+}
+
+impl XFixesState {
+    /// Move the master pointer from `from` to `to` through the barriers
+    /// (XI 2.3 semantics, after Xorg's input_constrain_cursor): returns
+    /// the constrained position and the barrier events to deliver. A
+    /// blocking barrier sends BarrierHit on each motion against it; a
+    /// released barrier lets the pointer through once; leaving a barrier's
+    /// hit box sends BarrierLeave and starts a new event id.
+    pub fn move_pointer(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        time: u32,
+    ) -> ((i32, i32), Vec<BarrierNotify>) {
+        let (pos, met) = constrain_with(
+            self.barriers
+                .iter()
+                .filter(|(_, b)| b.pointer)
+                .map(|(&id, b)| (id, b)),
+            from,
+            to,
+            |id| {
+                self.barriers
+                    .get(&id)
+                    .is_some_and(|b| b.track.released_id == Some(b.track.event_id))
+            },
+        );
+        let delta = (to.0 - from.0, to.1 - from.1);
+        let mut events = Vec::new();
+        let dtime = |t: &BarrierTrack| t.last_time.map_or(0, |l| time.wrapping_sub(l));
+        for (id, blocked) in met {
+            let Some(b) = self.barriers.get_mut(&id) else {
+                continue;
+            };
+            b.track.hit = true;
+            if blocked {
+                events.push(BarrierNotify {
+                    barrier: id,
+                    owner: b.owner,
+                    window: b.window,
+                    hit: true,
+                    event_id: b.track.event_id,
+                    time,
+                    dtime: dtime(&b.track),
+                    released: false,
+                    root: pos,
+                    delta,
+                });
+                b.track.last_time = Some(time);
+            }
+        }
+        for (&id, b) in self.barriers.iter_mut() {
+            if !b.track.hit || b.inside_hit_box(pos.0, pos.1) {
+                continue;
+            }
+            let t = &mut b.track;
+            events.push(BarrierNotify {
+                barrier: id,
+                owner: b.owner,
+                window: b.window,
+                hit: false,
+                event_id: t.event_id,
+                time,
+                dtime: dtime(t),
+                released: t.released_id == Some(t.event_id),
+                root: pos,
+                delta,
+            });
+            t.hit = false;
+            t.event_id = t.event_id.wrapping_add(1).max(1);
+            t.last_time = None;
+        }
+        events.sort_by_key(|e| (!e.hit, e.barrier));
+        (pos, events)
+    }
+
+    /// XIBarrierReleasePointer for one barrier: Err(BadBarrier) for an
+    /// unknown barrier, Err(BadAccess) for another client's barrier. A
+    /// stale event id is ignored.
+    pub fn release_barrier(&mut self, client: u32, id: u32, event_id: u32) -> Result<(), u8> {
+        let b = self.barriers.get_mut(&id).ok_or(BAD_BARRIER)?;
+        if b.owner != client {
+            return Err(err::BAD_ACCESS);
+        }
+        if b.track.event_id == event_id {
+            b.track.released_id = Some(event_id);
+        }
+        Ok(())
+    }
 }
 
 /// Constrain a pointer event to the barriers. Returns the window to search
 /// the pointer window from (the root when the position was changed).
+/// XI 2.3 barrier events are delivered from here.
 pub fn constrain_pointer(
     server: &mut Server,
     base: Window,
     root_x: &mut i16,
     root_y: &mut i16,
+    time: u32,
 ) -> Window {
     if server.ext.xfixes.barriers.is_empty() {
         return base;
     }
     let from = (server.last_pointer_x as i32, server.last_pointer_y as i32);
     let to = (*root_x as i32, *root_y as i32);
-    let (x, y) = constrain_motion(server.ext.xfixes.barriers.values(), from, to);
+    let ((x, y), events) = server.ext.xfixes.move_pointer(from, to, time);
+    for e in &events {
+        super::xinput::deliver_barrier_event(server, e);
+    }
     if (x, y) == to {
         return base;
     }
@@ -823,11 +1020,14 @@ pub fn parse_barrier(owner: u32, data: &[u8]) -> Result<Barrier, u8> {
     }
     Ok(Barrier {
         owner,
+        window: r32(data, 4),
         x1: x1.min(x2),
         y1: y1.min(y2),
         x2: x1.max(x2),
         y2: y1.max(y2),
         directions,
+        pointer: true,
+        track: BarrierTrack::default(),
     })
 }
 
@@ -1228,8 +1428,20 @@ pub fn handle(
             if server.resource_id_in_use(id) {
                 return out.extend(bad(err::BAD_ID_CHOICE, id));
             }
+            // The devices must be master devices (BadDevice otherwise);
+            // the barrier constrains the master pointer only if the list
+            // is empty or names it
+            let mut pointer = ndev == 0;
+            for i in 0..ndev {
+                let dev = r16(data, 24 + i * 2);
+                match super::xinput::barrier_device(dev) {
+                    Some(p) => pointer |= p,
+                    None => return out.extend(bad(XI_ERROR_BASE, dev as u32)),
+                }
+            }
             match parse_barrier(client, data) {
-                Ok(b) => {
+                Ok(mut b) => {
+                    b.pointer = pointer;
                     server.ext.xfixes.barriers.insert(id, b);
                 }
                 Err(code) => out.extend(bad(code, 0)),
@@ -1377,11 +1589,14 @@ mod tests {
     fn barrier(x1: i32, y1: i32, x2: i32, y2: i32, directions: u32) -> Barrier {
         Barrier {
             owner: 1,
+            window: 1,
             x1,
             y1,
             x2,
             y2,
             directions,
+            pointer: true,
+            track: BarrierTrack::default(),
         }
     }
 
@@ -1414,6 +1629,75 @@ mod tests {
             constrain_motion(corner.iter(), (90, 90), (150, 150)),
             (99, 99)
         );
+    }
+
+    #[test]
+    fn barrier_events_and_release() {
+        let mut st = XFixesState::default();
+        st.barriers.insert(7, barrier(100, 0, 100, 200, 0));
+        // Approaching without reaching: nothing
+        let (p, ev) = st.move_pointer((80, 50), (95, 50), 10);
+        assert_eq!((p, ev.len()), ((95, 50), 0));
+        // Hitting it: BarrierHit, dx/dy unclamped, dtime 0 for the first
+        let (p, ev) = st.move_pointer((95, 50), (110, 52), 20);
+        assert_eq!(p, (99, 52));
+        assert_eq!(ev.len(), 1);
+        let hit = ev[0];
+        assert!(hit.hit && !hit.released);
+        assert_eq!((hit.barrier, hit.event_id, hit.dtime), (7, 1, 0));
+        assert_eq!((hit.root, hit.delta), ((99, 52), (15, 2)));
+        // Pushing again: same event id, dtime since the previous hit
+        let (p, ev) = st.move_pointer((99, 52), (104, 52), 25);
+        assert_eq!(p, (99, 52));
+        assert_eq!((ev[0].event_id, ev[0].dtime), (1, 5));
+        // Sliding along it inside the hit box: no event
+        let (_, ev) = st.move_pointer((99, 52), (98, 60), 30);
+        assert!(ev.is_empty());
+        // Moving away: BarrierLeave with the same id, then a new id
+        let (_, ev) = st.move_pointer((98, 60), (90, 60), 40);
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].hit && !ev[0].released);
+        assert_eq!((ev[0].event_id, ev[0].dtime), (1, 15));
+        let (_, ev) = st.move_pointer((90, 60), (120, 60), 50);
+        assert_eq!((ev[0].hit, ev[0].event_id), (true, 2));
+        // A stale event id is ignored; only the owner can release
+        assert_eq!(st.release_barrier(1, 7, 1), Ok(()));
+        assert_eq!(st.release_barrier(2, 7, 2), Err(err::BAD_ACCESS));
+        assert_eq!(st.release_barrier(1, 8, 2), Err(BAD_BARRIER));
+        let (p, _) = st.move_pointer((99, 60), (120, 60), 55);
+        assert_eq!(p, (99, 60));
+        // Released: the pointer passes through once, no BarrierHit; it
+        // gets a BarrierLeave flagged PointerReleased once out of the box
+        assert_eq!(st.release_barrier(1, 7, 2), Ok(()));
+        let (p, ev) = st.move_pointer((99, 60), (101, 60), 60);
+        assert_eq!((p, ev.len()), ((101, 60), 0));
+        let (p, ev) = st.move_pointer((101, 60), (130, 60), 70);
+        assert_eq!(p, (130, 60));
+        assert_eq!(ev.len(), 1);
+        assert!(!ev[0].hit && ev[0].released);
+        assert_eq!(ev[0].event_id, 2);
+        // The release was for one crossing: back across, it blocks again
+        let (p, ev) = st.move_pointer((130, 60), (90, 60), 80);
+        assert_eq!(p, (100, 60));
+        assert_eq!((ev[0].hit, ev[0].event_id), (true, 3));
+        // A barrier not applying to the master pointer does nothing
+        let mut st = XFixesState::default();
+        let mut kbd = barrier(100, 0, 100, 200, 0);
+        kbd.pointer = false;
+        st.barriers.insert(7, kbd);
+        let (p, ev) = st.move_pointer((95, 50), (110, 50), 1);
+        assert_eq!((p, ev.len()), ((110, 50), 0));
+    }
+
+    #[test]
+    fn barrier_hit_box() {
+        let b = barrier(100, 0, 100, 200, 0);
+        assert!(b.inside_hit_box(98, 10) && b.inside_hit_box(102, 10));
+        assert!(!b.inside_hit_box(97, 10) && !b.inside_hit_box(103, 10));
+        assert!(!b.inside_hit_box(100, 201));
+        // Only the blocking sides are extended
+        let b = barrier(100, 0, 100, 200, BARRIER_POSITIVE_X);
+        assert!(b.inside_hit_box(102, 10) && !b.inside_hit_box(98, 10));
     }
 
     #[test]

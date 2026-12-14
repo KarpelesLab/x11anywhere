@@ -273,7 +273,7 @@ pub(crate) fn after_device_event(server: &mut Server, ev: &DeviceInput, origin: 
 /// look for the pointer window from.
 pub(crate) fn constrain_pointer(server: &mut Server, base: Window, ev: &mut DeviceInput) -> Window {
     let base = composite::input_base(server, base);
-    xfixes::constrain_pointer(server, base, &mut ev.root_x, &mut ev.root_y)
+    xfixes::constrain_pointer(server, base, &mut ev.root_x, &mut ev.root_y, ev.time)
 }
 
 /// SetSelectionOwner changed the owner of `selection` (XFIXES
