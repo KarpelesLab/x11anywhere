@@ -1543,6 +1543,18 @@ pub trait Backend: Send {
         Ok(())
     }
 
+    /// Move the native pointer to (`x`, `y`) in root (screen) coordinates
+    /// (WarpPointer, XTEST motion, XIWarpPointer, pointer barriers). The
+    /// server has already updated its own pointer position and sent the
+    /// resulting events; the backend should not report the warp back as
+    /// motion if it can tell it apart (the server ignores one backend
+    /// motion to exactly this position). The default does nothing: the
+    /// native pointer cannot be moved (Wayland).
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        let _ = (x, y);
+        Ok(())
+    }
+
     // Native clipboard
 
     /// Whether this backend bridges `selection` with a native clipboard.

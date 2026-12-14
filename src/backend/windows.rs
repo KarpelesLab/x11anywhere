@@ -3991,6 +3991,42 @@ impl Backend for WindowsBackend {
         }
     }
 
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        // Top-level windows have a native frame: their X position is the
+        // frame's, their interior the client area. A point inside a visible
+        // top-level's interior is converted through its client area (the
+        // top-most such window wins); elsewhere root coordinates are
+        // screen coordinates.
+        let (x, y) = (x as i32, y as i32);
+        let mut target = None;
+        unsafe {
+            for data in self.windows.values() {
+                if data.parent.is_some() || IsWindowVisible(data.hwnd) == 0 {
+                    continue;
+                }
+                let bw = data.border_width as i32;
+                let (cx, cy) = (x - data.x - bw, y - data.y - bw);
+                if cx < 0 || cy < 0 || cx >= data.width as i32 || cy >= data.height as i32 {
+                    continue;
+                }
+                let mut pt = POINT { x: cx, y: cy };
+                ClientToScreen(data.hwnd, &mut pt);
+                let top = WindowFromPoint(pt) == data.hwnd;
+                if target.is_none() || top {
+                    target = Some(pt);
+                }
+                if top {
+                    break;
+                }
+            }
+            let pt = target.unwrap_or(POINT { x, y });
+            if SetCursorPos(pt.x, pt.y) == 0 {
+                return Err("SetCursorPos failed".into());
+            }
+        }
+        Ok(())
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         if self.cursor_hidden != visible {
             return Ok(());

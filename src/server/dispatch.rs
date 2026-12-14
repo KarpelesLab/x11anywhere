@@ -3230,7 +3230,14 @@ impl Server {
                 input.root_y = self.last_pointer_y;
             }
         }
+        let wanted = (input.root_x, input.root_y);
         let base = super::extensions::constrain_pointer(self, base, &mut input);
+        // The native pointer follows warps, XTEST motion and barriers
+        if input.code == event_code::MOTION_NOTIFY
+            && (origin == InputOrigin::Xtest || (input.root_x, input.root_y) != wanted)
+        {
+            self.warp_native_pointer(input.root_x, input.root_y);
+        }
         super::extensions::before_device_event(self, &input);
         self.deliver_pointer_input(base, &input);
         super::extensions::after_device_event(self, &input, origin);
@@ -4210,6 +4217,9 @@ impl Server {
                     return;
                 };
                 let (root_x, root_y) = self.to_root(w, x, y);
+                if !self.accept_backend_motion(root_x, root_y) {
+                    return; // the native echo of a pointer warp
+                }
                 self.handle_pointer_input(
                     w,
                     DeviceInput {

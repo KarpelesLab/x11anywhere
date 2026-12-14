@@ -15,6 +15,7 @@ mod keyboard;
 pub mod listener;
 mod root;
 pub mod text;
+pub mod warp;
 
 use crate::backend::region::{Area, Rect};
 use crate::backend::{
@@ -329,6 +330,10 @@ pub struct Server {
     /// Last known window the pointer is in
     last_pointer_window: Window,
 
+    /// Root position of the last native pointer warp, until the next
+    /// backend motion (its echo is ignored)
+    pending_warp: Option<(i16, i16)>,
+
     /// Stacking order of children per parent (bottom-most first)
     children: HashMap<Window, Vec<Window>>,
 
@@ -436,6 +441,7 @@ impl Server {
             last_pointer_x: 0,
             last_pointer_y: 0,
             last_pointer_window: root_window,
+            pending_warp: None,
             children: HashMap::new(),
             client_events: HashMap::new(),
             live_clients: std::collections::HashSet::new(),

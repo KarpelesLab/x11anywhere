@@ -2606,6 +2606,20 @@ public func macos_backend_set_cursor_visible(_ handle: BackendHandle, visible: I
     return BackendResult.success.rawValue
 }
 
+/// Move the pointer to (x, y) in X11 root coordinates, which are global
+/// display coordinates (origin at the top-left of the main display).
+/// CGWarpMouseCursorPosition generates no mouse event; re-associating the
+/// mouse with the cursor avoids the short event suppression after a warp.
+@_cdecl("macos_backend_warp_pointer")
+public func macos_backend_warp_pointer(_ handle: BackendHandle, x: Int32, y: Int32) -> Int32 {
+    let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
+    DispatchQueue.main.async {
+        CGWarpMouseCursorPosition(point)
+        CGAssociateMouseAndMouseCursorPosition(1)
+    }
+    return BackendResult.success.rawValue
+}
+
 /// Create a cursor from a source bitmap and optional mask bitmap (X11
 /// CreateCursor). Pixmaps are depth-1 (any non-zero pixel is a 1 bit);
 /// colours are 0xRRGGBB. Returns the cursor ID, or 0 on failure.

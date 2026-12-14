@@ -2829,6 +2829,10 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
+    // warp_pointer: the trait default (no-op). Wayland clients cannot move
+    // the pointer (zwp_pointer_constraints only locks/confines it while a
+    // surface has focus), so warps and barriers move the X11 pointer only.
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         if self.state.cursor_hidden != visible {
             return Ok(());

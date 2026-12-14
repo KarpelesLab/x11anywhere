@@ -678,6 +678,11 @@ impl Backend for NullBackend {
         Ok(())
     }
 
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        self.record(format!("warp {} {}", x, y));
+        Ok(())
+    }
+
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         self.record(format!("cursor_visible {}", visible));
         Ok(())

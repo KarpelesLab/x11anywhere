@@ -3997,29 +3997,15 @@ fn handle_warp_pointer<S: Write>(
     _stream: &mut S,
     _header: &[u8],
     data: &[u8],
-    _server: &Arc<Mutex<Server>>,
+    server: &Arc<Mutex<Server>>,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    // Parse WarpPointer request
-    if data.len() < 20 {
+    let Some(req) = super::warp::WarpRequest::parse(data) else {
         log::warn!("WarpPointer request too short");
         return Ok(());
-    }
-
-    let src_window = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-    let dst_window = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
-    let dst_x = i16::from_le_bytes([data[16], data[17]]);
-    let dst_y = i16::from_le_bytes([data[18], data[19]]);
-
-    log::debug!(
-        "WarpPointer: src=0x{:x}, dst=0x{:x}, ({},{})",
-        src_window,
-        dst_window,
-        dst_x,
-        dst_y
-    );
-
-    // TODO: Actually warp pointer using backend
-    // No reply for WarpPointer
+    };
+    log::debug!("WarpPointer: {:?}", req);
+    // No reply; the resulting events are queued for the clients
+    server.lock().unwrap().warp_pointer_request(&req);
     Ok(())
 }
 

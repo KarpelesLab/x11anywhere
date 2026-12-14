@@ -299,6 +299,7 @@ extern "C" {
     ) -> i32;
     // Hide (visible == 0) or show the pointer (NSCursor.hide / unhide)
     fn macos_backend_set_cursor_visible(handle: BackendHandle, visible: i32) -> i32;
+    fn macos_backend_warp_pointer(handle: BackendHandle, x: i32, y: i32) -> i32;
     // SHAPE region of a top-level window: kind 0 = bounding, 1 = clip,
     // 2 = input; `rects` holds `count` (x, y, width, height) quadruples
     // relative to the content area; count < 0 removes the shape
@@ -2354,6 +2355,16 @@ impl Backend for MacOSBackend {
         };
         if result != 0 {
             return Err("Failed to shape window".into());
+        }
+        Ok(())
+    }
+
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        // Root coordinates are global display coordinates (top-left origin
+        // of the main display), as used by CGWarpMouseCursorPosition
+        let result = unsafe { macos_backend_warp_pointer(self.handle, x as i32, y as i32) };
+        if result != 0 {
+            return Err("Failed to warp the pointer".into());
         }
         Ok(())
     }

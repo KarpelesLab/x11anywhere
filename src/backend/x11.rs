@@ -138,6 +138,19 @@ fn change_window_attribute_request(window: u32, mask: u32, value: u32) -> Vec<u8
     req
 }
 
+/// Build a WarpPointer request (opcode 41) moving the pointer to (x, y)
+/// of `dst` from anywhere
+fn warp_pointer_request(dst: u32, x: i16, y: i16) -> Vec<u8> {
+    let mut req = vec![41, 0];
+    req.extend_from_slice(&6u16.to_le_bytes());
+    req.extend_from_slice(&0u32.to_le_bytes()); // src-window None
+    req.extend_from_slice(&dst.to_le_bytes());
+    req.extend_from_slice(&[0; 8]); // src rectangle (unused)
+    req.extend_from_slice(&x.to_le_bytes());
+    req.extend_from_slice(&y.to_le_bytes());
+    req
+}
+
 /// Build a ClearArea request (opcode 61) without exposures
 fn clear_area_request(window: u32, x: i16, y: i16, width: u16, height: u16) -> Vec<u8> {
     let mut req = vec![61, 0];
@@ -3047,6 +3060,17 @@ impl Backend for X11Backend {
             return Ok(());
         };
         self.send_request(&shape_requests(major, kind, server_wid, rects))?;
+        self.flush()
+    }
+
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        if self.connection.is_none() {
+            return Ok(());
+        }
+        // Top-level windows sit at their X position on the upstream root:
+        // root coordinates are upstream root coordinates
+        let root = self.root_id()?;
+        self.send_request(&warp_pointer_request(root, x, y))?;
         self.flush()
     }
 

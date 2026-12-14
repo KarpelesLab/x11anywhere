@@ -28,6 +28,7 @@ mod xinput;
 mod xkb;
 mod xtest;
 
+pub(crate) use input::move_pointer;
 use region::{Rect, Region};
 
 // Extension opcodes and event/error bases. These must match the registry
