@@ -606,8 +606,17 @@ fn read_target(
     backend_read(server, target, format, area, inferiors)
 }
 
-/// Write `img` at (x, y) of a drawable picture.
-fn write_target(server: &mut Server, target: &Target, format: Format, x: i32, y: i32, img: &Image) {
+/// Write `img` at (x, y) of a drawable picture. `inferiors`: a window is
+/// drawn through its inferiors, borders included (subwindow-mode
+/// IncludeInferiors), where the backend draws them natively.
+fn write_target(
+    server: &mut Server,
+    target: &Target,
+    format: Format,
+    (x, y): (i32, i32),
+    img: &Image,
+    inferiors: bool,
+) {
     if let (
         true,
         Target::Pixmap {
@@ -622,7 +631,7 @@ fn write_target(server: &mut Server, target: &Target, format: Format, x: i32, y:
     let Some(drawable) = backend_drawable(server, target) else {
         return;
     };
-    put_pixels(server, drawable, format, x, y, img);
+    put_pixels(server, drawable, format, x, y, img, inferiors);
 }
 
 /// Encode rows of an image in the ZPixmap layout of `format`'s depth.
@@ -656,6 +665,9 @@ fn encode_rows(format: Format, img: &Image, y0: i32, rows: i32) -> (usize, Vec<u
 }
 
 /// put_image an image in strips small enough for a core request.
+/// `inferiors`: drawn with subwindow-mode IncludeInferiors (backends
+/// sharing a surface between a window and its children, X11 and macOS,
+/// then draw over the children and their borders)
 fn put_pixels(
     server: &mut Server,
     drawable: BackendDrawable,
@@ -663,11 +675,15 @@ fn put_pixels(
     x: i32,
     y: i32,
     img: &Image,
+    inferiors: bool,
 ) {
     if img.width <= 0 || img.height <= 0 {
         return;
     }
-    let mut gc = BackendGC::default();
+    let mut gc = BackendGC {
+        subwindow_mode: inferiors as u8,
+        ..Default::default()
+    };
     // COMPOSITE: windows of redirected hierarchies are drawn into their
     // backing pixmap, clipped to their visible part
     let (mut drawable, mut x, mut y) = (drawable, x, y);
@@ -1247,9 +1263,9 @@ impl DstBuf {
                 server,
                 &self.target,
                 self.format,
-                self.area.x1,
-                self.area.y1,
+                (self.area.x1, self.area.y1),
                 &self.img,
+                self.inferiors,
             );
         } else {
             for r in &rects {
@@ -1257,9 +1273,9 @@ impl DstBuf {
                     server,
                     &self.target,
                     self.format,
-                    r.x1,
-                    r.y1,
+                    (r.x1, r.y1),
                     &self.part(*r),
+                    self.inferiors,
                 );
             }
         }
@@ -1285,7 +1301,7 @@ impl DstBuf {
                 for p in part.data.iter_mut() {
                     *p = am.format.normalize(*p);
                 }
-                write_target(server, &am.target, am.format, ar.x1, ar.y1, &part);
+                write_target(server, &am.target, am.format, (ar.x1, ar.y1), &part, false);
                 damaged.push(ar);
             }
             let alpha_drawn = drawn
@@ -1324,6 +1340,7 @@ impl DstBuf {
                         x.x1 - r.x1,
                         x.y1 - r.y1,
                         &part,
+                        false,
                     );
                 }
                 let child_drawn = drawn
@@ -3094,6 +3111,141 @@ mod tests {
         assert_eq!(px(&own, 3, 2), 0x00_00ff);
         assert_eq!(px(&all, 3, 2), 0xff_0000);
         assert_eq!(px(&all, 0, 0), 0x00_00ff);
+    }
+
+    /// Parent 0x300 (12x8) with a child 0x301 (4x3 at (2, 1), border 1,
+    /// pixel 0x80_8080) and a child 0x302 (2x2 at (8, 2), border 1 tiled
+    /// with a 1x1 pixmap of 0x12_3456); each interior filled with a colour.
+    /// Picture 0x2f on the parent, subwindow-mode IncludeInferiors.
+    fn bordered_family(
+        log: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+        redirect: bool,
+    ) -> Server {
+        use crate::protocol::{GContext, Pixmap, Rectangle, VisualID};
+        use crate::server::dispatch::WindowAttributes;
+        let mut backend = crate::backend::null::NullBackend::new().with_pixel_store();
+        if let Some(log) = log {
+            backend = backend.with_log(log);
+        }
+        let mut s = Server::new(Box::new(backend)).unwrap();
+        s.register_client();
+        let root = s.root_window();
+        s.create_pixmap(0x600, 1, 1, 24).unwrap();
+        let tile = Drawable::Pixmap(Pixmap::new(0x600));
+        let gc = GContext::new(0x500);
+        s.create_gc(gc, tile, &[(1 << 2, 0x12_3456)]).unwrap();
+        s.fill_rectangles(tile, gc, &[Rectangle::new(0, 0, 1, 1)])
+            .unwrap();
+        s.free_gc(gc);
+        let (parent, a, b) = (Window::new(0x300), Window::new(0x301), Window::new(0x302));
+        let family = [
+            (
+                parent,
+                root,
+                (0, 0, 12, 8, 0),
+                0x00_00ff,
+                WindowAttributes::default(),
+            ),
+            (
+                a,
+                parent,
+                (2, 1, 4, 3, 1),
+                0xff_0000,
+                WindowAttributes {
+                    border_pixel: Some(0x80_8080),
+                    ..Default::default()
+                },
+            ),
+            (
+                b,
+                parent,
+                (8, 2, 2, 2, 1),
+                0x00_ff00,
+                WindowAttributes {
+                    border_pixmap: Some(0x600),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (w, p, (x, y, wd, ht, bw), colour, attrs) in family {
+            s.create_window(
+                1,
+                w,
+                p,
+                x,
+                y,
+                wd,
+                ht,
+                bw,
+                WindowClass::InputOutput,
+                VisualID::new(0x21),
+                &attrs,
+            )
+            .unwrap();
+            s.map_window(w, 1).unwrap();
+            let d = Drawable::Window(w);
+            s.create_gc(gc, d, &[(1 << 2, colour)]).unwrap();
+            s.fill_rectangles(d, gc, &[Rectangle::new(0, 0, wd, ht)])
+                .unwrap();
+            s.free_gc(gc);
+        }
+        if redirect {
+            // COMPOSITE RedirectWindow (Manual) of the parent
+            let mut out = Vec::new();
+            let data = le(&[&0x300u32.to_le_bytes(), &[1, 0, 0, 0]]);
+            super::super::composite::handle(&mut s, 1, 1, 1, &data, &mut out);
+            assert!(out.is_empty());
+        }
+        let data = le(&[
+            &0x2fu32.to_le_bytes(),
+            &0x300u32.to_le_bytes(),
+            &2u32.to_le_bytes(),
+            &0x100u32.to_le_bytes(),
+            &1u32.to_le_bytes(),
+        ]);
+        assert!(req(&mut s, 4, &data).is_empty());
+        s
+    }
+
+    #[test]
+    fn include_inferiors_reads_show_the_borders() {
+        for redirect in [false, true] {
+            let mut s = bordered_family(None, redirect);
+            let target = Target::Window(0x300);
+            let area = Rect::new(0, 0, 12, 8);
+            let img = read_target(&mut s, &target, Format::Rgb24, area, true).unwrap();
+            let px = |x: i32, y: i32| img.data[(y * img.width + x) as usize] & 0xff_ffff;
+            assert_eq!(px(0, 0), 0x00_00ff, "redirect {redirect}");
+            assert_eq!(px(2, 1), 0x80_8080, "border pixel, redirect {redirect}");
+            assert_eq!(px(7, 4), 0x80_8080, "border pixel, redirect {redirect}");
+            assert_eq!(px(3, 2), 0xff_0000, "redirect {redirect}");
+            assert_eq!(px(8, 2), 0x12_3456, "border tile, redirect {redirect}");
+            assert_eq!(px(11, 5), 0x12_3456, "border tile, redirect {redirect}");
+            assert_eq!(px(9, 3), 0x00_ff00, "redirect {redirect}");
+        }
+    }
+
+    #[test]
+    fn include_inferiors_drawing_goes_through_the_borders() {
+        // Native windows: the parent is drawn with subwindow-mode
+        // IncludeInferiors (backends sharing a surface draw over the
+        // children's borders), the children's interiors directly
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut s = bordered_family(Some(log.clone()), false);
+        log.lock().unwrap().clear();
+        let red = color(0xffff, 0xffff, 0, 0);
+        assert!(fill(&mut s, 1, 0x2f, &red, &rect(0, 0, 12, 8)).is_empty());
+        let parent = s.windows[&Window::new(0x300)];
+        let through = format!("put_image_inferiors {:?}", BackendDrawable::Window(parent));
+        assert!(log.lock().unwrap().contains(&through));
+        // A redirected hierarchy: drawn over the borders in the backing
+        // pixmap
+        let mut s = bordered_family(None, true);
+        assert!(fill(&mut s, 1, 0x2f, &red, &rect(0, 0, 12, 8)).is_empty());
+        let target = Target::Window(0x300);
+        let img =
+            read_target(&mut s, &target, Format::Rgb24, Rect::new(0, 0, 12, 8), true).unwrap();
+        assert!(img.data.iter().all(|p| p & 0xff_ffff == 0xff_0000));
     }
 
     #[test]

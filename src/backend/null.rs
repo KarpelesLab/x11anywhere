@@ -27,6 +27,8 @@ pub struct NullBackend {
     pixels: Option<std::collections::HashMap<(BackendDrawable, i32, i32), u32>>,
     /// Native windows currently mapped, for tests
     mapped: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<usize>>>,
+    /// Size of every pixmap, for tiled fills in the pixel store
+    pixmap_sizes: std::collections::HashMap<usize, (u16, u16)>,
 }
 
 /// State of the simulated native clipboard of the null backend
@@ -101,6 +103,7 @@ impl NullBackend {
             event_masks: Default::default(),
             pixels: None,
             mapped: Default::default(),
+            pixmap_sizes: Default::default(),
         }
     }
 
@@ -127,8 +130,8 @@ impl NullBackend {
         self
     }
 
-    /// Keep the pixels written by PutImage, solid Copy FillRectangle and
-    /// CopyArea (honouring clip rectangles) so that GetImage returns them
+    /// Keep the pixels written by PutImage, solid or tiled Copy
+    /// FillRectangle and CopyArea (honouring clip rectangles) so that GetImage returns them
     pub fn with_pixel_store(mut self) -> Self {
         self.pixels = Some(Default::default());
         self
@@ -284,7 +287,32 @@ impl Backend for NullBackend {
         let Some(pixels) = self.pixels.as_mut() else {
             return Ok(());
         };
-        if gc.function != GCFunction::Copy || gc.fill_style != FillStyle::Solid {
+        if gc.function != GCFunction::Copy {
+            return Ok(());
+        }
+        if gc.fill_style == FillStyle::Tiled {
+            let Some(tile) = gc.tile else {
+                return Ok(());
+            };
+            let Some(&(tw, th)) = self.pixmap_sizes.get(&tile) else {
+                return Ok(());
+            };
+            let (tw, th) = (tw.max(1) as i32, th.max(1) as i32);
+            let mut drawn = Vec::new();
+            for py in y as i32..y as i32 + height as i32 {
+                for px in x as i32..x as i32 + width as i32 {
+                    if Self::clipped_in(gc, px, py) {
+                        let tx = (px - gc.ts_x_origin as i32).rem_euclid(tw);
+                        let ty = (py - gc.ts_y_origin as i32).rem_euclid(th);
+                        let key = (BackendDrawable::Pixmap(tile), tx, ty);
+                        drawn.push(((drawable, px, py), pixels.get(&key).copied().unwrap_or(0)));
+                    }
+                }
+            }
+            pixels.extend(drawn);
+            return Ok(());
+        }
+        if gc.fill_style != FillStyle::Solid {
             return Ok(());
         }
         if gc.foreground & 0xff_ffff == 0 {
@@ -422,13 +450,15 @@ impl Backend for NullBackend {
         Ok(())
     }
 
-    fn create_pixmap(&mut self, _width: u16, _height: u16, _depth: u8) -> BackendResult<usize> {
+    fn create_pixmap(&mut self, width: u16, height: u16, _depth: u8) -> BackendResult<usize> {
         let id = self.next_pixmap_id;
         self.next_pixmap_id += 1;
+        self.pixmap_sizes.insert(id, (width, height));
         Ok(id)
     }
 
     fn free_pixmap(&mut self, pixmap: usize) -> BackendResult<()> {
+        self.pixmap_sizes.remove(&pixmap);
         if let Some(px) = self.pixels.as_mut() {
             px.retain(|(d, _, _), _| *d != BackendDrawable::Pixmap(pixmap));
         }
@@ -447,6 +477,11 @@ impl Backend for NullBackend {
         format: u8,
         data: &[u8],
     ) -> BackendResult<()> {
+        if gc.subwindow_mode == 1 {
+            // Native windows are separate surfaces here: nothing is drawn
+            // through the children, but the request is logged
+            self.record(format!("put_image_inferiors {:?}", drawable));
+        }
         let (w, h) = (width as usize, height as usize);
         let Some(pixels) = self.pixels.as_mut() else {
             return Ok(());
