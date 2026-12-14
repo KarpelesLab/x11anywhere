@@ -125,12 +125,17 @@ impl Server {
         id == DEFAULT_COLORMAP || self.resource_tracker.has_colormap(id)
     }
 
+    /// Depth of a GC (that of the drawable it was created for)
+    pub(crate) fn gc_depth(&self, gc: u32) -> Option<u8> {
+        self.gc_depths.get(&GContext::new(gc)).copied()
+    }
+
     fn atom_valid(&self, atom: u32) -> bool {
         atom != 0 && self.get_atom_name(Atom::new(atom)).is_some()
     }
 
     /// Depth of a drawable: 0 for InputOnly windows, None if it does not exist
-    fn drawable_depth(&self, id: u32) -> Option<u8> {
+    pub(crate) fn drawable_depth(&self, id: u32) -> Option<u8> {
         if let Some(info) = self.pixmap_info.get(&id) {
             return Some(info.depth);
         }
@@ -193,11 +198,18 @@ impl Ctx<'_> {
             reject(BAD_GC, id)
         }
     }
-    /// Drawable then GC of a graphics request
+    /// The GC at `off` must have been created for drawables of `depth`
+    fn gc_matches(&self, off: usize, depth: u8) -> Check {
+        match_if(self.s.gc_depth(self.d.u32(off)).is_some_and(|d| d != depth))
+    }
+    /// Drawable then GC of a graphics request: the drawable must be
+    /// drawable and of the GC's depth
     fn draw(&self, drawable_off: usize, gc_off: usize) -> Result<u8, Reject> {
         self.drawable(drawable_off)?;
         self.gc(gc_off)?;
-        self.drawable_io(drawable_off)
+        let depth = self.drawable_io(drawable_off)?;
+        self.gc_matches(gc_off, depth)?;
+        Ok(depth)
     }
     fn pixmap(&self, off: usize) -> Check {
         let id = self.d.u32(off);
@@ -307,8 +319,19 @@ impl Ctx<'_> {
         }
         Ok(())
     }
-    /// GC components (CreateGC / ChangeGC value list)
-    fn gc_values(&self, off: usize, mask: u32) -> Check {
+    /// Depth of the pixmap `id` (BadPixmap if there is none)
+    fn pixmap_depth(&self, id: u32) -> Result<u8, Reject> {
+        match self.s.pixmap_info.get(&id) {
+            Some(info) if self.s.pixmaps.contains_key(&id) => Ok(info.depth),
+            _ => Err(Reject {
+                code: BAD_PIXMAP,
+                value: id,
+            }),
+        }
+    }
+    /// GC components (CreateGC / ChangeGC value list) of a GC of `depth`
+    /// (None: unknown, the pixmap depths are not checked)
+    fn gc_values(&self, off: usize, mask: u32, depth: Option<u8>) -> Check {
         value_if(mask & !0x7F_FFFF != 0, mask)?;
         self.value_list_len(off, mask)?;
         let values = self.d.values(off);
@@ -330,8 +353,13 @@ impl Ctx<'_> {
             };
             value_if(v > max || (bit == 21 && v == 0), v)?;
             match bit {
-                10 | 11 if !self.s.pixmaps.contains_key(&v) => return reject(BAD_PIXMAP, v),
-                19 if v != 0 && !self.s.pixmaps.contains_key(&v) => return reject(BAD_PIXMAP, v),
+                // tile: the GC's depth; stipple and clip-mask: bitmaps
+                10 => {
+                    let tile = self.pixmap_depth(v)?;
+                    match_if(depth.is_some_and(|d| d != tile))?;
+                }
+                11 => match_if(self.pixmap_depth(v)? != 1)?,
+                19 if v != 0 => match_if(self.pixmap_depth(v)? != 1)?,
                 14 if !self.s.font_exists(v) => return reject(BAD_FONT, v),
                 _ => {}
             }
@@ -576,20 +604,24 @@ pub fn check_core_request(
         }
         54 => c.pixmap(0), // FreePixmap
         55 => {
-            // CreateGC: cid, drawable, value-mask, value-list
+            // CreateGC: cid, drawable (not InputOnly), value-mask,
+            // value-list. The GC gets the drawable's depth.
             c.new_id(0)?;
-            c.drawable(4)?;
-            c.gc_values(12, d.u32(8))
+            let depth = c.drawable_io(4)?;
+            c.gc_values(12, d.u32(8), Some(depth))
         }
         56 => {
             // ChangeGC: gc, value-mask, value-list
             c.gc(0)?;
-            c.gc_values(8, d.u32(4))
+            c.gc_values(8, d.u32(4), server.gc_depth(d.u32(0)))
         }
         57 => {
-            // CopyGC: src-gc, dst-gc, value-mask
+            // CopyGC: src-gc, dst-gc (of the same depth), value-mask
             c.gc(0)?;
             c.gc(4)?;
+            if let Some(depth) = server.gc_depth(d.u32(4)) {
+                c.gc_matches(0, depth)?;
+            }
             value_if(d.u32(8) & !0x7F_FFFF != 0, d.u32(8))
         }
         58 => {
@@ -621,6 +653,7 @@ pub fn check_core_request(
             c.gc(8)?;
             let src = c.drawable_io(0)?;
             let dst = c.drawable_io(4)?;
+            c.gc_matches(8, dst)?;
             if opcode == 62 {
                 match_if(src != dst)?;
             } else {

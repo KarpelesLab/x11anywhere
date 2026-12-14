@@ -259,6 +259,9 @@ pub struct Server {
     /// GC mapping: X11 GContext ID -> Backend GC
     gcs: HashMap<GContext, BackendGC>,
 
+    /// GC depth: the depth of the drawable each GC was created for
+    gc_depths: HashMap<GContext, u8>,
+
     /// Pixmap mapping: X11 Pixmap ID -> Backend pixmap ID
     pixmaps: HashMap<u32, usize>,
 
@@ -406,6 +409,7 @@ impl Server {
             backend_to_x11: HashMap::new(),
             window_info: HashMap::new(),
             gcs: HashMap::new(),
+            gc_depths: HashMap::new(),
             pixmaps: HashMap::new(),
             pixmap_info: HashMap::new(),
             render: Default::default(),
@@ -929,6 +933,7 @@ impl Server {
                 }
                 crate::resources::CleanupRequest::FreeGC(gc) => {
                     self.gcs.remove(&gc);
+                    self.gc_depths.remove(&gc);
                 }
                 crate::resources::CleanupRequest::CloseFont(font) => {
                     self.close_font(font);
@@ -1177,6 +1182,7 @@ impl Server {
 
     /// Free a graphics context
     pub fn free_gc(&mut self, gc: GContext) {
+        self.gc_depths.remove(&gc);
         if self.gcs.remove(&gc).is_some() {
             log::debug!("Freed GC 0x{:x}", gc.id().get());
         } else {
@@ -1365,12 +1371,16 @@ impl Server {
     pub fn create_gc(
         &mut self,
         gc: GContext,
-        _drawable: Drawable,
+        drawable: Drawable,
         values: &[(u32, u32)],
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let mut backend_gc = BackendGC::default();
         Self::apply_gc_values(&self.pixmaps, &mut backend_gc, values);
         self.gcs.insert(gc, backend_gc);
+        match self.drawable_depth(drawable.id().get()) {
+            Some(depth) => self.gc_depths.insert(gc, depth),
+            None => self.gc_depths.remove(&gc),
+        };
         Ok(())
     }
 
