@@ -1412,6 +1412,8 @@ pub fn handle(
 
 /// QueryPictIndexValues: every announced format is a direct one, so the
 /// request always fails (BadMatch for a direct format, as for X.Org).
+/// Indexed formats only exist for PseudoColor/StaticColor/GrayScale
+/// visuals, and the connection setup advertises a single TrueColor one.
 fn query_pict_index_values(data: &[u8]) -> ReqResult {
     if data.len() < 4 {
         return Err((err::BAD_LENGTH, 0));
