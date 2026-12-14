@@ -21,7 +21,8 @@ use super::{XI_ERROR_BASE, XI_EVENT_BASE, XI_MAJOR};
 use crate::backend::BackendEvent;
 use crate::protocol::Window;
 use crate::server::dispatch::{
-    ActiveGrab, DeviceInput, GrabKind, InputDevice, PassiveGrab, Xi2GrabMask, ANY_MODIFIER,
+    ActiveGrab, DeviceInput, GrabKind, InputDevice, InputOrigin, PassiveGrab, Xi2GrabMask,
+    ANY_MODIFIER,
 };
 use crate::server::Server;
 use std::collections::HashMap;
@@ -118,6 +119,9 @@ pub struct XiState {
     client_pointer: HashMap<u32, u16>,
     /// client -> XI version announced by XIQueryVersion
     versions: HashMap<u32, (u16, u16)>,
+    /// The backend reports native relative motion (BackendEvent::RawMotion):
+    /// raw motion is no longer derived from its absolute positions
+    native_raw_motion: bool,
 }
 
 impl XiState {
@@ -406,6 +410,20 @@ pub fn deliver_grabbed(server: &mut Server, grab: &ActiveGrab, ev: &InputEvent) 
     true
 }
 
+/// FP3232 (integral, fraction) of a value
+fn fp3232(v: f64) -> (i32, u32) {
+    let int = v.floor();
+    let frac = ((v - int) * 4294967296.0).clamp(0.0, u32::MAX as f64) as u32;
+    (int as i32, frac)
+}
+
+/// Relative motion of an XI2 raw event: valuators 0/1, accelerated and raw
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawDelta {
+    pub value: (f64, f64),
+    pub raw: (f64, f64),
+}
+
 /// Encode an XIRawEvent. `delta` adds valuators 0/1 (relative motion).
 pub fn encode_raw_event(
     evtype: u16,
@@ -413,7 +431,7 @@ pub fn encode_raw_event(
     sourceid: u16,
     detail: u32,
     time: u32,
-    delta: Option<(i32, i32)>,
+    delta: Option<RawDelta>,
 ) -> Vec<u8> {
     let mut b = Buf::new();
     b.u8(GENERIC_EVENT)
@@ -428,11 +446,12 @@ pub fn encode_raw_event(
         .u16(delta.is_some() as u16) // valuators_len
         .u32(0) // flags
         .u32(0);
-    if let Some((dx, dy)) = delta {
+    if let Some(d) = delta {
         b.u32(0x3);
         // valuator values, then the raw (unaccelerated) values: FP3232
-        for _ in 0..2 {
-            b.i32(dx).u32(0).i32(dy).u32(0);
+        for v in [d.value.0, d.value.1, d.raw.0, d.raw.1] {
+            let (int, frac) = fp3232(v);
+            b.i32(int).u32(frac);
         }
     }
     b.finish_generic_event()
@@ -509,9 +528,17 @@ pub fn deliver_barrier_event(server: &mut Server, e: &BarrierNotify) {
 /// Deliver the XI2 raw event of a device event to the clients that
 /// selected it on the root window. Called before the event updates the
 /// pointer position (motion deltas are relative to the previous position).
-pub fn deliver_raw(server: &mut Server, ev: &DeviceInput) {
+/// Backend motion has no raw event here once the backend reports native
+/// relative motion (`deliver_native_raw_motion`).
+pub fn deliver_raw(server: &mut Server, ev: &DeviceInput, origin: InputOrigin) {
     if !server.ext.xi.has_selections()
         || !(input::KEY_PRESS..=input::MOTION_NOTIFY).contains(&ev.code)
+    {
+        return;
+    }
+    if ev.code == input::MOTION_NOTIFY
+        && origin == InputOrigin::Backend
+        && server.ext.xi.native_raw_motion
     {
         return;
     }
@@ -528,11 +555,37 @@ pub fn deliver_raw(server: &mut Server, ev: &DeviceInput) {
         if dx == 0 && dy == 0 {
             return;
         }
-        Some((dx, dy))
+        let d = (dx as f64, dy as f64);
+        Some(RawDelta { value: d, raw: d })
     } else {
         None
     };
     let e = encode_raw_event(evtype, master, slave, ev.detail as u32, ev.time, delta);
+    for c in clients {
+        queue_to(server, c, e.clone());
+    }
+}
+
+/// XI_RawMotion from the backend's native relative motion (accelerated
+/// and unaccelerated deltas), to the root-window selectors
+fn deliver_native_raw_motion(server: &mut Server, delta: RawDelta, time: u32) {
+    server.ext.xi.native_raw_motion = true;
+    if !server.ext.xi.has_selections() || (delta.value == (0.0, 0.0) && delta.raw == (0.0, 0.0)) {
+        return;
+    }
+    let root = server.root_window().id().get();
+    let clients = server.ext.xi.selecting(root, XI_RAW_MOTION, MASTER_POINTER);
+    if clients.is_empty() {
+        return;
+    }
+    let e = encode_raw_event(
+        XI_RAW_MOTION,
+        MASTER_POINTER,
+        XTEST_POINTER,
+        0,
+        time,
+        Some(delta),
+    );
     for c in clients {
         queue_to(server, c, e.clone());
     }
@@ -608,6 +661,19 @@ pub fn on_backend_event(server: &mut Server, event: &BackendEvent) {
                 _ => XI_FOCUS_OUT,
             };
             deliver_enter_focus(server, evtype, top, pos, state);
+        }
+        BackendEvent::RawMotion {
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+            time,
+        } => {
+            let delta = RawDelta {
+                value: (dx, dy),
+                raw: (dx_unaccel, dy_unaccel),
+            };
+            deliver_native_raw_motion(server, delta, time);
         }
         _ => {}
     }
@@ -1203,6 +1269,83 @@ pub fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_motion_values() {
+        assert_eq!(fp3232(1.5), (1, 0x8000_0000));
+        assert_eq!(fp3232(-0.25), (-1, 0xc000_0000));
+        assert_eq!(fp3232(3.0), (3, 0));
+        let d = RawDelta {
+            value: (2.5, -1.0),
+            raw: (1.25, -0.5),
+        };
+        let e = encode_raw_event(XI_RAW_MOTION, 2, 4, 0, 9, Some(d));
+        assert_eq!(r16(&e, 8), XI_RAW_MOTION);
+        assert_eq!(r16(&e, 22), 1); // valuators_len
+        assert_eq!(r32(&e, 32), 0x3);
+        let vals: Vec<u32> = (0..8).map(|i| r32(&e, 36 + i * 4)).collect();
+        assert_eq!(
+            vals,
+            vec![
+                2,
+                0x8000_0000,
+                (-1i32) as u32,
+                0,
+                1,
+                0x4000_0000,
+                (-1i32) as u32,
+                0x8000_0000
+            ]
+        );
+    }
+
+    #[test]
+    fn native_raw_motion_replaces_derived() {
+        use crate::backend::null::NullBackend;
+        let mut s = Server::new(Box::new(NullBackend::new())).unwrap();
+        assert_eq!(s.register_client(), 1);
+        let root = s.root_window();
+        let mut mask = HashMap::new();
+        mask.insert(ALL_MASTER_DEVICES, vec![0, 0, 1 << (XI_RAW_MOTION - 16)]);
+        s.ext.xi.selections.insert((root.id().get(), 1), mask);
+        let motion = |s: &mut Server, x: i16| {
+            s.handle_pointer_input(
+                root,
+                DeviceInput {
+                    code: input::MOTION_NOTIFY,
+                    detail: 0,
+                    time: 1,
+                    root_x: x,
+                    root_y: 0,
+                    state: 0,
+                },
+            );
+        };
+        let raw = |s: &mut Server| -> Vec<Vec<u8>> {
+            s.take_client_events(1)
+                .into_iter()
+                .filter(|e| e[0] == GENERIC_EVENT && r16(e, 8) == XI_RAW_MOTION)
+                .collect()
+        };
+        // Derived from absolute positions until the backend reports its own
+        motion(&mut s, 10);
+        assert_eq!(raw(&mut s).len(), 1);
+        on_backend_event(
+            &mut s,
+            &BackendEvent::RawMotion {
+                dx: 1.5,
+                dy: 0.0,
+                dx_unaccel: 1.0,
+                dy_unaccel: 0.0,
+                time: 5,
+            },
+        );
+        let ev = raw(&mut s);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((r32(&ev[0], 36), r32(&ev[0], 40)), (1, 0x8000_0000));
+        motion(&mut s, 20);
+        assert!(raw(&mut s).is_empty());
+    }
 
     #[test]
     fn barrier_events_end_to_end() {

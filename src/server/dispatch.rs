@@ -3238,7 +3238,7 @@ impl Server {
         {
             self.warp_native_pointer(input.root_x, input.root_y);
         }
-        super::extensions::before_device_event(self, &input);
+        super::extensions::before_device_event(self, &input, origin);
         self.deliver_pointer_input(base, &input);
         super::extensions::after_device_event(self, &input, origin);
     }
@@ -3390,7 +3390,7 @@ impl Server {
             input.root_x = self.last_pointer_x;
             input.root_y = self.last_pointer_y;
         }
-        super::extensions::before_device_event(self, &input);
+        super::extensions::before_device_event(self, &input, origin);
         self.pointer_state =
             (self.pointer_state & BUTTON_STATE_MASK) | (input.state & MODIFIER_STATE_MASK);
         self.motion_hint_window = Window::NONE;
@@ -4368,6 +4368,9 @@ impl Server {
             }
             BackendEvent::MapNotify { .. } | BackendEvent::UnmapNotify { .. } => {
                 // Structure events are generated from the requests themselves
+            }
+            BackendEvent::RawMotion { .. } => {
+                // XI2 raw motion only (extensions::on_backend_event)
             }
             BackendEvent::ClipboardChanged { selection } => {
                 self.clipboard_native_changed(selection);

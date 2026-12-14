@@ -880,6 +880,17 @@ pub enum BackendEvent {
     /// A native application asks for the data of a selection the backend
     /// offered lazily (`clipboard_offer`); answered by `clipboard_provide`
     ClipboardRequest { selection: ClipboardSelection },
+    /// Relative motion of the native pointer device, for XI2 raw events
+    /// (Wayland zwp_relative_pointer): accelerated and unaccelerated
+    /// deltas. Backends that send it make the server stop deriving raw
+    /// motion from their absolute pointer positions.
+    RawMotion {
+        dx: f64,
+        dy: f64,
+        dx_unaccel: f64,
+        dy_unaccel: f64,
+        time: u32,
+    },
     /// The screen (root window) changed size. Backends report this after
     /// `get_screen_info` returns the new values.
     ScreenChanged {

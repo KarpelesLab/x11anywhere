@@ -37,6 +37,12 @@ use wayland_client::protocol::{
 };
 use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_cursor::CursorTheme;
+use wayland_protocols::wp::pointer_constraints::zv1::client::{
+    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+};
+use wayland_protocols::wp::relative_pointer::zv1::client::{
+    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -52,6 +58,29 @@ const MAX_BUFFERS: usize = 3;
 const FRAME_TIMEOUT: Duration = Duration::from_millis(250);
 /// Scroll distance (in wl_fixed surface units) for one wheel "click".
 const SCROLL_STEP: f64 = 10.0;
+/// Give up a pointer warp whose lock the compositor did not activate
+const WARP_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A pointer warp in progress: Wayland clients cannot move the pointer,
+/// the only sanctioned way is to lock it (zwp_pointer_constraints_v1),
+/// set the cursor position hint and unlock, upon which the compositor may
+/// warp the pointer to the hint
+struct PendingWarp {
+    lock: zwp_locked_pointer_v1::ZwpLockedPointerV1,
+    /// Shell surface (window id) the pointer is locked to
+    surface: usize,
+    /// Surface-local position to warp to
+    hint: (f64, f64),
+    started: Instant,
+}
+
+/// Surface-local position of root (`x`, `y`) on a shell surface whose
+/// interior is at root `origin` with size `size`; None outside it (the
+/// cursor position hint only applies on the locked surface)
+fn warp_hint(origin: (i32, i32), size: (i32, i32), x: i32, y: i32) -> Option<(f64, f64)> {
+    let (lx, ly) = (x - origin.0, y - origin.1);
+    (lx >= 0 && ly >= 0 && lx < size.0 && ly < size.1).then_some((lx as f64, ly as f64))
+}
 
 // X11 modifier/button state masks
 const BUTTON1_MASK: u16 = 0x100;
@@ -230,6 +259,12 @@ pub struct WlState {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// zwp_pointer_constraints_v1, for pointer warps (if offered)
+    constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
+    /// zwp_relative_pointer_manager_v1, for XI2 raw motion (if offered)
+    relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
+    warp: Option<PendingWarp>,
 
     windows: HashMap<usize, Win>,
     pixmaps: HashMap<usize, Canvas>,
@@ -295,6 +330,10 @@ impl WlState {
             seat: None,
             pointer: None,
             keyboard: None,
+            constraints: None,
+            relative_manager: None,
+            relative_pointer: None,
+            warp: None,
             windows: HashMap::new(),
             pixmaps: HashMap::new(),
             next_id: 1,
@@ -546,6 +585,90 @@ impl WlState {
     /// Window receiving pointer events (implicit grab while buttons are down).
     fn pointer_target(&self) -> Option<usize> {
         self.grab_win.or(self.pointer_win)
+    }
+
+    /// Warp the pointer to root (`x`, `y`): lock it to the shell surface
+    /// it is on (the lock only activates there) and, once locked, set the
+    /// cursor position hint and unlock (`finish_warp`). Without pointer
+    /// constraints, or for a point outside that surface, nothing happens.
+    fn start_warp(&mut self, x: i32, y: i32) {
+        let (Some(constraints), Some(pointer), Some(qh)) =
+            (&self.constraints, &self.pointer, &self.qh)
+        else {
+            return;
+        };
+        let Some(top) = self.pointer_toplevel else {
+            return;
+        };
+        let Some(win) = self.windows.get(&top) else {
+            return;
+        };
+        let Some(shell) = &win.shell else {
+            return;
+        };
+        let origin = (win.x + win.border_width, win.y + win.border_width);
+        let size = (win.canvas.width(), win.canvas.height());
+        let Some(hint) = warp_hint(origin, size, x, y) else {
+            return;
+        };
+        // A lock already pending on this surface takes the new position
+        if let Some(w) = &mut self.warp {
+            if w.surface == top {
+                w.hint = hint;
+                return;
+            }
+        }
+        let surface = shell.surface.clone();
+        let lock = constraints.lock_pointer(
+            &surface,
+            pointer,
+            None,
+            zwp_pointer_constraints_v1::Lifetime::Oneshot,
+            qh,
+            (),
+        );
+        // A lock pending on another surface is dropped
+        self.cancel_warp();
+        self.warp = Some(PendingWarp {
+            lock,
+            surface: top,
+            hint,
+            started: Instant::now(),
+        });
+    }
+
+    /// The pointer lock of a warp is active: set the hint and unlock
+    fn finish_warp(&mut self) {
+        let Some(w) = self.warp.take() else {
+            return;
+        };
+        w.lock.set_cursor_position_hint(w.hint.0, w.hint.1);
+        if let Some(shell) = self.windows.get(&w.surface).and_then(|w| w.shell.as_ref()) {
+            // The hint is double-buffered surface state
+            shell.surface.commit();
+        }
+        w.lock.destroy();
+        if self.pointer_toplevel == Some(w.surface) {
+            self.pointer_pos = w.hint;
+        }
+    }
+
+    /// Drop a pending warp (lock not activated, surface or pointer gone)
+    fn cancel_warp(&mut self) {
+        if let Some(w) = self.warp.take() {
+            w.lock.destroy();
+        }
+    }
+
+    /// Give up a warp the compositor did not lock for in time
+    fn expire_warp(&mut self) {
+        if self
+            .warp
+            .as_ref()
+            .is_some_and(|w| w.started.elapsed() > WARP_TIMEOUT)
+        {
+            self.cancel_warp();
+        }
     }
 
     /// Window receiving key events: the window under the pointer if it is
@@ -1126,6 +1249,9 @@ impl WlState {
     /// Destroy the shell surface of a window, and first (topmost first)
     /// those of the popups attached to it.
     fn drop_shell(&mut self, id: usize) {
+        if self.warp.as_ref().is_some_and(|w| w.surface == id) {
+            self.cancel_warp();
+        }
         let popups: Vec<usize> = self
             .windows
             .iter()
@@ -1810,9 +1936,18 @@ impl Dispatch<wl_seat::WlSeat, ()> for WlState {
         {
             if caps.contains(wl_seat::Capability::Pointer) {
                 if state.pointer.is_none() {
-                    state.pointer = Some(seat.get_pointer(qh, ()));
+                    let pointer = seat.get_pointer(qh, ());
+                    state.relative_pointer = state
+                        .relative_manager
+                        .as_ref()
+                        .map(|m| m.get_relative_pointer(&pointer, qh, ()));
+                    state.pointer = Some(pointer);
                 }
             } else if let Some(p) = state.pointer.take() {
+                if let Some(r) = state.relative_pointer.take() {
+                    r.destroy();
+                }
+                state.cancel_warp();
                 if p.version() >= 3 {
                     p.release();
                 }
@@ -1957,6 +2092,57 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WlState {
     }
 }
 
+delegate_noop!(WlState: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
+delegate_noop!(WlState: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
+
+impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        lock: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
+        event: zwp_locked_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let ours = state.warp.as_ref().is_some_and(|w| &w.lock == lock);
+        match event {
+            zwp_locked_pointer_v1::Event::Locked if ours => state.finish_warp(),
+            zwp_locked_pointer_v1::Event::Unlocked if ours => state.cancel_warp(),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for WlState {
+    fn event(
+        state: &mut Self,
+        _: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
+        event: zwp_relative_pointer_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
+            dx_unaccel,
+            dy_unaccel,
+        } = event
+        {
+            let utime = ((utime_hi as u64) << 32) | utime_lo as u64;
+            state.events.push_back(BackendEvent::RawMotion {
+                dx,
+                dy,
+                dx_unaccel,
+                dy_unaccel,
+                time: (utime / 1000) as u32,
+            });
+        }
+    }
+}
+
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
     fn event(
         state: &mut Self,
@@ -2079,6 +2265,7 @@ impl WaylandBackend {
             .dispatch_pending(&mut self.state)
             .map_err(|e| format!("Wayland dispatch error: {}", e))?;
         self.state.tick_repeat();
+        self.state.expire_warp();
         self.state.present();
         let _ = queue.flush();
         Ok(())
@@ -2140,6 +2327,10 @@ impl Backend for WaylandBackend {
             .bind(&qh, 1..=2, ())
             .map_err(|e| format!("xdg_wm_base not available: {}", e))?;
         let seat: Option<wl_seat::WlSeat> = globals.bind(&qh, 1..=5, ()).ok();
+        // Optional: pointer warps and native relative motion (must be bound
+        // before the seat reports its pointer, in the roundtrips below)
+        self.state.constraints = globals.bind(&qh, 1..=1, ()).ok();
+        self.state.relative_manager = globals.bind(&qh, 1..=1, ()).ok();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
                 let _: wl_output::WlOutput =
@@ -2987,6 +3178,16 @@ impl Backend for WaylandBackend {
         Ok(self.state.events.drain(..).collect())
     }
 
+    /// zwp_locked_pointer_v1 cursor position hint (see `start_warp`);
+    /// a no-op without zwp_pointer_constraints_v1
+    fn warp_pointer(&mut self, x: i16, y: i16) -> BackendResult<()> {
+        self.state.start_warp(x as i32, y as i32);
+        if let Some(queue) = &self.queue {
+            let _ = queue.flush();
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> BackendResult<()> {
         self.state.present();
         if let Some(queue) = &self.queue {
@@ -3012,6 +3213,29 @@ impl Backend for WaylandBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warp_hints() {
+        // Surface interior at root (100, 50), 200x100
+        assert_eq!(warp_hint((100, 50), (200, 100), 100, 50), Some((0.0, 0.0)));
+        assert_eq!(
+            warp_hint((100, 50), (200, 100), 299, 149),
+            Some((199.0, 99.0))
+        );
+        // Outside the locked surface the hint would not apply
+        assert_eq!(warp_hint((100, 50), (200, 100), 300, 60), None);
+        assert_eq!(warp_hint((100, 50), (200, 100), 99, 60), None);
+        assert_eq!(warp_hint((100, 50), (200, 100), 150, 150), None);
+    }
+
+    #[test]
+    fn warp_without_constraints_is_a_no_op() {
+        let mut st = WlState::new();
+        st.start_warp(10, 10);
+        assert!(st.warp.is_none());
+        st.expire_warp();
+        st.cancel_warp();
+    }
 
     fn backend_with_windows() -> (WaylandBackend, BackendWindow, BackendWindow) {
         let mut b = WaylandBackend::new();

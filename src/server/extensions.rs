@@ -254,9 +254,9 @@ pub(crate) fn xtest_input_state(server: &Server) -> u16 {
 /// when it is queued by a frozen device), before core/XI2 delivery:
 /// delivers the XI2 raw event to root-window selectors (raw events ignore
 /// grabs).
-pub(crate) fn before_device_event(server: &mut Server, ev: &DeviceInput) {
+pub(crate) fn before_device_event(server: &mut Server, ev: &DeviceInput, origin: InputOrigin) {
     sync::input_happened(server);
-    xinput::deliver_raw(server, ev);
+    xinput::deliver_raw(server, ev, origin);
 }
 
 /// Called by the core input path after a device event was delivered:
