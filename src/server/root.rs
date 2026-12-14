@@ -392,6 +392,65 @@ mod tests {
         s.map_window(Window::new(id), 1).unwrap();
     }
 
+    /// Input on the root shown natively (`-show-root`) reaches the clients
+    /// selecting it on the root
+    #[test]
+    fn input_on_the_native_root_is_delivered_to_the_root() {
+        use crate::backend::{BackendEvent, BackendWindow};
+        let mut s = server();
+        top_level(&mut s, 0x40_0001, 2, 2, 8, 8);
+        let root_window = s.root_window();
+        let mask =
+            event_mask::BUTTON_PRESS | event_mask::BUTTON_RELEASE | event_mask::POINTER_MOTION;
+        s.set_client_event_mask(root_window, 1, mask);
+        s.take_client_events(1);
+        s.process_backend_event(BackendEvent::MotionNotify {
+            window: BackendWindow::ROOT,
+            state: 0,
+            time: 10,
+            x: 40,
+            y: 30,
+        });
+        s.process_backend_event(BackendEvent::ButtonPress {
+            window: BackendWindow::ROOT,
+            button: 1,
+            state: 0,
+            time: 11,
+            x: 40,
+            y: 30,
+        });
+        let r32 = |e: &[u8], o: usize| u32::from_le_bytes([e[o], e[o + 1], e[o + 2], e[o + 3]]);
+        let r16 = |e: &[u8], o: usize| i16::from_le_bytes([e[o], e[o + 1]]);
+        let ev = s.take_client_events(1);
+        let press = ev.iter().find(|e| e[0] & 0x7f == 4).expect("ButtonPress");
+        assert_eq!(press[1], 1);
+        assert_eq!(r32(press, 12), root_window.id().get()); // event
+        assert_eq!(r32(press, 16), 0); // child: None
+        assert_eq!((r16(press, 20), r16(press, 22)), (40, 30)); // root x, y
+        assert_eq!((r16(press, 24), r16(press, 26)), (40, 30)); // event x, y
+        assert!(ev
+            .iter()
+            .any(|e| e[0] & 0x7f == 6 && r32(e, 12) == root_window.id().get()));
+        // Leaving the native root for a window does not take the pointer
+        // back to the root
+        let top = Window::new(0x40_0001);
+        let native = s.windows[&top];
+        s.process_backend_event(BackendEvent::EnterNotify {
+            window: native,
+            x: 1,
+            y: 1,
+            time: 12,
+        });
+        assert_eq!(s.last_pointer_window, top);
+        s.process_backend_event(BackendEvent::LeaveNotify {
+            window: BackendWindow::ROOT,
+            x: 4,
+            y: 4,
+            time: 12,
+        });
+        assert_eq!(s.last_pointer_window, top);
+    }
+
     #[test]
     fn drawing_on_the_root_lands_in_the_root_backing() {
         let mut s = server();

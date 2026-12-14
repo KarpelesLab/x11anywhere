@@ -15,6 +15,13 @@ pub type BackendResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackendWindow(pub usize);
 
+impl BackendWindow {
+    /// The root window, for backends showing it natively (`show_root`):
+    /// input events on the native root surface are reported with this
+    /// window, in root coordinates
+    pub const ROOT: BackendWindow = BackendWindow(usize::MAX);
+}
+
 /// Backend-specific cursor handle
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BackendCursor(pub usize);
@@ -1562,7 +1569,8 @@ pub trait Backend: Send {
     /// of `width` x `height`) holds them and was drawn since the last
     /// call. Called after request batches that changed the root contents.
     /// The default does nothing (the native desktop keeps its own
-    /// background).
+    /// background). Backends showing it may report pointer and keyboard
+    /// input on it with `BackendWindow::ROOT`.
     fn show_root(&mut self, pixmap: usize, width: u16, height: u16) -> BackendResult<()> {
         let _ = (pixmap, width, height);
         Ok(())

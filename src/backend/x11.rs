@@ -86,7 +86,8 @@ pub struct X11Backend {
 
 /// Build a CreateWindow request (opcode 1) for the root mirror: an
 /// InputOutput child of `parent` covering the screen, with `pixmap` as
-/// background, no border and no events
+/// background, no border, selecting the input events delivered to the X
+/// root window (reported as `BackendWindow::ROOT`)
 fn root_mirror_request(
     wid: u32,
     parent: u32,
@@ -96,7 +97,7 @@ fn root_mirror_request(
     height: u16,
 ) -> Vec<u8> {
     let mut req = vec![1, 24];
-    req.extend_from_slice(&9u16.to_le_bytes());
+    req.extend_from_slice(&10u16.to_le_bytes());
     req.extend_from_slice(&wid.to_le_bytes());
     req.extend_from_slice(&parent.to_le_bytes());
     req.extend_from_slice(&[0; 4]); // x, y
@@ -105,10 +106,15 @@ fn root_mirror_request(
     req.extend_from_slice(&0u16.to_le_bytes()); // border width
     req.extend_from_slice(&1u16.to_le_bytes()); // InputOutput
     req.extend_from_slice(&visual.to_le_bytes());
-    req.extend_from_slice(&0x1u32.to_le_bytes()); // CWBackPixmap
+    req.extend_from_slice(&0x801u32.to_le_bytes()); // CWBackPixmap | CWEventMask
     req.extend_from_slice(&pixmap.to_le_bytes());
+    req.extend_from_slice(&ROOT_MIRROR_EVENTS.to_le_bytes());
     req
 }
+
+/// Events selected on the root mirror: KeyPress, KeyRelease, ButtonPress,
+/// ButtonRelease, EnterWindow, LeaveWindow, PointerMotion
+const ROOT_MIRROR_EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40;
 
 /// Build a ChangeProperty request (opcode 18) replacing a property with
 /// 32-bit values
@@ -3775,8 +3781,12 @@ impl X11Backend {
         events
     }
 
-    /// Look up our BackendWindow ID from a server window ID
+    /// Look up our BackendWindow ID from a server window ID (the root
+    /// mirror: `BackendWindow::ROOT`)
     fn server_wid_to_backend(&self, server_wid: u32) -> Option<BackendWindow> {
+        if self.root_mirror.is_some_and(|(wid, ..)| wid == server_wid) {
+            return Some(BackendWindow::ROOT);
+        }
         let window_map = self.window_map.lock().unwrap();
         for (&our_id, &srv_id) in window_map.iter() {
             if srv_id == server_wid {
@@ -4155,6 +4165,33 @@ mod gc_tests {
     }
 
     #[test]
+    fn root_mirror_input_is_reported_on_the_root() {
+        let mut backend = X11Backend::new(":0");
+        backend.root_mirror = Some((0x400009, 0x40000a, 640, 480));
+        let mut ev = [0u8; 32];
+        ev[0] = 4;
+        ev[1] = 3;
+        ev[12..16].copy_from_slice(&0x400009u32.to_le_bytes());
+        ev[24..26].copy_from_slice(&300i16.to_le_bytes());
+        ev[26..28].copy_from_slice(&200i16.to_le_bytes());
+        match backend.parse_x11_event(&ev) {
+            Some(BackendEvent::ButtonPress {
+                window,
+                button,
+                x,
+                y,
+                ..
+            }) => assert_eq!((window, button, x, y), (BackendWindow::ROOT, 3, 300, 200)),
+            other => panic!("{other:?}"),
+        }
+        ev[0] = 7; // EnterNotify
+        assert!(matches!(
+            backend.parse_x11_event(&ev),
+            Some(BackendEvent::EnterNotify { window, .. }) if window == BackendWindow::ROOT
+        ));
+    }
+
+    #[test]
     fn large_put_image_is_split_into_bands() {
         // 310x232 ZPixmap at 32 bpp: 287680 bytes > 262116
         let data: Vec<u8> = (0..310 * 232 * 4).map(|i| (i / 1240) as u8).collect();
@@ -4275,13 +4312,17 @@ mod gc_tests {
     #[test]
     fn root_mirror_request_layouts() {
         let req = root_mirror_request(0x20_0001, 0x100, 0x21, 0x20_0002, 640, 480);
-        assert_eq!(req.len(), 36);
+        assert_eq!(req.len(), 40);
         assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());
         assert_eq!(&req[0..2], &[1, 24]);
-        assert_eq!(u32::from_le_bytes(req[28..32].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(req[28..32].try_into().unwrap()), 0x801);
         assert_eq!(
             u32::from_le_bytes(req[32..36].try_into().unwrap()),
             0x20_0002
+        );
+        assert_eq!(
+            u32::from_le_bytes(req[36..40].try_into().unwrap()),
+            ROOT_MIRROR_EVENTS
         );
         let req = change_property32_request(1, 2, 4, &[7]);
         assert_eq!(u16::from_le_bytes([req[2], req[3]]) as usize * 4, req.len());

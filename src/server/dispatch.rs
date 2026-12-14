@@ -4110,6 +4110,10 @@ impl Server {
     }
 
     fn x11_window_for(&self, backend_window: &BackendWindow) -> Option<Window> {
+        if *backend_window == BackendWindow::ROOT {
+            // Input on the root shown natively (`-show-root`)
+            return Some(self.root_window);
+        }
         let w = self.backend_to_x11.get(backend_window).copied();
         if w.is_none() {
             log::debug!(
@@ -4256,6 +4260,11 @@ impl Server {
                 let Some(w) = self.x11_window_for(&window) else {
                     return;
                 };
+                if w == self.root_window {
+                    // The pointer left the native root for a window, which
+                    // reports its own EnterNotify
+                    return;
+                }
                 if self.device_frozen(InputDevice::Pointer) {
                     return;
                 }
