@@ -11,28 +11,29 @@
 //! drawable resolver (`Server::get_backend_drawable`): core drawing,
 //! PutImage, CopyArea/CopyPlane (source and destination), ClearArea and the
 //! root background (xsetroot), Image/PolyText and RENDER pictures on the
-//! root. Drawing on the root is not clipped by its children (they are
-//! separate native surfaces, painted over it when the screen is read).
+//! root. As on any window, drawing with a ClipByChildren GC (the default)
+//! and painting the background leave the parts covered by the mapped
+//! top-level windows alone (their outer rectangles within their bounding
+//! shapes; windows hidden by a manual COMPOSITE redirection do not cover
+//! the root). When a top-level window is unmapped, moved or resized, the
+//! root area it uncovered is painted with the background and exposed.
 //!
 //! Reading the root reads the screen: GetImage on the root, and CopyArea
 //! from the root with a GC in IncludeInferiors mode, return the root
 //! backing with the visible top-level windows composited over it in
-//! stacking order (each read from its native window or its COMPOSITE
-//! backing pixmap). Windows natively hidden by a manual COMPOSITE
-//! redirection are not visible (the compositing manager shows them).
+//! stacking order (see `inferiors.rs`).
 //!
-//! The root backing is not shown natively on any backend: the native
-//! desktop keeps its own background. A compositing manager drawing into
-//! the root (instead of the COMPOSITE overlay window) therefore renders
-//! off-screen; its output can be read back but is not displayed.
+//! The root backing is not shown natively by default: the native desktop
+//! keeps its own background. The X11 backend shows it with `-show-root`
+//! (an upstream desktop window behind all others whose background is the
+//! root backing, refreshed after each request batch that drew on the
+//! root, see `Backend::show_root`).
 
+use super::extensions::composite::Retarget;
 use super::Server;
-use crate::backend::region::Rect;
+use crate::backend::region::{self, Rect};
 use crate::backend::{BackendDrawable, BackendGC};
-use crate::protocol::{Drawable, FillStyle, Rectangle, Window, WindowClass};
-use std::error::Error;
-
-type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
+use crate::protocol::{FillStyle, Window, WindowClass};
 
 /// Background of the root window
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -53,6 +54,8 @@ pub(crate) struct RootBacking {
     pub width: u16,
     pub height: u16,
     pub background: RootBackground,
+    /// Drawn since the last `update_root_mirror` (it may have been)
+    pub dirty: std::cell::Cell<bool>,
 }
 
 impl Server {
@@ -76,7 +79,40 @@ impl Server {
 
     /// The backend drawable holding the root window contents
     pub(crate) fn root_drawable(&self) -> Option<BackendDrawable> {
+        self.root.dirty.set(true);
         self.root.pixmap.map(BackendDrawable::Pixmap)
+    }
+
+    /// The part of the root not covered by its visible children (mapped
+    /// InputOutput top-level windows, within their bounding shapes; windows
+    /// hidden by a manual COMPOSITE redirection do not cover it), in root
+    /// coordinates, limited to the screen. None: no child is on the screen.
+    fn root_clip(&self) -> Option<Vec<Rect>> {
+        let screen = Rect::new(0, 0, self.root.width as i32, self.root.height as i32);
+        let covered: Vec<Rect> = self
+            .visible_children(self.root_window)
+            .into_iter()
+            .flat_map(|l| region::intersect(&l.bounding, &screen))
+            .collect();
+        if covered.is_empty() {
+            return None;
+        }
+        Some(region::subtract_region(&[screen], &covered))
+    }
+
+    /// Where drawing on the root with a ClipByChildren GC lands: the root
+    /// backing, clipped to the part of the root no top-level window covers.
+    /// None: no window covers the root (draw without that clip).
+    pub(crate) fn root_draw_target(&self) -> Option<Retarget> {
+        let clip = self.root_clip()?;
+        let pixmap = self.root.pixmap?;
+        self.root.dirty.set(true);
+        Some(Retarget {
+            pixmap,
+            dx: 0,
+            dy: 0,
+            clip,
+        })
     }
 
     /// The backend drawable drawn into and read from for an X window: the
@@ -157,17 +193,100 @@ impl Server {
                 gc.tile = Some(tile);
             }
         }
-        let rect = Rectangle {
-            x,
-            y,
-            width,
-            height,
+        // Not over the windows on the root (ClipByChildren)
+        let area = Rect::new(x as i32, y as i32, width as i32, height as i32);
+        let rects = match self.root_clip() {
+            Some(clip) => region::intersect(&clip, &area),
+            None => vec![area],
+        };
+        let rects = super::extensions::composite::to_rectangles(&rects);
+        if rects.is_empty() {
+            return;
+        }
+        self.root.dirty.set(true);
+        if let Err(e) = self
+            .backend
+            .fill_rectangles(BackendDrawable::Pixmap(pixmap), &gc, &rects)
+        {
+            log::debug!("Cannot paint the root background: {}", e);
+        }
+    }
+
+    /// An area of the root (root coordinates) was uncovered: paint the
+    /// root background there (where no window covers it) and send Expose
+    /// to the root's Exposure selectors
+    pub(crate) fn root_exposed(&mut self, area: Rect) {
+        let screen = Rect::new(0, 0, self.root.width as i32, self.root.height as i32);
+        let Some(area) = area.intersect(&screen) else {
+            return;
+        };
+        let exposed = match self.root_clip() {
+            Some(clip) => region::intersect(&clip, &area),
+            None => vec![area],
+        };
+        if exposed.is_empty() {
+            return;
+        }
+        for r in &exposed {
+            self.paint_root_background(r.x as i16, r.y as i16, r.w as u16, r.h as u16);
+        }
+        let root = self.root_window;
+        let n = exposed.len();
+        for (i, r) in exposed.into_iter().enumerate() {
+            let event = super::dispatch::encode_expose_event(
+                root,
+                r.x as u16,
+                r.y as u16,
+                r.w as u16,
+                r.h as u16,
+                (n - 1 - i) as u16,
+            );
+            self.deliver_to_selectors(root, super::dispatch::event_mask::EXPOSURE, event);
+        }
+    }
+
+    /// A top-level window was unmapped, moved or resized (`old`: its
+    /// previous state): expose the part of the root it no longer covers
+    pub(crate) fn top_level_changed(&mut self, window: Window, old: &super::WindowInfo) {
+        if old.parent != self.root_window || !old.mapped || old.class == WindowClass::InputOnly {
+            return;
+        }
+        let outer = |i: &super::WindowInfo| {
+            let bw2 = 2 * i.border_width as i32;
+            Rect::new(
+                i.x as i32,
+                i.y as i32,
+                i.width as i32 + bw2,
+                i.height as i32 + bw2,
+            )
+        };
+        let before = outer(old);
+        let uncovered = match self.window_info.get(&window) {
+            Some(now) if now.mapped && now.parent == self.root_window => {
+                region::subtract(&[before], &outer(now))
+            }
+            _ => vec![before],
+        };
+        for r in uncovered {
+            self.root_exposed(r);
+        }
+    }
+
+    /// After a request batch: show the root contents natively if they may
+    /// have changed (`Backend::show_root`; only the X11 backend with
+    /// `-show-root` does)
+    pub(crate) fn update_root_mirror(&mut self) {
+        if !self.root.dirty.replace(false) {
+            return;
+        }
+        let Some(pixmap) = self.root.pixmap else {
+            return;
         };
         if let Err(e) = self
             .backend
-            .fill_rectangles(BackendDrawable::Pixmap(pixmap), &gc, &[rect])
+            .show_root(pixmap, self.root.width, self.root.height)
         {
-            log::debug!("Cannot paint the root background: {}", e);
+            log::debug!("Cannot show the root window contents: {}", e);
         }
     }
 
@@ -212,191 +331,13 @@ impl Server {
             log::debug!("Cannot free the old root window contents: {}", e);
         }
     }
-
-    /// Visible top-level windows (bottom-most first) with the position of
-    /// their interior in root coordinates and their size
-    fn visible_top_levels(&self) -> Vec<(Window, Rect)> {
-        let Some(children) = self.children.get(&self.root_window) else {
-            return Vec::new();
-        };
-        children
-            .iter()
-            .filter_map(|&c| {
-                let info = self.window_info.get(&c)?;
-                if !info.mapped
-                    || info.class == WindowClass::InputOnly
-                    || super::extensions::composite::hidden(self, c)
-                {
-                    return None;
-                }
-                let bw = info.border_width as i32;
-                Some((
-                    c,
-                    Rect::new(
-                        info.x as i32 + bw,
-                        info.y as i32 + bw,
-                        info.width as i32,
-                        info.height as i32,
-                    ),
-                ))
-            })
-            .collect()
-    }
-
-    /// The screen contents in an area of the root (root coordinates): a
-    /// new backend pixmap of the area's size holding the root backing with
-    /// the visible top-level windows over it. The caller frees it. None:
-    /// no top-level window covers the area (read the root backing as is).
-    fn compose_root(&mut self, x: i16, y: i16, width: u16, height: u16) -> Result<Option<usize>> {
-        let Some(root) = self.root.pixmap else {
-            return Err("The root window has no contents".into());
-        };
-        let area = Rect::new(x as i32, y as i32, width as i32, height as i32);
-        let screen = Rect::new(0, 0, self.root.width as i32, self.root.height as i32);
-        let windows: Vec<(Window, Rect)> = self
-            .visible_top_levels()
-            .into_iter()
-            .filter_map(|(w, r)| {
-                let r = r.intersect(&area)?.intersect(&screen)?;
-                Some((w, r))
-            })
-            .filter(|(_, r)| !r.is_empty())
-            .collect();
-        if windows.is_empty() || width == 0 || height == 0 {
-            return Ok(None);
-        }
-        let depth = self.get_screen_info().root_depth;
-        let tmp = self.backend.create_pixmap(width, height, depth)?;
-        let gc = BackendGC::default();
-        let pixmap = BackendDrawable::Pixmap(tmp);
-        self.backend.copy_area(
-            BackendDrawable::Pixmap(root),
-            pixmap,
-            &gc,
-            x,
-            y,
-            width,
-            height,
-            0,
-            0,
-        )?;
-        for (w, r) in windows {
-            let Some(info) = self.window_info.get(&w) else {
-                continue;
-            };
-            let bw = info.border_width as i32;
-            let (wx, wy) = (info.x as i32 + bw, info.y as i32 + bw);
-            // Read through the server: COMPOSITE automatic redirection
-            // keeps the contents in a backing pixmap
-            let image = self.read_window(w, r.x - wx, r.y - wy, r.w as u16, r.h as u16);
-            let (_, _, data) = match image {
-                Ok(i) => i,
-                Err(e) => {
-                    log::debug!("Cannot read window 0x{:x}: {}", w.id().get(), e);
-                    continue;
-                }
-            };
-            if let Err(e) = self.backend.put_image(
-                pixmap,
-                &gc,
-                r.w as u16,
-                r.h as u16,
-                (r.x - x as i32) as i16,
-                (r.y - y as i32) as i16,
-                depth,
-                2,
-                &data,
-            ) {
-                log::debug!("Cannot compose window 0x{:x}: {}", w.id().get(), e);
-            }
-        }
-        Ok(Some(tmp))
-    }
-
-    /// ZPixmap contents of an area of a window (not the root)
-    fn read_window(
-        &mut self,
-        window: Window,
-        x: i32,
-        y: i32,
-        width: u16,
-        height: u16,
-    ) -> Result<(u8, u32, Vec<u8>)> {
-        let (drawable, dx, dy) = self.read_target(Drawable::Window(window))?;
-        self.backend.get_image(
-            drawable,
-            super::shift(x as i16, dx),
-            super::shift(y as i16, dy),
-            width,
-            height,
-            !0,
-            2,
-        )
-    }
-
-    /// GetImage on the root: the screen contents (root backing and the
-    /// visible top-level windows)
-    pub(crate) fn get_root_image(
-        &mut self,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-        plane_mask: u32,
-        format: u8,
-    ) -> Result<(u8, u32, Vec<u8>)> {
-        match self.compose_root(x, y, width, height)? {
-            Some(tmp) => {
-                let image = self.backend.get_image(
-                    BackendDrawable::Pixmap(tmp),
-                    0,
-                    0,
-                    width,
-                    height,
-                    plane_mask,
-                    format,
-                );
-                self.backend.free_pixmap(tmp)?;
-                image
-            }
-            None => {
-                let root = self
-                    .root_drawable()
-                    .ok_or("The root window has no contents")?;
-                self.backend
-                    .get_image(root, x, y, width, height, plane_mask, format)
-            }
-        }
-    }
-
-    /// Source of a CopyArea/CopyPlane from the root with an
-    /// IncludeInferiors GC: a temporary pixmap with the screen contents of
-    /// the source area (copy from (0, 0)), to free with
-    /// `release_root_source`. None: copy from the root backing.
-    pub(crate) fn root_source(
-        &mut self,
-        x: i16,
-        y: i16,
-        width: u16,
-        height: u16,
-    ) -> Result<Option<usize>> {
-        // Limit to the screen
-        let (x0, y0) = (x.max(0), y.max(0));
-        let x1 = (x as i32 + width as i32).min(self.root.width as i32);
-        let y1 = (y as i32 + height as i32).min(self.root.height as i32);
-        if x1 <= x0 as i32 || y1 <= y0 as i32 || (x0, y0) != (x, y) {
-            // Partly off-screen sources: no composition (rare)
-            return Ok(None);
-        }
-        self.compose_root(x, y, (x1 - x as i32) as u16, (y1 - y as i32) as u16)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::backend::null::NullBackend;
-    use crate::protocol::{GContext, Pixmap, VisualID};
+    use crate::protocol::{Drawable, GContext, Pixmap, Rectangle, VisualID};
     use crate::server::dispatch::{event_mask, WindowAttributes};
 
     const W: u16 = 64;
@@ -583,6 +524,75 @@ mod tests {
         s.change_gc(gc, &[(1 << 15, 1)]).unwrap();
         s.copy_area(r, p, gc, 11, 11, 0, 0, 4, 4).unwrap();
         assert_eq!(pixel(&mut s, p, 1, 1), 0x00_00ff);
+    }
+
+    #[test]
+    fn drawing_on_the_root_leaves_the_windows_alone() {
+        let mut s = server();
+        let r = root(&s);
+        let root_window = s.root_window();
+        // Window outer rectangle (10, 10)-(20, 20)
+        top_level(&mut s, 0x40_0001, 10, 10, 8, 8);
+        let w1 = Drawable::Window(Window::new(0x40_0001));
+        fill(&mut s, w1, 0x00_00ff, (0, 0, 8, 8));
+        // ClipByChildren: not under the window (read the root backing)
+        fill(&mut s, r, 0xff_0000, (0, 0, W, H));
+        let backing = |s: &mut Server, x: i16, y: i16| {
+            let d = s.root_drawable().unwrap();
+            let data = s.backend.get_image(d, x, y, 1, 1, !0, 2).unwrap().2;
+            u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+        };
+        assert_eq!(backing(&mut s, 5, 5), 0xff_0000);
+        assert_eq!(backing(&mut s, 10, 10), 0);
+        assert_eq!(backing(&mut s, 15, 15), 0);
+        assert_eq!(pixel(&mut s, r, 15, 15), 0x00_00ff);
+        assert_eq!(pixel(&mut s, r, 10, 10), 0); // border (pixel 0)
+                                                 // The background too (xsetroot)
+        let attrs = WindowAttributes {
+            background_pixel: Some(0x00_ff00),
+            ..Default::default()
+        };
+        s.apply_window_attributes(root_window, 1, &attrs).unwrap();
+        s.clear_area(root_window, 0, 0, 0, 0, false).unwrap();
+        assert_eq!(backing(&mut s, 5, 5), 0x00_ff00);
+        assert_eq!(backing(&mut s, 15, 15), 0);
+        // IncludeInferiors draws under the window
+        let gc = GContext::new(0x51_0000);
+        s.create_gc(gc, r, &[(1 << 2, 0x12_3456), (1 << 15, 1)])
+            .unwrap();
+        s.fill_rectangles(r, gc, &[Rectangle::new(14, 14, 2, 2)])
+            .unwrap();
+        assert_eq!(backing(&mut s, 15, 15), 0x12_3456);
+        // Moving the window away uncovers the root: background + Expose
+        s.set_client_event_mask(root_window, 1, event_mask::EXPOSURE);
+        s.take_client_events(1);
+        let changes = crate::server::dispatch::WindowChanges {
+            x: Some(30),
+            ..Default::default()
+        };
+        s.configure_window(Window::new(0x40_0001), &changes, 1)
+            .unwrap();
+        assert_eq!(backing(&mut s, 15, 15), 0x00_ff00);
+        let events = s.take_client_events(1);
+        assert!(events.iter().any(|e| e[0] == 12));
+        // Unmapping it too
+        s.fill_rectangles(r, gc, &[Rectangle::new(34, 14, 2, 2)])
+            .unwrap();
+        assert_eq!(backing(&mut s, 35, 15), 0x12_3456);
+        s.unmap_window(Window::new(0x40_0001)).unwrap();
+        assert_eq!(backing(&mut s, 35, 15), 0x00_ff00);
+    }
+
+    #[test]
+    fn root_mirror_is_updated_after_drawing() {
+        let mut s = server();
+        let r = root(&s);
+        s.update_root_mirror();
+        assert!(!s.root.dirty.get());
+        fill(&mut s, r, 0xff_0000, (0, 0, 4, 4));
+        assert!(s.root.dirty.get());
+        s.update_root_mirror();
+        assert!(!s.root.dirty.get());
     }
 
     #[test]

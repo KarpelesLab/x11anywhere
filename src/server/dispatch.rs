@@ -1556,6 +1556,7 @@ impl Server {
         if window == self.root_window || !info.mapped {
             return Ok(());
         }
+        let old_info = info.clone();
         let was_viewable = self.is_viewable(window);
 
         if let Some(&backend_window) = self.windows.get(&window) {
@@ -1577,6 +1578,7 @@ impl Server {
         };
         self.notify_structure(window, |ev| encode_unmap_notify(ev, window, from_configure));
         super::extensions::composite::window_unmapped(self, parent, (x, y, w, h));
+        self.top_level_changed(window, &old_info);
 
         if was_viewable {
             // Expose the region of the parent that the window covered
@@ -2079,6 +2081,7 @@ impl Server {
             changes.stack_mode.is_some(),
             &moved,
         );
+        self.top_level_changed(window, &info);
 
         if resized && updated.class != WindowClass::InputOnly && self.is_viewable(window) {
             let all = crate::backend::region::Rect::new(
@@ -4133,6 +4136,7 @@ impl Server {
         }
         self.clipboard_tick();
         super::extensions::tick(self);
+        self.update_root_mirror();
     }
 
     /// Translate one backend event into X11 events for the clients
@@ -4360,6 +4364,7 @@ impl Server {
                     Vec::new()
                 };
                 super::extensions::composite::window_configured(self, w, &old, false, &moved);
+                self.top_level_changed(w, &old);
             }
             BackendEvent::DestroyNotify { window } => {
                 if let Some(w) = self.x11_window_for(&window) {

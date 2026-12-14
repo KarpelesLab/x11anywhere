@@ -11,6 +11,7 @@ mod client;
 pub mod clipboard;
 pub mod dispatch;
 pub mod extensions;
+mod inferiors;
 mod keyboard;
 pub mod listener;
 mod root;
@@ -1508,6 +1509,19 @@ impl Server {
                     gc: Some(g),
                 }));
             }
+            // The root backing: ClipByChildren leaves the top-level
+            // windows alone
+            if w == self.root_window && base.subwindow_mode == 0 {
+                if let Some(t) = self.root_draw_target() {
+                    let base = base.clone();
+                    return Ok(self.redirect_gc(&base, &t).map(|g| DrawTarget {
+                        drawable: crate::backend::BackendDrawable::Pixmap(t.pixmap),
+                        dx: 0,
+                        dy: 0,
+                        gc: Some(g),
+                    }));
+                }
+            }
         }
         Ok(Some(DrawTarget {
             drawable: self.get_backend_drawable(drawable)?,
@@ -1538,8 +1552,8 @@ impl Server {
 
     /// Source of a CopyArea/CopyPlane: the backend drawable and the
     /// position of (`x`, `y`) in it, and a temporary pixmap to release
-    /// with `release_copy_source`. The root copied with an IncludeInferiors
-    /// GC is read as the screen (its contents and the windows on it).
+    /// with `release_copy_source`. A window copied with an IncludeInferiors
+    /// GC is read with its inferiors (the root: as the screen).
     #[allow(clippy::type_complexity)]
     fn copy_source(
         &mut self,
@@ -1554,8 +1568,8 @@ impl Server {
         Box<dyn Error + Send + Sync>,
     > {
         let inferiors = self.gcs.get(&gc).is_some_and(|g| g.subwindow_mode == 1);
-        if inferiors && drawable == Drawable::Window(self.root_window) {
-            if let Some(temp) = self.root_source(x, y, width, height)? {
+        if let (true, Drawable::Window(w)) = (inferiors, drawable) {
+            if let Some(temp) = self.inferiors_source(w, x, y, width, height)? {
                 return Ok((
                     (crate::backend::BackendDrawable::Pixmap(temp), 0, 0),
                     Some(temp),
@@ -1986,9 +2000,9 @@ impl Server {
         plane_mask: u32,
         format: u8,
     ) -> Result<(u8, u32, Vec<u8>), Box<dyn Error + Send + Sync>> {
-        // The root reads as the screen: its contents and the windows on it
-        if drawable == Drawable::Window(self.root_window) {
-            return self.get_root_image(x, y, width, height, plane_mask, format);
+        // Windows read with their inferiors (the root: the screen)
+        if let Drawable::Window(w) = drawable {
+            return self.get_window_image(w, x, y, width, height, plane_mask, format);
         }
         let (backend_drawable, dx, dy) = self.read_target(drawable)?;
         self.backend.get_image(

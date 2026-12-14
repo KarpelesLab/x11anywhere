@@ -1896,6 +1896,12 @@ impl Backend for MacOSBackend {
         }
     }
 
+    /// Child windows are drawn into their top-level's buffer: reading a
+    /// window reads its children too
+    fn window_images_include_inferiors(&self) -> bool {
+        true
+    }
+
     fn get_image(
         &mut self,
         drawable: BackendDrawable,

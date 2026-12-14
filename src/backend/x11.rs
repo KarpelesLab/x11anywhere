@@ -2236,6 +2236,12 @@ impl Backend for X11Backend {
         Ok(())
     }
 
+    /// The upstream server returns the children's contents in GetImage
+    /// of a window
+    fn window_images_include_inferiors(&self) -> bool {
+        true
+    }
+
     fn get_image(
         &mut self,
         drawable: BackendDrawable,

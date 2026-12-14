@@ -497,39 +497,57 @@ fn backend_drawable(server: &Server, target: &Target) -> Option<BackendDrawable>
     }
 }
 
-/// Read `area` of a drawable through the backend.
-fn backend_read(server: &mut Server, target: &Target, format: Format, area: Rect) -> Option<Image> {
-    // COMPOSITE: redirected windows are read from their backing pixmap
-    let redirected = match target {
-        Target::Window(w) => super::composite::target(
-            server,
-            *w,
-            crate::backend::region::Area::IncludeInferiors,
-            false,
-        ),
-        Target::Pixmap { .. } => None,
-    };
-    let (drawable, ox, oy) = match redirected {
-        Some(t) => (BackendDrawable::Pixmap(t.pixmap), t.dx, t.dy),
-        None => (backend_drawable(server, target)?, 0, 0),
-    };
-    let area = Rect::new(area.x1 + ox, area.y1 + oy, area.width(), area.height());
+/// Read `area` of a drawable through the backend. `inferiors`: a window
+/// is read with its visible inferiors (subwindow-mode IncludeInferiors;
+/// the root: the screen), else its own contents.
+fn backend_read(
+    server: &mut Server,
+    target: &Target,
+    format: Format,
+    area: Rect,
+    inferiors: bool,
+) -> Option<Image> {
     let (w, h) = (area.width(), area.height());
     let mut img = Image::new(w, h);
     if w <= 0 || h <= 0 {
         return Some(img);
     }
-    let (depth, _visual, data) = server
-        .backend
-        .get_image(
-            drawable,
+    let image = match target {
+        Target::Window(window) if inferiors => server.read_with_inferiors(
+            Window::new(*window),
             area.x1 as i16,
             area.y1 as i16,
             w as u16,
             h as u16,
-            0xffff_ffff,
-            2,
-        )
+        ),
+        _ => {
+            // COMPOSITE: redirected windows are read from their backing
+            // pixmap
+            let redirected = match target {
+                Target::Window(w) => super::composite::target(
+                    server,
+                    *w,
+                    crate::backend::region::Area::IncludeInferiors,
+                    false,
+                ),
+                Target::Pixmap { .. } => None,
+            };
+            let (drawable, ox, oy) = match redirected {
+                Some(t) => (BackendDrawable::Pixmap(t.pixmap), t.dx, t.dy),
+                None => (backend_drawable(server, target)?, 0, 0),
+            };
+            server.backend.get_image(
+                drawable,
+                (area.x1 + ox) as i16,
+                (area.y1 + oy) as i16,
+                w as u16,
+                h as u16,
+                0xffff_ffff,
+                2,
+            )
+        }
+    };
+    let (depth, _visual, data) = image
         .map_err(|e| log::debug!("RENDER: get_image failed: {}", e))
         .ok()?;
     let pixels = crate::backend::ximage::decode_image(w as u16, h as u16, depth, 2, &data, 0, 0)?;
@@ -547,8 +565,14 @@ fn shadow(server: &mut Server, backend: usize, format: Format, w: u16, h: u16) -
             width: w,
             height: h,
         };
-        let img = backend_read(server, &target, format, Rect::new(0, 0, w as i32, h as i32))
-            .unwrap_or_else(|| Image::new(w as i32, h as i32));
+        let img = backend_read(
+            server,
+            &target,
+            format,
+            Rect::new(0, 0, w as i32, h as i32),
+            false,
+        )
+        .unwrap_or_else(|| Image::new(w as i32, h as i32));
         server.render.shadows.insert(backend, img);
     }
     server.render.shadows.get_mut(&backend).unwrap()
@@ -558,8 +582,15 @@ fn has_shadow(format: Format, target: &Target) -> bool {
     matches!(target, Target::Pixmap { .. }) && matches!(format, Format::Argb32 | Format::A8)
 }
 
-/// Read `area` (inside the drawable) of a drawable picture.
-fn read_target(server: &mut Server, target: &Target, format: Format, area: Rect) -> Option<Image> {
+/// Read `area` (inside the drawable) of a drawable picture (`inferiors`:
+/// see `backend_read`).
+fn read_target(
+    server: &mut Server,
+    target: &Target,
+    format: Format,
+    area: Rect,
+    inferiors: bool,
+) -> Option<Image> {
     if let (
         true,
         Target::Pixmap {
@@ -572,7 +603,7 @@ fn read_target(server: &mut Server, target: &Target, format: Format, area: Rect)
         let s = shadow(server, *backend, format, *width, *height);
         return Some(s.sub(area.x1, area.y1, area.width(), area.height()));
     }
-    backend_read(server, target, format, area)
+    backend_read(server, target, format, area, inferiors)
 }
 
 /// Write `img` at (x, y) of a drawable picture.
@@ -805,7 +836,8 @@ fn prepare(server: &mut Server, id: u32, need: Rect) -> Result<Prepared, (u8, u3
         Image::new(0, 0)
     } else {
         sync_in(server, drawable);
-        read_target(server, &target, format, area).unwrap_or_else(|| Image::new(0, 0))
+        let inferiors = pic.subwindow_mode == 1;
+        read_target(server, &target, format, area, inferiors).unwrap_or_else(|| Image::new(0, 0))
     };
     let mut format = format;
     if let Some(am) = alpha_map_of(server, &pic) {
@@ -898,7 +930,7 @@ fn read_alpha_map(server: &mut Server, am: &AlphaMap, area: Rect) -> (Image, (i3
         return (Image::new(0, 0), at);
     }
     sync_in(server, am.drawable);
-    let img = read_target(server, &am.target, am.format, r)
+    let img = read_target(server, &am.target, am.format, r, false)
         .unwrap_or_else(|| Image::new(r.width(), r.height()));
     (img, at)
 }
@@ -1082,7 +1114,7 @@ fn begin_dst(
     let read = read || partial(&clip, area);
     let img = if read {
         sync_in(server, drawable);
-        match read_target(server, &target, format, area) {
+        match read_target(server, &target, format, area, inferiors) {
             Some(img) => img,
             None => {
                 // Windows partly off-screen cannot be read: retry on-screen
@@ -1094,7 +1126,7 @@ fn begin_dst(
                     return Ok(None);
                 }
                 area = a2;
-                match read_target(server, &target, format, area) {
+                match read_target(server, &target, format, area, inferiors) {
                     Some(img) => img,
                     None => return Ok(None),
                 }
@@ -1549,6 +1581,7 @@ fn clip_mask_region(server: &mut Server, pixmap: u32) -> Result<Option<Region>, 
         &target,
         Format::A1,
         Rect::new(0, 0, info.width as i32, info.height as i32),
+        false,
     )
     .unwrap_or_default();
     Ok(Some(region_of(&img)))
@@ -2376,8 +2409,11 @@ fn picture_image(server: &mut Server, id: u32) -> Result<Image, (u8, u32)> {
     };
     let (w, h) = target_size(server, &target).ok_or((BAD_PICTURE, id))?;
     sync_in(server, drawable);
-    Ok(read_target(server, &target, format, Rect::new(0, 0, w, h))
-        .unwrap_or_else(|| Image::new(w, h)))
+    let inferiors = pic.subwindow_mode == 1;
+    Ok(
+        read_target(server, &target, format, Rect::new(0, 0, w, h), inferiors)
+            .unwrap_or_else(|| Image::new(w, h)),
+    )
 }
 
 /// Build a backend cursor from an ARGB image. Backends only take two-colour
@@ -3012,6 +3048,52 @@ mod tests {
             s.ext.damage.objs[&0x401].region.extents(),
             Rect::new(0, 0, 3, 2)
         );
+    }
+
+    #[test]
+    fn include_inferiors_sources_read_the_children() {
+        use crate::protocol::{GContext, Rectangle, VisualID};
+        use crate::server::dispatch::WindowAttributes;
+        let mut s = Server::new(Box::new(
+            crate::backend::null::NullBackend::new().with_pixel_store(),
+        ))
+        .unwrap();
+        s.register_client();
+        let root = s.root_window();
+        let attrs = WindowAttributes::default();
+        let (parent, child) = (Window::new(0x300), Window::new(0x301));
+        for (w, p, x, y, wd, ht) in [(parent, root, 0, 0, 10, 6), (child, parent, 2, 1, 4, 3)] {
+            s.create_window(
+                1,
+                w,
+                p,
+                x,
+                y,
+                wd,
+                ht,
+                0,
+                WindowClass::InputOutput,
+                VisualID::new(0x21),
+                &attrs,
+            )
+            .unwrap();
+            s.map_window(w, 1).unwrap();
+            let gc = GContext::new(0x500);
+            let color = if w == parent { 0x00_00ff } else { 0xff_0000 };
+            let d = Drawable::Window(w);
+            s.create_gc(gc, d, &[(1 << 2, color)]).unwrap();
+            let r = Rectangle::new(0, 0, wd, ht);
+            s.fill_rectangles(d, gc, &[r]).unwrap();
+            s.free_gc(gc);
+        }
+        let target = Target::Window(0x300);
+        let area = Rect::new(0, 0, 10, 6);
+        let own = read_target(&mut s, &target, Format::Rgb24, area, false).unwrap();
+        let all = read_target(&mut s, &target, Format::Rgb24, area, true).unwrap();
+        let px = |img: &Image, x: i32, y: i32| img.data[(y * img.width + x) as usize] & 0xff_ffff;
+        assert_eq!(px(&own, 3, 2), 0x00_00ff);
+        assert_eq!(px(&all, 3, 2), 0xff_0000);
+        assert_eq!(px(&all, 0, 0), 0x00_00ff);
     }
 
     #[test]

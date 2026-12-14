@@ -113,6 +113,27 @@ impl ExtState {
     pub fn shape_contains_input(&self, window: u32, x: i32, y: i32) -> bool {
         self.shape.contains_input(window, x, y)
     }
+
+    /// Explicit SHAPE region of a window (`clip`: the clip shape, else
+    /// the bounding shape), relative to its interior origin; None when the
+    /// window is not shaped for that kind
+    pub(crate) fn window_shape(
+        &self,
+        window: u32,
+        clip: bool,
+    ) -> Option<Vec<crate::backend::region::Rect>> {
+        let kind = if clip {
+            shape::KIND_CLIP
+        } else {
+            shape::KIND_BOUNDING
+        };
+        self.shape.explicit(window, kind).map(|r| {
+            r.rects()
+                .iter()
+                .map(|r| crate::backend::region::Rect::new(r.x1, r.y1, r.width(), r.height()))
+                .collect()
+        })
+    }
 }
 
 /// Release the extension state of a disconnected client that needs the
@@ -136,6 +157,26 @@ impl Server {
     pub fn client_blocked(&self, client: u32) -> bool {
         self.ext.sync.blocked(client)
     }
+}
+
+/// Set (or remove, with None) a SHAPE region of a window, as the SHAPE
+/// requests do (`clip`: the clip shape, else the bounding shape)
+#[cfg(test)]
+pub(crate) fn set_window_shape_for_tests(
+    server: &mut Server,
+    window: u32,
+    clip: bool,
+    rects: Option<&[crate::backend::region::Rect]>,
+) {
+    let kind = if clip {
+        shape::KIND_CLIP
+    } else {
+        shape::KIND_BOUNDING
+    };
+    let src = rects.map(|rects| {
+        region::Region::from_rects(rects.iter().map(|r| region::Rect::new(r.x, r.y, r.w, r.h)))
+    });
+    shape::apply(server, window, kind, 0, src);
 }
 
 /// A window was mapped or reparented: re-apply its native shapes

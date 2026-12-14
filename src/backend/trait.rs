@@ -1548,6 +1548,26 @@ pub trait Backend: Send {
         }
     }
 
+    /// Whether `get_image` of a native window already returns what its
+    /// mapped child windows show over it (children drawn into a shared
+    /// buffer, or a native server reading the screen). When false (the
+    /// default) the server composes the children itself for reads with
+    /// IncludeInferiors semantics (GetImage of a window, CopyArea with an
+    /// IncludeInferiors GC, RENDER pictures).
+    fn window_images_include_inferiors(&self) -> bool {
+        false
+    }
+
+    /// Show the root window contents natively: `pixmap` (a backend pixmap
+    /// of `width` x `height`) holds them and was drawn since the last
+    /// call. Called after request batches that changed the root contents.
+    /// The default does nothing (the native desktop keeps its own
+    /// background).
+    fn show_root(&mut self, pixmap: usize, width: u16, height: u16) -> BackendResult<()> {
+        let _ = (pixmap, width, height);
+        Ok(())
+    }
+
     /// Show or hide the pointer cursor (XFIXES HideCursor / ShowCursor)
     fn set_cursor_visible(&mut self, visible: bool) -> BackendResult<()> {
         let _ = visible;
