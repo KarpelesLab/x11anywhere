@@ -1539,6 +1539,20 @@ fn pen(gc: &BackendGC) -> Pen {
     }
 }
 
+/// Physical screen size: the output's, unless it is missing or implausible
+/// (virtual outputs such as Weston's headless one report 1 mm per pixel),
+/// then 96 DPI.
+fn screen_mm(w: i32, h: i32, reported: Option<(i32, i32)>) -> (i32, i32) {
+    let plausible = |px: i32, mm: i32| {
+        // 50..=600 DPI
+        mm > 0 && px * 254 >= mm * 500 && px * 254 <= mm * 6000
+    };
+    match reported {
+        Some((mw, mh)) if plausible(w, mw) && plausible(h, mh) => (mw, mh),
+        _ => (w * 254 / 960, h * 254 / 960),
+    }
+}
+
 fn clamp_i16(v: i32) -> i16 {
     v.clamp(i16::MIN as i32, i16::MAX as i32) as i16
 }
@@ -2367,11 +2381,7 @@ impl Backend for WaylandBackend {
 
     fn get_screen_info(&self) -> BackendResult<ScreenInfo> {
         let (w, h) = self.state.screen_size.unwrap_or((1920, 1080));
-        // Default to 96 DPI when the output reports no physical size.
-        let (mw, mh) = self
-            .state
-            .screen_mm
-            .unwrap_or((w * 254 / 960, h * 254 / 960));
+        let (mw, mh) = screen_mm(w, h, self.state.screen_mm);
         Ok(ScreenInfo {
             width: w.clamp(1, u16::MAX as i32) as u16,
             height: h.clamp(1, u16::MAX as i32) as u16,
@@ -3213,6 +3223,14 @@ impl Backend for WaylandBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implausible_physical_sizes_fall_back_to_96_dpi() {
+        assert_eq!(screen_mm(1920, 1080, Some((527, 296))), (527, 296));
+        assert_eq!(screen_mm(1280, 1024, Some((1280, 1024))), (338, 270));
+        assert_eq!(screen_mm(1280, 1024, None), (338, 270));
+        assert_eq!(screen_mm(1280, 1024, Some((0, 0))), (338, 270));
+    }
 
     #[test]
     fn warp_hints() {

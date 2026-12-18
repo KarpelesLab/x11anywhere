@@ -69,7 +69,7 @@ jobs:
         run: |
           unset DISPLAY
           nohup env RUST_LOG=info ./target/release/x11anywhere -display "$X11A_DISPLAY" \
-            -backend wayland -tcp > "$OUT/server.log" 2>&1 &
+            -backend wayland -tcp -security permissive > "$OUT/server.log" 2>&1 &
           echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
           port=$((6000 + X11A_DISPLAY))
           for i in $(seq 1 30); do
@@ -105,6 +105,11 @@ jobs:
       - name: X apps (xeyes, xclock, xcalc, xlogo)
         run: |
           export DISPLAY=localhost:$X11A_DISPLAY
+          # Pure white pixels on the compositor's screen: the clients'
+          # (white) windows must add some
+          white() { convert "$1" -fill black +opaque white -format "%[fx:round(mean*w*h)]" info:; }
+          cp "$(/tmp/weston-shot.sh)" "$OUT/apps_before.png"
+          white_before=$(white "$OUT/apps_before.png")
           pids=""
           xeyes -geometry 200x150+10+10 > "$OUT/xeyes.log" 2>&1 & pids="$pids $!"
           xclock -geometry 200x200+250+10 -update 1 > "$OUT/xclock.log" 2>&1 & pids="$pids $!"
@@ -131,10 +136,18 @@ jobs:
             echo "$id: $state"
             [ "$state" = "IsViewable" ] || { echo "window $id is not viewable"; fail=1; }
           done
-          /tmp/weston-shot.sh > /tmp/apps_shot_path && cp "$(cat /tmp/apps_shot_path)" "$OUT/apps_compositor.png" || fail=1
+          cp "$(/tmp/weston-shot.sh)" "$OUT/apps_compositor.png"
+          white_after=$(white "$OUT/apps_compositor.png")
+          echo "white pixels on the compositor: before $white_before, with the clients $white_after"
+          [ "$white_after" -gt $((white_before + 20000)) ] || { echo "client windows not visible on the compositor"; fail=1; }
           for name in xeyes xclock xcalc xlogo; do
             id=$(grep -i "\"$name\"" "$OUT/xwininfo.txt" | head -1 | awk '{print $1}')
-            [ -n "$id" ] && xwd -id "$id" -silent | convert xwd:- "$OUT/$name.png" || true
+            [ -n "$id" ] || continue
+            # GetImage of the window (with its children): drawn, not blank
+            xwd -id "$id" -silent | convert xwd:- "$OUT/$name.png" || { echo "xwd $name failed"; fail=1; continue; }
+            colors=$(identify -format %k "$OUT/$name.png")
+            echo "$name: $colors colors"
+            [ "$colors" -ge 2 ] || { echo "$name window is blank"; fail=1; }
           done
           for p in $pids; do kill "$p" 2>/dev/null || true; done
           sleep 1
