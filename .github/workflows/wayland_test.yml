@@ -375,11 +375,12 @@ jobs:
           XEV_PID=$!
           sleep 3
           vin abs 600 500
-          # Core mapping of the French keymap: 4 keysyms per keycode, AltGr
-          # levels in columns 3/4; ISO_Level3_Shift in mod5
+          # Core mapping of the French keymap, as X.Org converts a one-group
+          # keymap: group 1 repeated in the group 2 columns, AltGr levels in
+          # columns 5/6; ISO_Level3_Shift in mod5
           xmodmap -pke > "$OUT/pke_fr.txt"
           xmodmap -pm | tee "$OUT/pm_fr.txt"
-          grep -E "^keycode +26 = e E EuroSign cent" "$OUT/pke_fr.txt" || { echo "no AltGr levels in the core mapping"; fail=1; }
+          grep -E "^keycode +26 = e E e E EuroSign cent$" "$OUT/pke_fr.txt" || { echo "no AltGr levels in the core mapping"; fail=1; }
           grep -E "^mod5 .*ISO_Level3_Shift" "$OUT/pm_fr.txt" || { echo "ISO_Level3_Shift not in mod5"; fail=1; }
           # AltGr (evdev RALT 100, xkb Mod5 = modifier index 7) + E = EuroSign
           vin key 100 1; vin mods 128 0 0 0
@@ -403,7 +404,7 @@ jobs:
           xmodmap -pke > "$OUT/pke_de.txt"
           # QWERTZ: evdev Y (keycode 29) is z; AltGr+Q is at
           grep -E "^keycode +29 = z Z" "$OUT/pke_de.txt" || { echo "core mapping is not German"; fail=1; }
-          grep -E "^keycode +24 = q Q at" "$OUT/pke_de.txt" || { echo "no AltGr+q = at in the core mapping"; fail=1; }
+          grep -E "^keycode +24 = q Q q Q at Greek_OMEGA$" "$OUT/pke_de.txt" || { echo "no AltGr+q = at in the core mapping"; fail=1; }
           # Typed keys use the new layout
           vin key 21 1; vin key 21 0
           vin key 100 1; vin mods 128 0 0 0
@@ -446,6 +447,65 @@ jobs:
           print(f"first repeat after {delay} ms, then every {interval} ms")
           assert 450 <= delay <= 900, delay
           assert 20 <= interval <= 80, interval
+          PY
+          kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          kill "$XEV_PID" 2>/dev/null || true
+          exit $fail
+
+      - name: Multi-layout keymap (us,ru) and the keyboard group through xev
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          vin() { echo "$*" > "$VINPUT"; sleep 0.3; }
+          fail=0
+          xev -geometry 300x200+0+0 > "$OUT/xev_groups.log" 2>&1 &
+          XEV_PID=$!
+          sleep 3
+          vin abs 600 500
+          # Two groups: English (US) and Russian
+          xkbcli compile-keymap --layout us,ru > "$OUT/us_ru.xkb"
+          grep -E "Cyrillic_ef|0x6c6" "$OUT/us_ru.xkb" | head -2
+          vin keymap "$OUT/us_ru.xkb"
+          sleep 1.5
+          grep "Keyboard layout changed" "$OUT/server.log" | tail -1
+          # Core mapping as X.Org makes it: group 2 in columns 3/4; keysym
+          # names the old built-in table lacked (Cyrillic, XF86 media keys)
+          xmodmap -pke > "$OUT/pke_us_ru.txt"
+          grep -E "^keycode +38 = a A Cyrillic_ef Cyrillic_EF$" "$OUT/pke_us_ru.txt" || { echo "group 2 missing from the core mapping"; fail=1; }
+          grep -E "^keycode +24 = q Q Cyrillic_shorti Cyrillic_SHORTI$" "$OUT/pke_us_ru.txt" || { echo "group 2 missing from the core mapping (q)"; fail=1; }
+          grep -E "^keycode +172 = XF86AudioPlay XF86AudioPause XF86AudioPlay XF86AudioPause$" "$OUT/pke_us_ru.txt" || { echo "XF86 keysyms missing"; fail=1; }
+          grep -E "^keycode +(38|24|172) " "$OUT/pke_us_ru.txt"
+          # Group 1: a
+          vin key 30 1; vin key 30 0
+          # Group 2 locked (the compositor reports group 1, 0-based)
+          vin mods 0 0 0 1
+          vin key 30 1; vin key 30 0
+          # Shift in group 2
+          vin key 42 1; vin mods 1 0 0 1
+          vin key 30 1; vin key 30 0
+          vin key 42 0; vin mods 0 0 0 1
+          # A media key (evdev KEY_PLAYPAUSE)
+          vin key 164 1; vin key 164 0
+          # Back to group 1
+          vin mods 0 0 0 0
+          vin key 16 1; vin key 16 0
+          sleep 0.5
+          grep -A2 "^KeyPress" "$OUT/xev_groups.log" | grep "keysym" | tee "$OUT/keys_groups.txt" || true
+          for k in "state 0x0, keycode 38 (keysym 0x61, a)" \
+                   "state 0x2000, keycode 38 (keysym 0x6c6, Cyrillic_ef)" \
+                   "state 0x2001, keycode 38 (keysym 0x6e6, Cyrillic_EF)" \
+                   "state 0x2000, keycode 172 (keysym 0x1008ff14, XF86AudioPlay)" \
+                   "state 0x0, keycode 24 (keysym 0x71, q)"; do
+            grep -qF "$k" "$OUT/keys_groups.txt" || { echo "missing KeyPress: $k"; fail=1; }
+          done
+          # In that order
+          python3 - "$OUT/keys_groups.txt" <<'PY' || fail=1
+          import sys
+          text = open(sys.argv[1]).read()
+          marks = ["(keysym 0x61, a)", "Cyrillic_ef)", "Cyrillic_EF)", "XF86AudioPlay)", "(keysym 0x71, q)"]
+          pos = [text.find(m) for m in marks]
+          print("positions", pos)
+          assert all(p >= 0 for p in pos) and pos == sorted(pos), pos
           PY
           kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
           kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
