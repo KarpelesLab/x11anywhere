@@ -209,6 +209,12 @@ impl Server {
     pub(crate) fn keyboard_changed(&mut self) {
         self.ext.xkb.keymap = Some(xkb::Keymap::from_layout(&self.keyboard));
     }
+
+    /// XKB MapNotify for a replaced keyboard layout; returns the clients
+    /// that received it (see `xkb::send_map_notify`)
+    pub(crate) fn xkb_map_notify(&mut self, keysyms: bool, modmap: bool) -> Vec<u32> {
+        xkb::send_map_notify(self, keysyms, modmap)
+    }
 }
 
 /// Extension state that depends on the backend (called once the server

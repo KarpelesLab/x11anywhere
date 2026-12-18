@@ -24,6 +24,12 @@ pub struct KeyboardMapping {
     pub keysyms_per_keycode: u8,
     /// `keysyms_per_keycode` keysyms for every keycode from `min_keycode`
     pub keysyms: Vec<u32>,
+    /// Columns 3 and 4 hold shift levels 3 and 4 of group 1 (AltGr /
+    /// ISO_Level3_Shift and AltGr+Shift) instead of a second group. For
+    /// core clients this is the same thing: a Mode_switch keysym bound to
+    /// the level 3 modifier (Mod5) selects those columns. XKB reports such
+    /// keys with four-level key types.
+    pub four_level: bool,
 }
 
 impl KeyboardMapping {
@@ -135,6 +141,7 @@ impl Default for KeyboardLayout {
                 min_keycode: 8,
                 keysyms_per_keycode: PER as u8,
                 keysyms,
+                four_level: false,
             },
             modifiers: ModifierMapping {
                 keycodes_per_modifier: 2,

@@ -27,6 +27,8 @@ const VIRTUAL_MOD_MAP: u16 = 1 << 7;
 const ALL_MAP_PARTS: u16 = 0xff;
 
 // Event types (xkbType) and their SelectEvents bits
+const EV_MAP_NOTIFY: u8 = 1;
+const SEL_MAP_NOTIFY: u16 = 1 << EV_MAP_NOTIFY;
 const EV_STATE_NOTIFY: u8 = 2;
 const SEL_STATE_NOTIFY: u16 = 1 << EV_STATE_NOTIFY;
 const SEL_INDICATOR_STATE_NOTIFY: u16 = 1 << 4;
@@ -71,7 +73,10 @@ const TYPE_ONE_LEVEL: u8 = 0;
 const TYPE_TWO_LEVEL: u8 = 1;
 const TYPE_ALPHABETIC: u8 = 2;
 const TYPE_KEYPAD: u8 = 3;
-const NUM_TYPES: u8 = 4;
+const TYPE_FOUR_LEVEL: u8 = 4;
+const TYPE_FOUR_LEVEL_ALPHABETIC: u8 = 5;
+const TYPE_FOUR_LEVEL_SEMIALPHABETIC: u8 = 6;
+const NUM_TYPES: u8 = 7;
 
 /// Supported per-client flags.
 const PCF_ALL: u32 = 0x1f;
@@ -86,6 +91,10 @@ pub struct Keymap {
     /// Real modifiers per keycode (the core modifier map), indexed by
     /// `keycode - min`.
     pub mods: Vec<u8>,
+    /// Keysyms 3 and 4 are shift levels 3/4 of group 1
+    /// (`KeyboardMapping::four_level`); otherwise only the first two are
+    /// used.
+    pub four_level: bool,
 }
 
 /// Per-key XKB data derived from the keysyms.
@@ -132,6 +141,7 @@ impl Keymap {
             max,
             syms,
             mods,
+            four_level: false,
         })
     }
 
@@ -156,6 +166,7 @@ impl Keymap {
             max,
             syms,
             mods,
+            four_level: layout.mapping.four_level,
         }
     }
 
@@ -173,18 +184,38 @@ impl Keymap {
         let core = self.keysyms(keycode);
         let s0 = core.first().copied().unwrap_or(0);
         let s1 = core.get(1).copied().unwrap_or(0);
-        let syms: Vec<u32> = if s0 == 0 && s1 == 0 {
-            Vec::new()
-        } else if s1 == 0 || s1 == s0 {
-            vec![s0]
+        let (s2, s3) = if self.four_level {
+            (
+                core.get(2).copied().unwrap_or(0),
+                core.get(3).copied().unwrap_or(0),
+            )
         } else {
-            vec![s0, s1]
+            (0, 0)
         };
-        let kt = match syms.len() {
-            0 | 1 => TYPE_ONE_LEVEL,
-            _ if is_keypad(s0) || is_keypad(s1) => TYPE_KEYPAD,
-            _ if is_lower_upper(s0, s1) => TYPE_ALPHABETIC,
-            _ => TYPE_TWO_LEVEL,
+        let keypad = is_keypad(s0) || is_keypad(s1);
+        let (kt, syms) = if (s2 != 0 || s3 != 0) && !keypad {
+            // Shift levels 3/4 (LevelThree = Mod5)
+            let kt = match (is_lower_upper(s0, s1), is_lower_upper(s2, s3)) {
+                (true, true) => TYPE_FOUR_LEVEL_ALPHABETIC,
+                (true, false) => TYPE_FOUR_LEVEL_SEMIALPHABETIC,
+                _ => TYPE_FOUR_LEVEL,
+            };
+            (kt, vec![s0, s1, s2, s3])
+        } else {
+            let syms: Vec<u32> = if s0 == 0 && s1 == 0 {
+                Vec::new()
+            } else if s1 == 0 || s1 == s0 {
+                vec![s0]
+            } else {
+                vec![s0, s1]
+            };
+            let kt = match syms.len() {
+                0 | 1 => TYPE_ONE_LEVEL,
+                _ if keypad => TYPE_KEYPAD,
+                _ if is_lower_upper(s0, s1) => TYPE_ALPHABETIC,
+                _ => TYPE_TWO_LEVEL,
+            };
+            (kt, syms)
         };
         let (_, vmods, action) = modifier_for_keysym(s0);
         let mods = self.modmap(keycode);
@@ -368,6 +399,64 @@ pub fn sync_core_state(server: &mut Server, state: u16) {
     }
 }
 
+/// The keyboard mapping was replaced (new backend layout): send MapNotify
+/// for the changed parts to the clients that selected it. Returns those
+/// clients; as on X.Org they get no core MappingNotify for these changes
+/// (Xlib turns MapNotify into MappingNotify for its application).
+pub fn send_map_notify(server: &mut Server, keysyms: bool, modmap: bool) -> Vec<u32> {
+    let mut changed = 0u16;
+    if keysyms {
+        changed |= KEY_SYMS | KEY_ACTIONS | VIRTUAL_MOD_MAP;
+    }
+    if modmap {
+        changed |= MODIFIER_MAP | VIRTUAL_MOD_MAP;
+    }
+    let clients = wanting_clients(server, SEL_MAP_NOTIFY, EV_MAP_NOTIFY, changed as u32);
+    if clients.is_empty() {
+        return clients;
+    }
+    let (min, max) = (
+        server.keyboard_layout().min_keycode(),
+        server.keyboard_layout().max_keycode(),
+    );
+    let n = (max as usize + 1 - min as usize).min(255) as u8;
+    let range = |bit: u16| if changed & bit != 0 { (min, n) } else { (0, 0) };
+    let syms = range(KEY_SYMS);
+    let acts = range(KEY_ACTIONS);
+    let mmap = range(MODIFIER_MAP);
+    let vmmap = range(VIRTUAL_MOD_MAP);
+    let mut b = Buf::new();
+    b.u8(XKB_EVENT_BASE)
+        .u8(EV_MAP_NOTIFY)
+        .u16(0)
+        .u32(server.server_time())
+        .u8(KBD_DEVICE_ID)
+        .u8(0) // ptrBtnActions
+        .u16(changed)
+        .u8(min)
+        .u8(max)
+        .u8(0) // firstType
+        .u8(0) // nTypes: the key types never change
+        .u8(syms.0)
+        .u8(syms.1)
+        .u8(acts.0)
+        .u8(acts.1)
+        .u8(0) // firstKeyBehavior
+        .u8(0)
+        .u8(0) // firstKeyExplicit
+        .u8(0)
+        .u8(mmap.0)
+        .u8(mmap.1)
+        .u8(vmmap.0)
+        .u8(vmmap.1)
+        .u16(0); // virtualMods
+    let ev = b.finish_event();
+    for &c in &clients {
+        queue_to(server, c, ev.clone());
+    }
+    clients
+}
+
 /// Clients that selected event `ev` with a detail overlapping `detail`.
 fn wanting_clients(server: &Server, sel_bit: u16, ev: u8, detail: u32) -> Vec<u32> {
     let mut v: Vec<u32> = server
@@ -534,30 +623,67 @@ fn key_range(km: &Keymap, req: &GetMapReq, bit: u16, first: u8, n: u8) -> Result
     }
 }
 
+/// (mods mask, [(entry mods, level)]) of a key type, as xkeyboard-config
+/// defines them (LevelThree is Mod5)
 fn type_desc(index: u8) -> (u8, Vec<(u8, u8)>) {
-    // (mods mask, [(entry mods, level)])
+    const L3: u8 = MOD5;
     match index {
         TYPE_ONE_LEVEL => (0, vec![]),
         TYPE_TWO_LEVEL => (SHIFT, vec![(SHIFT, 1)]),
         TYPE_ALPHABETIC => (SHIFT | LOCK, vec![(SHIFT, 1), (LOCK, 1)]),
-        _ => (SHIFT | MOD2, vec![(SHIFT, 1), (MOD2, 1)]),
+        TYPE_KEYPAD => (SHIFT | MOD2, vec![(SHIFT, 1), (MOD2, 1)]),
+        TYPE_FOUR_LEVEL => (SHIFT | L3, vec![(SHIFT, 1), (L3, 2), (SHIFT | L3, 3)]),
+        TYPE_FOUR_LEVEL_ALPHABETIC => (
+            SHIFT | LOCK | L3,
+            vec![
+                (SHIFT, 1),
+                (LOCK, 1),
+                (L3, 2),
+                (SHIFT | L3, 3),
+                (LOCK | L3, 3),
+                (SHIFT | LOCK | L3, 2),
+            ],
+        ),
+        _ => (
+            // FOUR_LEVEL_SEMIALPHABETIC: Caps Lock affects levels 1/2 only
+            SHIFT | LOCK | L3,
+            vec![
+                (SHIFT, 1),
+                (LOCK, 1),
+                (L3, 2),
+                (SHIFT | L3, 3),
+                (LOCK | L3, 2),
+                (SHIFT | LOCK | L3, 3),
+            ],
+        ),
     }
 }
 
 fn type_levels(index: u8) -> u8 {
-    if index == TYPE_ONE_LEVEL {
-        1
-    } else {
-        2
+    match index {
+        TYPE_ONE_LEVEL => 1,
+        TYPE_FOUR_LEVEL..=TYPE_FOUR_LEVEL_SEMIALPHABETIC => 4,
+        _ => 2,
     }
 }
 
-const TYPE_NAMES: [&str; 4] = ["ONE_LEVEL", "TWO_LEVEL", "ALPHABETIC", "KEYPAD"];
-const LEVEL_NAMES: [&[&str]; 4] = [
+const TYPE_NAMES: [&str; NUM_TYPES as usize] = [
+    "ONE_LEVEL",
+    "TWO_LEVEL",
+    "ALPHABETIC",
+    "KEYPAD",
+    "FOUR_LEVEL",
+    "FOUR_LEVEL_ALPHABETIC",
+    "FOUR_LEVEL_SEMIALPHABETIC",
+];
+const LEVEL_NAMES: [&[&str]; NUM_TYPES as usize] = [
     &["Any"],
     &["Base", "Shift"],
     &["Base", "Caps"],
     &["Base", "Number"],
+    &["Base", "Shift", "Alt Base", "Shift Alt"],
+    &["Base", "Shift", "Alt Base", "Shift Alt"],
+    &["Base", "Shift", "Alt Base", "Shift Alt"],
 ];
 const INDICATOR_NAMES: [&str; 3] = ["Caps Lock", "Num Lock", "Scroll Lock"];
 
@@ -1227,6 +1353,7 @@ mod tests {
             max: 255,
             syms,
             mods,
+            four_level: false,
         }
     }
 
@@ -1262,7 +1389,7 @@ mod tests {
         assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
         assert_eq!((r[10], r[11]), (8, 255));
         assert_eq!(r16(&r, 12), ALL_MAP_PARTS);
-        assert_eq!((r[14], r[15], r[16]), (0, 4, 4)); // firstType, nTypes, totalTypes
+        assert_eq!((r[14], r[15], r[16]), (0, 7, 7)); // firstType, nTypes, totalTypes
         assert_eq!(r[17], 8); // firstKeySym
         assert_eq!(r16(&r, 18), 2 + 2 + 1 + 1 + 1); // totalSyms
         assert_eq!(r[20], 248); // nKeySyms
@@ -1273,7 +1400,7 @@ mod tests {
 
         // Walk the body to validate the computed length.
         let mut off = 40;
-        for _ in 0..4 {
+        for _ in 0..NUM_TYPES {
             let n_entries = r[off + 5] as usize;
             off += 8 + n_entries * 8;
         }
@@ -1317,6 +1444,92 @@ mod tests {
     }
 
     #[test]
+    fn four_level_keys() {
+        let mut km = test_keymap();
+        let set = |km: &mut Keymap, kc: u8, v: &[u32]| km.syms[(kc - 8) as usize] = v.to_vec();
+        set(&mut km, 26, &[0x65, 0x45, 0x20ac, 0xa2]); // e E EuroSign cent
+        set(&mut km, 24, &[0x61, 0x41, 0xe6, 0xc6]); // a A ae AE
+        set(&mut km, 10, &[0x26, 0x31, 0xb9, 0xa1]); // & 1 onesuperior exclamdown
+        set(&mut km, 11, &[0x31, 0x21, 0, 0]);
+        // Without four_level, columns 3/4 are a second group: ignored
+        assert_eq!(km.key(26).kt, TYPE_ALPHABETIC);
+        assert_eq!(km.key(26).syms, vec![0x65, 0x45]);
+        km.four_level = true;
+        let e = km.key(26);
+        assert_eq!(e.kt, TYPE_FOUR_LEVEL_SEMIALPHABETIC);
+        assert_eq!(e.syms, vec![0x65, 0x45, 0x20ac, 0xa2]);
+        assert_eq!(km.key(24).kt, TYPE_FOUR_LEVEL_ALPHABETIC);
+        assert_eq!(km.key(10).kt, TYPE_FOUR_LEVEL);
+        assert_eq!(km.key(11).kt, TYPE_TWO_LEVEL);
+        // Level of Mod5 (LevelThree) and Shift+Mod5 in each 4-level type
+        let level = |kt: u8, state: u8| {
+            let (mask, entries) = type_desc(kt);
+            entries
+                .iter()
+                .find(|(m, _)| *m == state & mask)
+                .map(|e| e.1)
+                .unwrap_or(0)
+        };
+        for kt in TYPE_FOUR_LEVEL..=TYPE_FOUR_LEVEL_SEMIALPHABETIC {
+            assert_eq!(type_levels(kt), 4);
+            assert_eq!(level(kt, MOD5), 2);
+            assert_eq!(level(kt, MOD5 | SHIFT), 3);
+            assert_eq!(level(kt, SHIFT | MOD2), 1);
+        }
+        // The GetMap body has 4 keysyms for the key
+        let req = GetMapReq {
+            partial: KEY_SYMS,
+            first_key_sym: 26,
+            n_key_syms: 1,
+            ..Default::default()
+        };
+        let r = encode_get_map(&km, &req, 1).unwrap();
+        assert_eq!(r[40], TYPE_FOUR_LEVEL_SEMIALPHABETIC);
+        assert_eq!((r[44], r[45]), (1, 4)); // groupInfo, width
+        assert_eq!(r32(&r, 48 + 8), 0x20ac);
+    }
+
+    #[test]
+    fn map_notify_replaces_core_mapping_notify() {
+        use crate::backend::null::NullBackend;
+        let mut s = Server::new(Box::new(NullBackend::new())).unwrap();
+        let (xkb_client, core_client) = (s.register_client(), s.register_client());
+        // Xlib selects MapNotify (KeyTypes | KeySyms | ModifierMap)
+        let mut sel = vec![0u8; 12];
+        sel[0..2].copy_from_slice(&USE_CORE_KBD.to_le_bytes());
+        sel[2..4].copy_from_slice(&SEL_MAP_NOTIFY.to_le_bytes());
+        sel[8..10].copy_from_slice(&7u16.to_le_bytes());
+        sel[10..12].copy_from_slice(&7u16.to_le_bytes());
+        select_events(&mut s, xkb_client, &sel);
+        s.take_client_events(xkb_client);
+        s.take_client_events(core_client);
+
+        let mut layout = s.keyboard_layout().clone();
+        layout.mapping.change(38, 2, &[0x62, 0x42]);
+        layout.modifiers.keycodes[0] = 38;
+        s.replace_keyboard_layout(layout.clone());
+        assert_eq!(s.get_keyboard_mapping(38, 1).unwrap().1, vec![0x62, 0x42]);
+        assert_eq!(s.xkb_keymap().keysyms(38), &[0x62, 0x42]);
+
+        let ev = s.take_client_events(xkb_client);
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0][0], ev[0][1]), (XKB_EVENT_BASE, EV_MAP_NOTIFY));
+        assert_eq!(
+            r16(&ev[0], 10),
+            KEY_SYMS | KEY_ACTIONS | MODIFIER_MAP | VIRTUAL_MOD_MAP
+        );
+        assert_eq!((ev[0][16], ev[0][17]), (8, 248)); // firstKeySym, nKeySyms
+        let ev = s.take_client_events(core_client);
+        assert_eq!(ev.len(), 2);
+        assert_eq!(&ev[0][..7], &[34, 0, 0, 0, 1, 8, 248]);
+        assert_eq!(ev[1][4], 0); // MappingModifier
+
+        // The same layout again changes nothing
+        s.replace_keyboard_layout(layout);
+        assert!(s.take_client_events(core_client).is_empty());
+    }
+
+    #[test]
     fn state_and_controls_layout() {
         let st = XkbState {
             locked_mods: LOCK,
@@ -1346,11 +1559,12 @@ mod tests {
             next
         });
         assert_eq!(r32(&r, 8), 0x3fff);
-        assert_eq!(r[14], 4);
-        assert_eq!(r16(&r, 26), 7); // nKTLevels
-                                    // 6 component atoms + 4 type names + levels(4 bytes) + 7 level names
-                                    // + 3 indicators + 4 vmods + 1 group + 248 key names
-        let expect = 32 + 6 * 4 + 16 + 4 + 28 + 12 + 16 + 4 + 248 * 4;
+        assert_eq!(r[14], NUM_TYPES);
+        // nKTLevels: 1 + 2 + 2 + 2 + 3 * 4
+        assert_eq!(r16(&r, 26), 19);
+        // 6 component atoms + 7 type names + levels (7 bytes, padded) +
+        // 19 level names + 3 indicators + 4 vmods + 1 group + 248 key names
+        let expect = 32 + 6 * 4 + 7 * 4 + 8 + 19 * 4 + 12 + 16 + 4 + 248 * 4;
         assert_eq!(r.len(), expect);
         assert_eq!(&r[expect - 4..], b"I255");
     }

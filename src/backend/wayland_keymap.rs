@@ -8,15 +8,20 @@
 //! from them, so that a layout other than US (or a virtual keyboard with its
 //! own keycodes) produces the right keysyms in X clients.
 //!
-//! Only the first two shift levels of group 1 are mapped (the server's core
-//! and XKB mappings have two keysyms per key). Keysym names outside the
-//! table below keep the default (US) keysym of the keycode when there is one.
+//! The first four shift levels of group 1 are mapped: four keysyms per
+//! keycode (base, Shift, AltGr, AltGr+Shift), marked `four_level` so that
+//! XKB reports them with four-level key types (the level 3 modifier is the
+//! one the keymap binds ISO_Level3_Shift to, Mod5 in the standard keymaps).
+//! Core clients see levels 3/4 in the group 2 columns, selected by the
+//! modifier holding Mode_switch (Mod5 with xkeyboard-config's `<MDSW>`).
+//! Keysym names outside the table below keep the default (US) keysym of
+//! the keycode when there is one.
 
 use super::{KeyboardLayout, KeyboardMapping, ModifierMapping};
 use std::collections::HashMap;
 
 /// Keysyms per keycode in the generated mapping
-const PER: usize = 2;
+const PER: usize = 4;
 
 /// Build an X keyboard layout from an XKB text keymap. None if the text has
 /// no keycodes or symbols (not an XKB keymap).
@@ -67,10 +72,16 @@ pub fn layout_from_xkb(text: &str) -> Option<KeyboardLayout> {
                     .unwrap_or(0);
                 keysyms[i + level] = sym;
             }
-            // A single level applies to both (like Xorg's core mapping of
-            // ONE_LEVEL keys)
+            // A single level applies to Shift too (like Xorg's core mapping
+            // of ONE_LEVEL keys)
             if names.len() == 1 {
                 keysyms[i + 1] = keysyms[i];
+            }
+            // Levels 3/4 equal to levels 1/2 add nothing (e.g. `[ 1, exclam,
+            // 1, exclam ]` of some keypad and digit keys)
+            if keysyms[i + 2..i + 4] == keysyms[i..i + 2] {
+                keysyms[i + 2] = 0;
+                keysyms[i + 3] = 0;
             }
             any |= keysyms[i] != 0;
         } else if let Some(rest) = stmt.strip_prefix("modifier_map ") {
@@ -122,6 +133,7 @@ pub fn layout_from_xkb(text: &str) -> Option<KeyboardLayout> {
             min_keycode: 8,
             keysyms_per_keycode: PER as u8,
             keysyms,
+            four_level: true,
         },
         modifiers,
     })
@@ -558,6 +570,36 @@ const NAMED: &[(&str, u32)] = &[
     ("dead_currency", 0xfe6f),
     ("dead_greek", 0xfe8c),
     ("EuroSign", 0x20ac),
+    // Common AltGr symbols of European layouts (keysymdef.h)
+    ("Lstroke", 0x1a3),
+    ("lstroke", 0x1b3),
+    ("Dstroke", 0x1d0),
+    ("dstroke", 0x1f0),
+    ("Hstroke", 0x2a1),
+    ("hstroke", 0x2b1),
+    ("kra", 0x3a2),
+    ("ENG", 0x3bd),
+    ("eng", 0x3bf),
+    ("Greek_OMEGA", 0x7d9),
+    ("leftarrow", 0x8fb),
+    ("uparrow", 0x8fc),
+    ("rightarrow", 0x8fd),
+    ("downarrow", 0x8fe),
+    ("emdash", 0xaa9),
+    ("endash", 0xaaa),
+    ("ellipsis", 0xaae),
+    ("trademark", 0xac9),
+    ("leftsinglequotemark", 0xad0),
+    ("rightsinglequotemark", 0xad1),
+    ("leftdoublequotemark", 0xad2),
+    ("rightdoublequotemark", 0xad3),
+    ("dagger", 0xaf1),
+    ("doubledagger", 0xaf2),
+    ("singlelowquotemark", 0xafd),
+    ("doublelowquotemark", 0xafe),
+    ("OE", 0x13bc),
+    ("oe", 0x13bd),
+    ("Ydiaeresis", 0x13be),
     ("VoidSymbol", 0xffffff),
 ];
 
@@ -572,6 +614,7 @@ xkb_keycodes "evdev+aliases(azerty)" {
 	<ESC>                = 9;
 	<AE01>               = 10;
 	<AD01>               = 24;
+	<AD03>               = 26;
 	<AC01>               = 38;
 	<LFSH>               = 50;
 	<LCTL>               = 37;
@@ -606,6 +649,10 @@ xkb_symbols "pc+fr+inet(evdev)" {
 		type= "FOUR_LEVEL_SEMIALPHABETIC",
 		symbols[Group1]= [               a,               A,       ae,               AE ]
 	};
+	key <AD03>               {
+		type= "FOUR_LEVEL_SEMIALPHABETIC",
+		symbols[Group1]= [               e,               E,         EuroSign,         cent ]
+	};
 	key <AC01>               {	[               q,               Q ] };
 	key <LFSH>               {	[         Shift_L ] };
 	key <LCTL>               {	[       Control_L ] };
@@ -626,13 +673,16 @@ xkb_symbols "pc+fr+inet(evdev)" {
     #[test]
     fn french_keymap() {
         let l = layout_from_xkb(FR).expect("layout");
-        assert_eq!(l.mapping.keysyms(9), &[0xff1b, 0xff1b]);
-        assert_eq!(l.mapping.keysyms(10), &[0x26, 0x31]);
-        assert_eq!(l.mapping.keysyms(24), &[0x61, 0x41]);
-        assert_eq!(l.mapping.keysyms(38), &[0x71, 0x51]);
-        assert_eq!(l.mapping.keysyms(108), &[0xfe03, 0xfe03]);
+        assert!(l.mapping.four_level);
+        assert_eq!(l.mapping.keysyms(9), &[0xff1b, 0xff1b, 0, 0]);
+        assert_eq!(l.mapping.keysyms(10), &[0x26, 0x31, 0xb9, 0xa1]);
+        // Levels 3/4: AltGr symbols
+        assert_eq!(l.mapping.keysyms(24), &[0x61, 0x41, 0xe6, 0xc6]);
+        assert_eq!(l.mapping.keysyms(26), &[0x65, 0x45, 0x20ac, 0xa2]);
+        assert_eq!(l.mapping.keysyms(38), &[0x71, 0x51, 0, 0]);
+        assert_eq!(l.mapping.keysyms(108), &[0xfe03, 0xfe03, 0, 0]);
         // Keys the keymap does not name have no keysyms
-        assert_eq!(l.mapping.keysyms(25), &[0, 0]);
+        assert_eq!(l.mapping.keysyms(25), &[0, 0, 0, 0]);
         assert_eq!(l.modifiers.modifiers_of(50), 1);
         assert_eq!(l.modifiers.modifiers_of(37), 4);
         assert_eq!(l.modifiers.modifiers_of(64), 8);

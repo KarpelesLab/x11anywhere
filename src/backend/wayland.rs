@@ -310,7 +310,8 @@ pub struct WlState {
     last_time: u32,
     /// X layout built from the compositor's keymap (wl_keyboard.keymap)
     layout: Option<KeyboardLayout>,
-    /// Layout handed to the server (`keyboard_layout`, read once at startup)
+    /// Layout the server has: read by `keyboard_layout` at startup, then
+    /// the last one sent as `BackendEvent::KeyboardLayoutChanged`
     layout_reported: Option<KeyboardLayout>,
 
     // Cursors
@@ -649,6 +650,11 @@ impl WlState {
         );
         // A lock pending on another surface is dropped
         self.cancel_warp();
+        log::debug!(
+            "Wayland: warp to ({}, {}): locking the pointer for a position hint",
+            x,
+            y
+        );
         self.warp = Some(PendingWarp {
             lock,
             surface: top,
@@ -663,6 +669,11 @@ impl WlState {
             return;
         };
         w.lock.set_cursor_position_hint(w.hint.0, w.hint.1);
+        log::debug!(
+            "Wayland: pointer locked, warp hint ({}, {}) set, unlocking",
+            w.hint.0,
+            w.hint.1
+        );
         if let Some(shell) = self.windows.get(&w.surface).and_then(|w| w.shell.as_ref()) {
             // The hint is double-buffered surface state
             shell.surface.commit();
@@ -687,6 +698,7 @@ impl WlState {
             .as_ref()
             .is_some_and(|w| w.started.elapsed() > WARP_TIMEOUT)
         {
+            log::debug!("Wayland: the compositor did not lock the pointer, warp dropped");
             self.cancel_warp();
         }
     }
@@ -774,11 +786,13 @@ impl WlState {
                 break;
             }
             let interval = Duration::from_millis(1000 / self.repeat_rate.max(1) as u64);
-            r.next += interval;
-            let (key, window) = (r.key, r.window);
+            // Timestamp of the repeat's scheduled time (repeats generated
+            // late, in one poll, keep their spacing)
             let time = r
                 .time
-                .wrapping_add(now.duration_since(r.started).as_millis() as u32);
+                .wrapping_add(r.next.duration_since(r.started).as_millis() as u32);
+            r.next += interval;
+            let (key, window) = (r.key, r.window);
             self.emit_key(window, key, false, time);
             self.emit_key(window, key, true, time);
             generated += 1;
@@ -867,6 +881,13 @@ impl WlState {
                 surface.damage(0, 0, bc.width, bc.height);
                 surface.commit();
                 pointer.set_cursor(self.pointer_serial, Some(&surface), bc.x_hot, bc.y_hot);
+                log::debug!(
+                    "Wayland: cursor surface attached: {}x{} bitmap, hotspot ({}, {})",
+                    bc.width,
+                    bc.height,
+                    bc.x_hot,
+                    bc.y_hot
+                );
                 // The previous buffer is no longer attached and can go.
                 self.cursor_buffer = Some(buffer);
                 self.current_cursor = Some(key);
@@ -894,11 +915,15 @@ impl WlState {
         let Some(theme) = self.cursor_theme.as_mut() else {
             return;
         };
-        let image = [name, "left_ptr", "default"]
-            .iter()
+        let css = css_cursor_name(name).unwrap_or("default");
+        let Some(found) = [name, css, "left_ptr", "default"]
+            .into_iter()
             .find(|n| theme.get_cursor(n).is_some())
-            .and_then(|n| theme.get_cursor(n));
-        let Some(image) = image else {
+        else {
+            log::warn!("Wayland: cursor theme has no '{}' cursor", name);
+            return;
+        };
+        let Some(image) = theme.get_cursor(found) else {
             return;
         };
         let image = &image[0];
@@ -908,6 +933,12 @@ impl WlState {
         surface.damage(0, 0, w as i32, h as i32);
         surface.commit();
         pointer.set_cursor(self.pointer_serial, Some(&surface), hx as i32, hy as i32);
+        log::debug!(
+            "Wayland: cursor surface attached: theme cursor '{}' ({}x{})",
+            found,
+            w,
+            h
+        );
         self.cursor_buffer = None;
         self.current_cursor = Some(key);
     }
@@ -1720,6 +1751,32 @@ fn cursor_name(shape: StandardCursor) -> &'static str {
     }
 }
 
+/// CSS cursor name (the freedesktop cursor spec) for an X cursor font name,
+/// for themes that only ship those (recent Adwaita)
+fn css_cursor_name(x_name: &str) -> Option<&'static str> {
+    Some(match x_name {
+        "hand1" | "hand2" => "pointer",
+        "xterm" => "text",
+        "watch" => "wait",
+        "question_arrow" => "help",
+        "fleur" => "move",
+        "crosshair" | "tcross" | "cross" => "crosshair",
+        "sb_h_double_arrow" => "ew-resize",
+        "sb_v_double_arrow" => "ns-resize",
+        "top_left_corner" => "nw-resize",
+        "top_right_corner" => "ne-resize",
+        "bottom_left_corner" => "sw-resize",
+        "bottom_right_corner" => "se-resize",
+        "top_side" => "n-resize",
+        "bottom_side" => "s-resize",
+        "left_side" => "w-resize",
+        "right_side" => "e-resize",
+        "plus" => "cell",
+        "X_cursor" | "pirate" => "not-allowed",
+        _ => return None,
+    })
+}
+
 /// Map a Linux evdev button code to an X11 button number.
 fn x_button(code: u32) -> Option<u8> {
     match code {
@@ -2293,15 +2350,22 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
                 let text = text.trim_end_matches('\0');
                 match keymap::layout_from_xkb(text) {
                     Some(layout) => {
-                        if state
-                            .layout_reported
-                            .as_ref()
-                            .is_some_and(|reported| *reported != layout)
-                        {
-                            log::warn!(
-                                "Wayland: the compositor keymap changed after startup; \
-                                 X clients keep the startup keyboard mapping"
-                            );
+                        // After startup (the server has read the layout), a
+                        // different keymap replaces the X mapping; the same
+                        // keymap sent again (e.g. on a keyboard switch) does
+                        // nothing
+                        if let Some(reported) = state.layout_reported.as_mut() {
+                            if *reported != layout {
+                                log::info!(
+                                    "Wayland: new compositor keymap ({} bytes), \
+                                     updating the X keyboard mapping",
+                                    read
+                                );
+                                *reported = layout.clone();
+                                state.events.push_back(BackendEvent::KeyboardLayoutChanged {
+                                    layout: layout.clone(),
+                                });
+                            }
                         }
                         state.layout = Some(layout);
                     }
@@ -2451,8 +2515,9 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
-    /// The compositor's keymap (group 1, two levels), when it sent one
-    /// during `init`; else the default evdev US layout
+    /// The compositor's keymap (group 1, four levels), when it sent one
+    /// during `init`; else the default evdev US layout. Later keymaps are
+    /// reported as `BackendEvent::KeyboardLayoutChanged`.
     fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
         self.state.layout_reported = Some(self.state.layout.clone().unwrap_or_default());
         self.state.layout.clone()

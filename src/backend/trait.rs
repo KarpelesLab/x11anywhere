@@ -906,6 +906,11 @@ pub enum BackendEvent {
         width_mm: u16,
         height_mm: u16,
     },
+    /// The native keyboard layout changed after startup (e.g. a new
+    /// Wayland keymap): the new layout, in the keycode scheme of the
+    /// backend's key events (see `Backend::keyboard_layout`). The server
+    /// replaces its mapping and sends MappingNotify.
+    KeyboardLayoutChanged { layout: KeyboardLayout },
 }
 
 /// The main backend trait

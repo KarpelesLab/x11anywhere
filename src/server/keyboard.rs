@@ -20,6 +20,15 @@ pub mod modifier_status {
 
 const BAD_VALUE: u8 = 2;
 
+fn mapping_notify(request: u8, first: u8, count: u8) -> [u8; 32] {
+    let mut event = [0u8; 32];
+    event[0] = 34; // MappingNotify
+    event[4] = request;
+    event[5] = first;
+    event[6] = count;
+    event
+}
+
 impl Server {
     /// The current keyboard layout
     pub fn keyboard_layout(&self) -> &KeyboardLayout {
@@ -104,12 +113,46 @@ impl Server {
         Ok(modifier_status::SUCCESS)
     }
 
+    /// The backend's keyboard layout changed at runtime (for example the
+    /// Wayland compositor sent a new keymap): replace the core and XKB
+    /// mappings and send MappingNotify (Keyboard, and Modifier when the
+    /// modifier map changed) to every client; clients that selected XKB
+    /// MapNotify get that instead, as on X.Org.
+    pub fn replace_keyboard_layout(&mut self, layout: KeyboardLayout) {
+        let keysyms = layout.mapping != self.keyboard.mapping;
+        let modmap = layout.modifiers != self.keyboard.modifiers;
+        if !keysyms && !modmap {
+            return;
+        }
+        log::info!(
+            "Keyboard layout changed (keysyms: {}, modifiers: {}): sending MappingNotify",
+            keysyms,
+            modmap
+        );
+        self.keyboard = layout;
+        self.keyboard_changed();
+        let xkb_clients = self.xkb_map_notify(keysyms, modmap);
+        let (min, max) = (self.keyboard.min_keycode(), self.keyboard.max_keycode());
+        let count = (max as usize + 1 - min as usize).min(255) as u8;
+        let mut clients: Vec<u32> = self
+            .live_clients
+            .iter()
+            .copied()
+            .filter(|c| !xkb_clients.contains(c))
+            .collect();
+        clients.sort_unstable();
+        for client in clients {
+            if keysyms {
+                self.queue_event(client, mapping_notify(MAPPING_KEYBOARD, min, count));
+            }
+            if modmap {
+                self.queue_event(client, mapping_notify(MAPPING_MODIFIER, 0, 0));
+            }
+        }
+    }
+
     fn send_mapping_notify(&mut self, request: u8, first: u8, count: u8) {
-        let mut event = [0u8; 32];
-        event[0] = 34; // MappingNotify
-        event[4] = request;
-        event[5] = first;
-        event[6] = count;
+        let event = mapping_notify(request, first, count);
         let mut clients: Vec<u32> = self.live_clients.iter().copied().collect();
         clients.sort_unstable();
         for client in clients {
@@ -199,6 +242,7 @@ mod tests {
                 min_keycode: 10,
                 keysyms_per_keycode: 3,
                 keysyms: vec![0x61, 0x41, 0, 0xffe1, 0, 0, 0xffe3, 0, 0],
+                four_level: false,
             },
             modifiers: ModifierMapping {
                 keycodes_per_modifier: 1,

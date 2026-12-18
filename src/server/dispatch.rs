@@ -4399,6 +4399,9 @@ impl Server {
             BackendEvent::ScreenChanged { width, height, .. } => {
                 self.screen_size_changed(width, height);
             }
+            BackendEvent::KeyboardLayoutChanged { layout } => {
+                self.replace_keyboard_layout(layout);
+            }
         }
     }
 
