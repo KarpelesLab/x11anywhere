@@ -140,6 +140,13 @@ class X11BackingBuffer {
 
 class X11ContentView: NSView {
     var buffer: X11BackingBuffer?
+    /// Immutable image of the buffer that draw() shows. The buffer's
+    /// CGContext is drawn into by the request thread, so the main thread
+    /// must not read it (makeImage while another thread draws crashed in
+    /// CGBitmapContextCreateImage): snapshots are taken on the drawing
+    /// thread, or on the main thread while the drawing thread waits for it
+    /// (DispatchQueue.main.sync / flush). Main thread only.
+    var snapshot: CGImage?
     var windowId: Int32 = 0  // Backend window ID for event routing
     /// SHAPE: visible part of the window (bounding ∩ clip) as a grayscale
     /// mask in the buffer's orientation (white = visible); nil = unshaped
@@ -446,7 +453,7 @@ class X11ContentView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
 
-        guard let buffer = self.buffer, let ctx = buffer.context, let cgImage = ctx.makeImage() else {
+        guard let cgImage = self.snapshot else {
             return
         }
 
@@ -486,14 +493,19 @@ class X11ContentView: NSView {
         return super.hitTest(point)
     }
 
+    /// Snapshot the buffer and redisplay. Only while the drawing thread
+    /// waits for the main thread (see `snapshot`).
     func updateContents() {
         guard let buffer = self.buffer, let ctx = buffer.context, let cgImage = ctx.makeImage() else {
             NSLog("X11ContentView.updateContents: no CGImage available, buffer=\(self.buffer != nil)")
             return
         }
+        show(cgImage)
+    }
 
-        NSLog("X11ContentView.updateContents: setting image \(cgImage.width)x\(cgImage.height), bpc=\(cgImage.bitsPerComponent), bpp=\(cgImage.bitsPerPixel)")
-
+    /// Display a snapshot of the buffer. Main thread only.
+    func show(_ image: CGImage) {
+        self.snapshot = image
         // Mark view as needing redraw and force immediate display
         self.setNeedsDisplay(self.bounds)
         self.displayIfNeeded()
@@ -782,23 +794,19 @@ class MacOSBackendImpl {
         return self.windowBuffers[id]?.context
     }
 
+    /// After drawing into a window's buffer (on the request thread):
+    /// snapshot it here, where it cannot be drawn into concurrently, and
+    /// show the snapshot on the main thread asynchronously (not blocking
+    /// the request thread; async also avoids a deadlock with the main
+    /// thread's run loop)
     func releaseWindowContext(id: Int) {
-        // Save debug image BEFORE dispatching (this is called from background thread)
-        if let buffer = self.windowBuffers[id], let context = buffer.context, let cgImage = context.makeImage() {
-            let debugPath = "/tmp/x11anywhere_buffer_\(id).png"
-            let url = URL(fileURLWithPath: debugPath)
-            if let destination = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, cgImage, nil)
-                CGImageDestinationFinalize(destination)
-            }
-        }
-
-        // Update the content view asynchronously - don't block the request thread
-        // Use async to avoid deadlock with CFRunLoopRun on main thread
+        guard let buffer = self.windowBuffers[id], let context = buffer.context,
+              let cgImage = context.makeImage() else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if let contentView = self.windowContentViews[id] {
-                contentView.updateContents()
+            // Skip a snapshot of a buffer replaced (resized) meanwhile
+            if let contentView = self.windowContentViews[id], contentView.buffer === buffer {
+                contentView.show(cgImage)
             }
         }
     }
