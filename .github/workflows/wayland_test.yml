@@ -1,0 +1,162 @@
+name: Wayland Backend Test
+
+on:
+  push:
+    branches: [ master, main, worktree-agent-a689e6116ec2c81d3 ]
+  pull_request:
+    branches: [ master, main ]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  wayland-weston:
+    name: Wayland backend on headless Weston
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      XDG_RUNTIME_DIR: /tmp/xdg-runtime
+      WAYLAND_DISPLAY: wayland-x11a
+      X11A_DISPLAY: "42"
+      OUT: ${{ github.workspace }}/wayland_output
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y weston x11-apps x11-utils imagemagick xfonts-base
+          weston --version
+
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          profile: minimal
+          override: true
+
+      - name: Build x11anywhere (Wayland backend only)
+        run: cargo build --release --no-default-features --features backend-wayland
+
+      - name: Build visual test
+        run: cargo test --release --no-default-features --features backend-wayland --test visual_test --no-run
+
+      - name: Start Weston (headless)
+        run: |
+          mkdir -p "$OUT" "$XDG_RUNTIME_DIR"
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          # --debug exposes the screenshooter (weston_capture) to clients
+          nohup weston --backend=headless --renderer=pixman --socket="$WAYLAND_DISPLAY" \
+            --width=1280 --height=1024 --idle-time=0 --debug \
+            > "$OUT/weston.log" 2>&1 &
+          echo "WESTON_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+            sleep 0.5
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+            echo "Weston did not create its socket"; cat "$OUT/weston.log"; exit 1
+          fi
+          sleep 2
+          cat "$OUT/weston.log"
+
+      - name: Start x11anywhere (Wayland backend)
+        run: |
+          unset DISPLAY
+          nohup env RUST_LOG=info ./target/release/x11anywhere -display "$X11A_DISPLAY" \
+            -backend wayland -tcp > "$OUT/server.log" 2>&1 &
+          echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
+          port=$((6000 + X11A_DISPLAY))
+          for i in $(seq 1 30); do
+            ss -tln | grep -q ":$port " && break
+            sleep 0.5
+          done
+          cat "$OUT/server.log"
+          ss -tln | grep -q ":$port " || { echo "server is not listening on $port"; exit 1; }
+          grep -q "Wayland backend initialized" "$OUT/server.log" || { echo "Wayland backend did not initialize"; exit 1; }
+          DISPLAY=localhost:$X11A_DISPLAY xdpyinfo | head -40
+
+      - name: Visual test (GetImage + compositor screenshot)
+        run: |
+          cat > /tmp/weston-shot.sh <<'EOF'
+          #!/bin/sh
+          # Capture Weston's output; print the PNG path
+          set -e
+          dir=$(mktemp -d)
+          cd "$dir"
+          weston-screenshooter >&2
+          f=$(ls -t "$dir"/*.png | head -1)
+          [ -n "$f" ] || { echo "no screenshot written" >&2; exit 1; }
+          echo "$f"
+          EOF
+          chmod +x /tmp/weston-shot.sh
+          X11ANYWHERE_DISPLAY=:$X11A_DISPLAY \
+          X11ANYWHERE_SCREENSHOT=getimage \
+          X11ANYWHERE_COMPOSITOR_SCREENSHOT_CMD=/tmp/weston-shot.sh \
+          VISUAL_TEST_OUTPUT="$OUT" \
+            cargo test --release --no-default-features --features backend-wayland --test visual_test -- --nocapture
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; exit 1; }
+
+      - name: X apps (xeyes, xclock, xcalc, xlogo)
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          pids=""
+          xeyes -geometry 200x150+10+10 > "$OUT/xeyes.log" 2>&1 & pids="$pids $!"
+          xclock -geometry 200x200+250+10 -update 1 > "$OUT/xclock.log" 2>&1 & pids="$pids $!"
+          xcalc > "$OUT/xcalc.log" 2>&1 & pids="$pids $!"
+          xlogo -geometry 150x150+500+10 > "$OUT/xlogo.log" 2>&1 & pids="$pids $!"
+          sleep 8
+          fail=0
+          for p in $pids; do
+            if ! kill -0 "$p" 2>/dev/null; then
+              echo "client $p exited early"; fail=1
+            fi
+          done
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          xwininfo -root -tree > "$OUT/xwininfo.txt" 2>&1 || fail=1
+          cat "$OUT/xwininfo.txt"
+          for name in xeyes xclock xcalc xlogo; do
+            # Every client has a mapped top-level window
+            if ! grep -i "\"$name\"" "$OUT/xwininfo.txt" > /dev/null; then
+              echo "no window for $name"; fail=1
+            fi
+          done
+          for id in $(grep -iE '"(xeyes|xclock|xcalc|xlogo)"' "$OUT/xwininfo.txt" | awk '{print $1}'); do
+            state=$(xwininfo -id "$id" | awk -F': ' '/Map State/ {print $2}')
+            echo "$id: $state"
+            [ "$state" = "IsViewable" ] || { echo "window $id is not viewable"; fail=1; }
+          done
+          /tmp/weston-shot.sh > /tmp/apps_shot_path && cp "$(cat /tmp/apps_shot_path)" "$OUT/apps_compositor.png" || fail=1
+          for name in xeyes xclock xcalc xlogo; do
+            id=$(grep -i "\"$name\"" "$OUT/xwininfo.txt" | head -1 | awk '{print $1}')
+            [ -n "$id" ] && xwd -id "$id" -silent | convert xwd:- "$OUT/$name.png" || true
+          done
+          for p in $pids; do kill "$p" 2>/dev/null || true; done
+          sleep 1
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died after clients exited"; fail=1; }
+          exit $fail
+
+      - name: Logs
+        if: always()
+        run: |
+          echo "=== weston.log ==="; cat "$OUT/weston.log" || true
+          echo "=== server.log (tail) ==="; tail -200 "$OUT/server.log" || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayland-test-output
+          path: wayland_output/
+          if-no-files-found: warn
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "$X11ANYWHERE_PID" ] && kill "$X11ANYWHERE_PID" 2>/dev/null || true
+          [ -n "$WESTON_PID" ] && kill "$WESTON_PID" 2>/dev/null || true

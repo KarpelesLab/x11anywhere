@@ -88,8 +88,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
 
+    // X11ANYWHERE_SCREENSHOT=getimage reads the window back with GetImage
+    // from the server under test (backends without an X screen to capture,
+    // e.g. Wayland); otherwise the screen of DISPLAY is captured
+    let mode = env::var("X11ANYWHERE_SCREENSHOT").unwrap_or_default();
     println!("Capturing screenshot...");
-    let screenshot = screenshot::capture_screen()?;
+    let screenshot = if mode == "getimage" {
+        get_window_image(&mut stream, window_id, WINDOW_WIDTH, WINDOW_HEIGHT)?
+    } else {
+        screenshot::capture_screen()?
+    };
     println!(
         "Screenshot captured: {}x{} ({} bytes)",
         screenshot.width,
@@ -112,6 +120,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     println!("PASS: All rectangles validated successfully");
+
+    // X11ANYWHERE_COMPOSITOR_SCREENSHOT_CMD: a shell command that captures
+    // the native screen (e.g. the Wayland compositor's) while the window is
+    // still mapped and prints the PNG path; the rectangles must be on it too
+    if let Ok(cmd) = env::var("X11ANYWHERE_COMPOSITOR_SCREENSHOT_CMD") {
+        println!("Capturing compositor screenshot: {}", cmd);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&cmd)
+            .output()?;
+        if !out.status.success() {
+            eprintln!(
+                "FAIL: compositor screenshot command failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            std::process::exit(1);
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let native = screenshot::load_png(std::path::Path::new(&path))?;
+        println!(
+            "Compositor screenshot {}: {}x{}",
+            path, native.width, native.height
+        );
+        screenshot::save_png(
+            &native,
+            &PathBuf::from(&output_dir).join("visual_test_compositor.png"),
+        )?;
+        if !validate_rectangles(&native) {
+            eprintln!("FAIL: rectangles not visible on the compositor screenshot");
+            std::process::exit(1);
+        }
+        println!("PASS: rectangles visible on the compositor screenshot");
+    }
 
     // Compare with reference if available
     let reference_path = PathBuf::from(&output_dir).join("visual_test_reference.png");
@@ -819,6 +860,69 @@ fn validate_rectangles(screenshot: &screenshot::Screenshot) -> bool {
     }
 
     all_found
+}
+
+/// Read a window back with GetImage (ZPixmap, all planes); the server's
+/// 24-bit visual uses 32 bits per pixel, LSB first (as requested at setup)
+fn get_window_image(
+    stream: &mut TcpStream,
+    window: u32,
+    width: u16,
+    height: u16,
+) -> Result<screenshot::Screenshot, Box<dyn std::error::Error>> {
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(120)))?;
+    let mut req = Vec::new();
+    req.push(73); // GetImage opcode
+    req.push(2); // ZPixmap
+    req.extend_from_slice(&5u16.to_le_bytes());
+    req.extend_from_slice(&window.to_le_bytes());
+    req.extend_from_slice(&0i16.to_le_bytes());
+    req.extend_from_slice(&0i16.to_le_bytes());
+    req.extend_from_slice(&width.to_le_bytes());
+    req.extend_from_slice(&height.to_le_bytes());
+    req.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+    stream.write_all(&req)?;
+    stream.flush()?;
+    loop {
+        let mut packet = [0u8; 32];
+        stream.read_exact(&mut packet)?;
+        match packet[0] {
+            0 => {
+                return Err(format!(
+                    "GetImage failed: X error {} (seq {})",
+                    packet[1],
+                    u16::from_le_bytes([packet[2], packet[3]])
+                )
+                .into())
+            }
+            1 => {
+                let len = u32::from_le_bytes([packet[4], packet[5], packet[6], packet[7]]);
+                let mut data = vec![0u8; len as usize * 4];
+                stream.read_exact(&mut data)?;
+                let (w, h) = (width as usize, height as usize);
+                if data.len() < w * h * 4 {
+                    return Err(format!(
+                        "GetImage reply too short: {} bytes for {}x{} (depth {})",
+                        data.len(),
+                        w,
+                        h,
+                        packet[1]
+                    )
+                    .into());
+                }
+                let mut rgba = Vec::with_capacity(w * h * 4);
+                for px in data[..w * h * 4].chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                }
+                return Ok(screenshot::Screenshot {
+                    width: width as u32,
+                    height: height as u32,
+                    data: rgba,
+                });
+            }
+            _ => {} // event
+        }
+    }
 }
 
 fn color_matches(actual: u8, expected: u8, tolerance: u8) -> bool {
