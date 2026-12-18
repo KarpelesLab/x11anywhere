@@ -876,11 +876,22 @@ fn convert_clipboard(c: &mut Conn, window: u32, atoms: &ClipAtoms, prop: u32) ->
         .u32(prop)
         .u32(0);
     c.send(CONVERT_SELECTION, 0, body);
-    let ev = c
-        .wait_event(Duration::from_secs(15), |e| {
-            e[0] & 0x7f == SELECTION_NOTIFY && u32_at(e, 8) == window
-        })
-        .ok_or("no SelectionNotify within 15 s")?;
+    // The conversion races with the bridge taking the selection over: it
+    // can still reach us as the owner, answer (with nothing) then
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ev = loop {
+        let ev = c
+            .wait_event(deadline.saturating_duration_since(Instant::now()), |e| {
+                (e[0] & 0x7f == SELECTION_NOTIFY && u32_at(e, 8) == window)
+                    || e[0] & 0x7f == SELECTION_REQUEST
+            })
+            .ok_or("no SelectionNotify within 15 s")?;
+        if ev[0] & 0x7f == SELECTION_REQUEST {
+            answer_selection_request(c, &ev, "", atoms);
+        } else {
+            break ev;
+        }
+    };
     if u32_at(&ev, 20) == 0 {
         return Ok(None);
     }
