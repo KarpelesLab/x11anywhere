@@ -375,6 +375,19 @@ impl Conn {
         id
     }
 
+    /// Set WM_NAME (the native title)
+    fn set_title(&mut self, window: u32, title: &str) {
+        let body = Body::new()
+            .u32(window)
+            .u32(39) // WM_NAME
+            .u32(ATOM_STRING)
+            .u8(8)
+            .bytes(&[0, 0, 0])
+            .u32(title.len() as u32)
+            .bytes(title.as_bytes());
+        self.checked(CHANGE_PROPERTY, 0, body, "ChangeProperty(WM_NAME)");
+    }
+
     /// Map a window and wait for its first Expose (when selected)
     fn map_and_wait(&mut self, window: u32) {
         self.checked(MAP_WINDOW, 0, Body::new().u32(window), "MapWindow");
@@ -665,6 +678,68 @@ fn native_pointer() -> R<(f64, f64)> {
         };
         Ok((get("X=")?, get("Y=")?))
     }
+}
+
+/// Native description of the window under the pointer (diagnostics)
+fn native_window_under_pointer() -> String {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetAncestor, GetClassNameW, GetCursorPos, GetWindowTextW, WindowFromPoint, GA_ROOT,
+        };
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let hwnd = WindowFromPoint(pt);
+            let top = GetAncestor(hwnd, GA_ROOT);
+            let mut title = [0u16; 256];
+            let n = GetWindowTextW(top, title.as_mut_ptr(), 256).max(0) as usize;
+            let mut class = [0u16; 256];
+            let m = GetClassNameW(top, class.as_mut_ptr(), 256).max(0) as usize;
+            format!(
+                "hwnd {:?} (top-level {:?}, class {:?}, title {:?}) at ({}, {})",
+                hwnd,
+                top,
+                String::from_utf16_lossy(&class[..m]),
+                String::from_utf16_lossy(&title[..n]),
+                pt.x,
+                pt.y
+            )
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::from("n/a")
+    }
+}
+
+/// Put the native top-level window titled `title` above every other
+/// window (the Windows runner can show a console over our windows, and a
+/// background process cannot take the foreground). No-op elsewhere.
+fn native_raise(title: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            FindWindowW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        };
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let hwnd = FindWindowW(std::ptr::null(), wide.as_ptr());
+            assert!(hwnd != 0, "no native window titled {:?}", title);
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = title;
 }
 
 /// Click button 1 natively at the current pointer position. Err: native
@@ -1323,6 +1398,16 @@ fn shape() {
         EXPOSURE_MASK | BUTTON_PRESS_MASK,
     );
     c.map_and_wait(b);
+    let (title_a, title_b) = (
+        format!("x11anywhere test A {}", std::process::id()),
+        format!("x11anywhere test B {}", std::process::id()),
+    );
+    c.set_title(a, &title_a);
+    c.set_title(b, &title_b);
+    c.sync();
+    native_raise(&title_a);
+    native_raise(&title_b);
+    std::thread::sleep(Duration::from_millis(300));
     c.warp(b, 80, 50);
     c.sync();
     std::thread::sleep(Duration::from_millis(500));
@@ -1331,6 +1416,7 @@ fn shape() {
         c.wait_event(Duration::from_secs(5), |e| e[0] & 0x7f == BUTTON_PRESS)
             .map(|e| u32_at(&e, 12))
     };
+    println!("under the pointer: {}", native_window_under_pointer());
     match native_click() {
         Err(reason) => {
             println!("SKIP click-through injection: {}", reason);
@@ -1356,6 +1442,7 @@ fn shape() {
             c.sync();
             std::thread::sleep(Duration::from_millis(500));
             c.drain_events();
+            println!("under the pointer: {}", native_window_under_pointer());
             native_click().expect("second native click");
             let got = press_window(&mut c);
             assert_eq!(
