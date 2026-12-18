@@ -16,7 +16,7 @@ This document tracks the implementation status of X11 protocol features across d
 | X11 (Linux/BSD) | ✅ Implemented | High | All drawing ops working, visual tests passing |
 | Windows | ✅ Implemented | High | Full Win32/GDI implementation complete, **compiles & passes CI** |
 | macOS | ✅ Implemented | High | Swift FFI implementation complete for both ARM64 & x86_64, **compiles & passes CI** |
-| Wayland | ✅ Implemented | Medium | xdg-shell + wl_shm, software rasterizer; runtime-tested in CI (`.github/workflows/wayland_test.yml`) on headless Weston (visual test via GetImage and the compositor's screenshot, xeyes/xclock/xcalc/xlogo) and headless sway (virtual pointer/keyboard input with a French keymap, compositor resize, popups, clipboard both ways, close requests). No server-side decorations: on compositors without them (Weston, GNOME) top-levels have no title bar |
+| Wayland | ✅ Implemented | Medium | xdg-shell + wl_shm, software rasterizer; runtime-tested in CI (`.github/workflows/wayland_test.yml`) on headless Weston (visual test via GetImage and the compositor's screenshot, xeyes/xclock/xcalc/xlogo) and headless sway (virtual pointer/keyboard input with a French keymap, compositor resize, popups, clipboard both ways, close requests). Top-levels ask for server-side decorations (xdg-decoration; sway/KDE draw a title bar, runtime-tested on sway); Weston and GNOME offer none, so top-levels have no title bar there. WM_NAME is not passed to `Backend::set_window_title` by the server yet, so title bars show no title |
 
 ---
 
@@ -491,7 +491,7 @@ through XTEST with `xdotool` on `:72`):
 | X11 | 🟡 Basic | 🟡 xcalc works | ✅ Passing | ✅ | All drawing ops working; visual tests validate all shapes |
 | Windows | ❌ | ❌ | ✅ Passing | ⏳ Pending | All drawing ops working correctly |
 | macOS | ❌ | ❌ | ✅ Passing | ⏳ Pending | All drawing ops working correctly |
-| Wayland | 🟡 Rasterizer + backend logic | ✅ Weston + sway (CI) | ✅ Passing (GetImage + compositor screenshot) | ⏳ Pending | `wayland_test.yml`: visual test, X apps, input/keymap, popups, clipboard, close requests on headless compositors |
+| Wayland | 🟡 Rasterizer + backend logic | ✅ Weston + sway (CI) | ✅ Passing (GetImage + compositor screenshot) | ⏳ Pending | `wayland_test.yml`: visual test, X apps, input/keymap, popups, clipboard, close requests, decorations on headless compositors |
 
 ### Visual Test Coverage
 The visual test (`tests/visual_test.rs`) validates the following operations:

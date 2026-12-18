@@ -2,7 +2,7 @@ name: Wayland Backend Test
 
 on:
   push:
-    branches: [ master, main, worktree-agent-a689e6116ec2c81d3 ]
+    branches: [ master, main ]
   pull_request:
     branches: [ master, main ]
   workflow_dispatch:
