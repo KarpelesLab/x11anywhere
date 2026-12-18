@@ -1885,8 +1885,11 @@ func x11FontInFamily(_ family: String, size: CGFloat, bold: Bool, italic: Bool) 
 /// Core Text font for an X11 font request (see src/backend/xlfd.rs):
 /// `family` if installed (empty = none), else a face of the `generic` class
 /// (0 monospace, 1 sans-serif, 2 serif). Scaled so that ascent + descent
-/// equals `pixelSize`, like the cell height of X bitmap fonts.
-func x11CreateFont(family: String, generic: Int32, weight: Int32, italic: Bool, pixelSize: Int32) -> CTFont {
+/// equals `pixelSize`, like the cell height of X bitmap fonts, and, when
+/// `charWidth` > 0 (the cell width of a character cell font), scaled
+/// horizontally (font matrix) so that "0" advances `charWidth` pixels.
+func x11CreateFont(family: String, generic: Int32, weight: Int32, italic: Bool, pixelSize: Int32,
+                   charWidth: Int32 = 0) -> CTFont {
     var candidates: [String] = []
     if !family.isEmpty {
         candidates.append(family)
@@ -1908,15 +1911,41 @@ func x11CreateFont(family: String, generic: Int32, weight: Int32, italic: Bool, 
             break
         }
     }
-    let font = found ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
+    var font = found ?? CTFontCreateWithName("Menlo" as CFString, size, nil)
     let height = CTFontGetAscent(font) + CTFontGetDescent(font)
     if height > 0 {
         let scaled = size * size / height
         if abs(scaled - size) > 0.01 {
-            return CTFontCreateCopyWithAttributes(font, scaled, nil, nil)
+            font = CTFontCreateCopyWithAttributes(font, scaled, nil, nil)
+        }
+    }
+    if charWidth > 0 {
+        let natural = x11FontAdvanceOfZero(font)
+        if natural > 0 {
+            let factor = CGFloat(charWidth) / natural
+            if abs(factor - 1) > 0.001 {
+                var matrix = CGAffineTransform(scaleX: factor, y: 1)
+                font = CTFontCreateCopyWithAttributes(font, CTFontGetSize(font), &matrix, nil)
+            }
         }
     }
     return font
+}
+
+/// Advance of "0" in `font` (0 if it has none)
+func x11FontAdvanceOfZero(_ font: CTFont) -> CGFloat {
+    var chars: [UniChar] = [0x30] // "0"
+    var glyphs: [CGGlyph] = [0]
+    if CTFontGetGlyphsForCharacters(font, &chars, &glyphs, 1) {
+        return CTFontGetAdvancesForGlyphs(font, .horizontal, &glyphs, nil, 1)
+    }
+    return 0
+}
+
+/// Cache key of a font: PostScript name, size and horizontal scale (fonts
+/// of character cell requests are scaled by their matrix)
+func x11FontKey(_ font: CTFont) -> String {
+    return "\(CTFontCopyPostScriptName(font) as String)@\(CTFontGetSize(font))x\(CTFontGetMatrix(font).a)"
 }
 
 /// Integer ascent and descent of a font, as reported to X clients and used
@@ -1929,10 +1958,8 @@ func x11FontAscentDescent(_ font: CTFont) -> (Int32, Int32) {
 
 /// Advance of "0" in pixels (the per-character width reported to X clients)
 func x11FontCharWidth(_ font: CTFont) -> Int32 {
-    var chars: [UniChar] = [0x30] // "0"
-    var glyphs: [CGGlyph] = [0]
-    if CTFontGetGlyphsForCharacters(font, &chars, &glyphs, 1) {
-        let advance = CTFontGetAdvancesForGlyphs(font, .horizontal, &glyphs, nil, 1)
+    let advance = x11FontAdvanceOfZero(font)
+    if advance > 0 {
         return Int32(max(advance.rounded(), 1))
     }
     return Int32(max((CTFontGetSize(font) * 0.6).rounded(), 1))
@@ -1965,7 +1992,7 @@ final class X11FontCascade {
 
     func fonts(for font: CTFont) -> [CTFont] {
         let size = CTFontGetSize(font)
-        let key = "\(CTFontCopyPostScriptName(font) as String)@\(size)"
+        let key = x11FontKey(font)
         lock.lock()
         defer { lock.unlock() }
         if let cached = cache[key] {
@@ -2025,7 +2052,7 @@ final class X11FallbackCache {
 
     /// The cache entry of base font `font` (call with `lock` held)
     func entry(for font: CTFont) -> Entry {
-        let key = "\(CTFontCopyPostScriptName(font) as String)@\(CTFontGetSize(font))"
+        let key = x11FontKey(font)
         if let entry = entries[key] {
             return entry
         }
@@ -2226,7 +2253,9 @@ extension MacOSBackendImpl {
         if let font = defaultFont {
             return font
         }
-        let font = x11CreateFont(family: "", generic: 0, weight: 400, italic: false, pixelSize: 13)
+        // `fixed`: 6x13 cells
+        let font = x11CreateFont(family: "", generic: 0, weight: 400, italic: false, pixelSize: 13,
+                                 charWidth: 6)
         defaultFont = font
         return font
     }
@@ -2235,10 +2264,12 @@ extension MacOSBackendImpl {
 @_cdecl("macos_backend_open_font")
 public func macos_backend_open_font(_ handle: BackendHandle, fontId: UInt32,
                                     family: UnsafePointer<CChar>, generic: Int32,
-                                    weight: Int32, italic: Int32, pixelSize: Int32) -> Int32 {
+                                    weight: Int32, italic: Int32, pixelSize: Int32,
+                                    charWidth: Int32) -> Int32 {
     let backend = Unmanaged<MacOSBackendImpl>.fromOpaque(handle).takeUnretainedValue()
     backend.fonts[fontId] = x11CreateFont(family: String(cString: family), generic: generic,
-                                          weight: weight, italic: italic != 0, pixelSize: pixelSize)
+                                          weight: weight, italic: italic != 0, pixelSize: pixelSize,
+                                          charWidth: charWidth)
     return BackendResult.success.rawValue
 }
 
@@ -2260,10 +2291,12 @@ public func macos_backend_close_font(_ handle: BackendHandle, fontId: UInt32) ->
 public func macos_backend_font_char_metrics(_ handle: BackendHandle,
                                             family: UnsafePointer<CChar>, generic: Int32,
                                             weight: Int32, italic: Int32, pixelSize: Int32,
+                                            charWidth: Int32,
                                             first: UInt32, count: Int32,
                                             out: UnsafeMutablePointer<Int32>) -> Int32 {
     let font = x11CreateFont(family: String(cString: family), generic: generic,
-                             weight: weight, italic: italic != 0, pixelSize: pixelSize)
+                             weight: weight, italic: italic != 0, pixelSize: pixelSize,
+                             charWidth: charWidth)
     let n = Int(max(count, 0))
     if n == 0 {
         return BackendResult.success.rawValue
@@ -2313,15 +2346,17 @@ public func macos_backend_font_char_metrics(_ handle: BackendHandle,
 public func macos_backend_font_metrics(_ handle: BackendHandle,
                                        family: UnsafePointer<CChar>, generic: Int32,
                                        weight: Int32, italic: Int32, pixelSize: Int32,
+                                       charWidth: Int32,
                                        ascent: UnsafeMutablePointer<Int32>,
                                        descent: UnsafeMutablePointer<Int32>,
-                                       charWidth: UnsafeMutablePointer<Int32>) -> Int32 {
+                                       advance: UnsafeMutablePointer<Int32>) -> Int32 {
     let font = x11CreateFont(family: String(cString: family), generic: generic,
-                             weight: weight, italic: italic != 0, pixelSize: pixelSize)
+                             weight: weight, italic: italic != 0, pixelSize: pixelSize,
+                             charWidth: charWidth)
     let (a, d) = x11FontAscentDescent(font)
     ascent.pointee = a
     descent.pointee = d
-    charWidth.pointee = x11FontCharWidth(font)
+    advance.pointee = x11FontCharWidth(font)
     return BackendResult.success.rawValue
 }
 

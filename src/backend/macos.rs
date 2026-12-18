@@ -207,7 +207,9 @@ extern "C" {
 
     // Core Text font for X11 font `font_id`: `family` (UTF-8, "" = none)
     // if installed, else a face of `generic` (0 mono, 1 sans, 2 serif);
-    // `weight` CSS 100-900, `italic` 0/1, `pixel_size` = ascent + descent.
+    // `weight` CSS 100-900, `italic` 0/1, `pixel_size` = ascent + descent,
+    // `char_width` > 0: scaled horizontally so "0" advances that many
+    // pixels (the cells of character cell fonts), 0 = natural width.
     fn macos_backend_open_font(
         handle: BackendHandle,
         font_id: u32,
@@ -216,6 +218,7 @@ extern "C" {
         weight: i32,
         italic: i32,
         pixel_size: i32,
+        char_width: i32,
     ) -> i32;
     fn macos_backend_close_font(handle: BackendHandle, font_id: u32) -> i32;
     // Per-character metrics (5 ints each: lsb, rsb, advance, ascent,
@@ -230,6 +233,7 @@ extern "C" {
         weight: i32,
         italic: i32,
         pixel_size: i32,
+        char_width: i32,
         first: u32,
         count: i32,
         out: *mut i32,
@@ -242,9 +246,10 @@ extern "C" {
         weight: i32,
         italic: i32,
         pixel_size: i32,
+        char_width: i32,
         ascent: *mut i32,
         descent: *mut i32,
-        char_width: *mut i32,
+        advance: *mut i32,
     ) -> i32;
 
     fn macos_backend_poll_event(
@@ -2449,6 +2454,7 @@ impl Backend for MacOSBackend {
                 req.weight as i32,
                 req.italic as i32,
                 req.pixel_size as i32,
+                req.char_width.map_or(0, i32::from),
             )
         };
         if result != 0 {
@@ -2486,6 +2492,7 @@ impl Backend for MacOSBackend {
                 req.weight as i32,
                 req.italic as i32,
                 req.pixel_size as i32,
+                req.char_width.map_or(0, i32::from),
                 &mut ascent,
                 &mut descent,
                 &mut char_width,
@@ -2634,6 +2641,7 @@ impl MacOSBackend {
                 req.weight as i32,
                 req.italic as i32,
                 req.pixel_size as i32,
+                req.char_width.map_or(0, i32::from),
                 0,
                 count as i32,
                 raw.as_mut_ptr(),
