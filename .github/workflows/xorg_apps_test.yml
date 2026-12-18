@@ -277,7 +277,12 @@ jobs:
           RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           mkdir -p "$OUT_DIR" /tmp/x11anywhere_logs
-          ./target/release/x11anywhere -display 50 -tcp -security permissive > /tmp/x11anywhere_logs/server.log 2>&1 &
+          # Through a subshell that logs how the server ended (a crash
+          # leaves no panic message); SERVER_PID lives as long as it does
+          (
+            ./target/release/x11anywhere -display 50 -tcp -security permissive
+            echo "x11anywhere exited with status $?"
+          ) > /tmp/x11anywhere_logs/server.log 2>&1 &
           echo "SERVER_PID=$!" >> "$GITHUB_ENV"
           for i in $(seq 1 30); do
             nc -z localhost 6050 2>/dev/null && break
@@ -331,20 +336,25 @@ jobs:
           OUT_DIR: xorg_apps_output/macos-debug
           SETTLE: '3'
         run: |
-          kill $SERVER_PID 2>/dev/null || true
+          pkill -x x11anywhere || true
           sleep 1
-          ./target/release/x11anywhere -display 50 -tcp -security permissive > /tmp/x11anywhere_logs/server-debug.log 2>&1 &
-          SERVER_PID=$!
+          (
+            ./target/release/x11anywhere -display 50 -tcp -security permissive
+            echo "x11anywhere exited with status $?"
+          ) > /tmp/x11anywhere_logs/server-debug.log 2>&1 &
+          export SERVER_PID=$!
           sleep 3
           export PATH=/opt/X11/bin:$PATH
           .github/scripts/x11_app_check.sh suite .github/scripts/apps-macos.txt || true
-          kill $SERVER_PID 2>/dev/null || true
+          pkill -x x11anywhere || true
 
       - name: Cleanup
         if: always()
         run: |
-          kill $SERVER_PID 2>/dev/null || true
+          pkill -x x11anywhere || true
           cp /tmp/x11anywhere_logs/*.log xorg_apps_output/ 2>/dev/null || true
+          # macOS crash reports of the server, if it crashed
+          cp ~/Library/Logs/DiagnosticReports/x11anywhere* xorg_apps_output/ 2>/dev/null || true
 
       - name: Upload screenshots
         uses: actions/upload-artifact@v4
@@ -423,9 +433,15 @@ jobs:
             if (netstat -an | Select-String ":6050 " | Select-String "LISTENING") { break }
             Start-Sleep -Seconds 1
           }
-          if (-not (netstat -an | Select-String ":6050 " | Select-String "LISTENING")) {
-            Get-Content C:\temp\x11anywhere_logs\server.log -ErrorAction SilentlyContinue
-            Write-Host "::error::x11anywhere is not listening on port 6050"
+          Start-Sleep -Seconds 5
+          $listening = netstat -an | Select-String ":6050 " | Select-String "LISTENING"
+          if ($process.HasExited -or -not $listening) {
+            Get-Content C:\temp\x11anywhere_logs\server.log, C:\temp\x11anywhere_logs\stdout.log -ErrorAction SilentlyContinue
+            if ($process.HasExited) {
+              Write-Host ("::error::x11anywhere exited with code 0x{0:X8}" -f $process.ExitCode)
+            } else {
+              Write-Host "::error::x11anywhere is not listening on port 6050"
+            }
             exit 1
           }
 

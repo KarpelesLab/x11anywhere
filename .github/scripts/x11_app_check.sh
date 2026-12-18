@@ -12,7 +12,8 @@
 #       Assert the app is still running, printed no "X Error", the server
 #       is alive and answering, and a top-level window whose WM_CLASS
 #       instance is INSTANCE is viewable, has sane geometry (exactly WxH
-#       when given) and has non-blank content (xwd + xwd_colors.py).
+#       when given; cellsCOLSxROWS for a terminal of character cells) and
+#       has non-blank content (xwd + xwd_colors.py).
 #   x11_app_check.sh stop TAG
 #       Kill the app, then assert the server survived its disconnect.
 #   x11_app_check.sh run TAG INSTANCE WxH|- COMMAND [ARGS...]
@@ -173,15 +174,36 @@ cmd_check() {
         return
         ;;
     esac
-    if [ "$w" -lt 20 ] || [ "$h" -lt 20 ] || [ "$w" -gt "$sw" ] || [ "$h" -gt "$sh" ]; then
-        fail "$tag window size ${w}x${h} is not sane for a ${sw}x${sh} screen"
+    # Windows may legitimately be larger than a small CI screen; a size
+    # outside 20..4096 means broken geometry (e.g. bad font metrics)
+    if [ "$w" -lt 20 ] || [ "$h" -lt 20 ] || [ "$w" -gt 4096 ] || [ "$h" -gt 4096 ]; then
+        fail "$tag window size ${w}x${h} is not sane"
     fi
-    if [ "$x" -lt 0 ] || [ "$y" -lt 0 ] || [ $((x + w)) -gt "$sw" ] || [ $((y + h)) -gt "$sh" ]; then
-        fail "$tag window ${w}x${h}+${x}+${y} is not inside the ${sw}x${sh} screen"
+    if [ "$x" -lt 0 ] || [ "$y" -lt 0 ] || [ "$x" -ge "$sw" ] || [ "$y" -ge "$sh" ]; then
+        fail "$tag window origin +${x}+${y} is not on the ${sw}x${sh} screen"
     fi
-    if [ "$want_size" != "-" ] && [ "${w}x${h}" != "$want_size" ]; then
-        fail "$tag window is ${w}x${h}, requested ${want_size}"
-    fi
+    case "$want_size" in
+    -) ;;
+    cells*)
+        # cellsCOLSxROWS: a terminal of COLSxROWS character cells and
+        # 2-pixel inner borders, whose cells are narrower than tall
+        local cols rows cw ch
+        cols=${want_size#cells}
+        rows=${cols#*x}
+        cols=${cols%x*}
+        cw=$(((w - 4) / cols))
+        ch=$(((h - 4) / rows))
+        if [ $((cw * cols + 4)) != "$w" ] || [ $((ch * rows + 4)) != "$h" ] ||
+            [ "$cw" -lt 3 ] || [ "$cw" -gt "$ch" ]; then
+            fail "$tag window ${w}x${h} is not ${cols}x${rows} character cells (cell ${cw}x${ch})"
+        fi
+        ;;
+    *)
+        if [ "${w}x${h}" != "$want_size" ]; then
+            fail "$tag window is ${w}x${h}, requested ${want_size}"
+        fi
+        ;;
+    esac
 
     local props
     props=$(run_limited 15 xprop -id "$win" WM_CLASS WM_NAME 2>&1)
