@@ -174,9 +174,9 @@ jobs:
           [ -n "$X11ANYWHERE_PID" ] && kill "$X11ANYWHERE_PID" 2>/dev/null || true
           [ -n "$WESTON_PID" ] && kill "$WESTON_PID" 2>/dev/null || true
 
-  # Input (virtual pointer/keyboard) and compositor-driven resizes on a
-  # wlroots compositor: headless sway tiles the window and lets wlrctl /
-  # wtype inject input through its virtual-pointer/keyboard protocols
+  # Input and compositor-driven resizes on a wlroots compositor: headless
+  # sway tiles the window; .github/scripts/wl_vinput.py keeps a virtual
+  # pointer and a virtual keyboard with a French (AZERTY) keymap in the seat
   wayland-sway-input:
     name: Wayland backend input on headless sway
     runs-on: ubuntu-latest
@@ -185,13 +185,14 @@ jobs:
       XDG_RUNTIME_DIR: /tmp/xdg-runtime
       X11A_DISPLAY: "43"
       OUT: ${{ github.workspace }}/wayland_output
+      VINPUT: /tmp/vinput.fifo
     steps:
       - uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway grim wlrctl wtype x11-apps x11-utils imagemagick
+          sudo apt-get install -y sway grim libxkbcommon-tools x11-apps x11-utils imagemagick
           sway --version
 
       - name: Setup Rust
@@ -204,7 +205,7 @@ jobs:
       - name: Build x11anywhere (Wayland backend only)
         run: cargo build --release --no-default-features --features backend-wayland
 
-      - name: Start sway (headless)
+      - name: Start sway (headless) and the virtual input devices
         run: |
           mkdir -p "$OUT" "$XDG_RUNTIME_DIR"
           chmod 0700 "$XDG_RUNTIME_DIR"
@@ -216,14 +217,26 @@ jobs:
           WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
             nohup sway -c /tmp/sway.cfg -d > "$OUT/sway.log" 2>&1 &
           echo "SWAY_PID=$!" >> "$GITHUB_ENV"
+          sock=""
           for i in $(seq 1 30); do
-            sock=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' | head -1)
+            sock=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' | head -1 || true)
             [ -n "$sock" ] && break
             sleep 0.5
           done
           [ -n "$sock" ] || { echo "sway did not create a socket"; tail -50 "$OUT/sway.log"; exit 1; }
           echo "WAYLAND_DISPLAY=$sock" >> "$GITHUB_ENV"
+          export WAYLAND_DISPLAY=$sock
           sleep 1
+          xkbcli compile-keymap --layout fr > "$OUT/fr.xkb"
+          mkfifo "$VINPUT"
+          nohup python3 .github/scripts/wl_vinput.py "$VINPUT" "$OUT/fr.xkb" > "$OUT/vinput.log" 2>&1 &
+          echo "VINPUT_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 20); do
+            grep -q ready "$OUT/vinput.log" && break
+            sleep 0.5
+          done
+          cat "$OUT/vinput.log"
+          grep -q ready "$OUT/vinput.log"
 
       - name: Start x11anywhere (Wayland backend)
         run: |
@@ -236,13 +249,14 @@ jobs:
             ss -tln | grep -q ":$port " && grep -q "Wayland backend initialized" "$OUT/server.log" && break
             sleep 0.5
           done
-          ss -tln | grep -q ":$port " || { cat "$OUT/server.log"; echo "server is not listening"; exit 1; }
-          cat "$OUT/server.log"
-          grep -q "Wayland backend initialized" "$OUT/server.log" || { echo "Wayland backend did not initialize"; exit 1; }
+          grep "Wayland backend initialized" "$OUT/server.log" || { cat "$OUT/server.log"; echo "Wayland backend did not initialize"; exit 1; }
+          # The seat's pointer and keyboard exist before the server starts
+          grep -q "pointer: true, keyboard: true" "$OUT/server.log" || { echo "seat devices missing"; exit 1; }
 
-      - name: Input and resize through xev
+      - name: Input, keymap and resize through xev
         run: |
           export DISPLAY=localhost:$X11A_DISPLAY
+          vin() { echo "$*" > "$VINPUT"; sleep 0.3; }
           xev -geometry 300x200+0+0 > "$OUT/xev.log" 2>&1 &
           XEV_PID=$!
           sleep 3
@@ -253,24 +267,32 @@ jobs:
           [ -n "$id" ] || { echo "no xev window"; fail=1; }
           width=$(xwininfo -id "$id" | awk -F': *' '/Width/ {print $2}')
           echo "xev window width after tiling: $width"
-          [ "$width" -gt 300 ] || { echo "compositor size was not applied"; fail=1; }
+          [ "${width:-0}" -gt 300 ] || { echo "compositor size was not applied"; fail=1; }
           grep -q ConfigureNotify "$OUT/xev.log" || { echo "no ConfigureNotify"; fail=1; }
-          # Pointer: virtual pointer motion and a click
-          wlrctl pointer move 200 150
-          sleep 0.5
-          wlrctl pointer move 20 20
-          sleep 0.5
-          wlrctl pointer click left
-          sleep 0.5
-          # Keyboard: virtual keyboard typing
-          wtype hello
+          # Pointer
+          vin abs 400 300
+          vin abs 420 330
+          vin button 272 1
+          vin button 272 0
+          # Keyboard, French layout: evdev Q / A / W keys are a / q / z
+          vin key 16 1; vin key 16 0
+          vin key 30 1; vin key 30 0
+          vin key 17 1; vin key 17 0
+          # Shift (xkb modifier 0) + Q key = A
+          vin key 42 1; vin mods 1 0 0 0
+          vin key 16 1; vin key 16 0
+          vin key 42 0; vin mods 0 0 0 0
           sleep 1
+          cat "$OUT/vinput.log"
           grep -q MotionNotify "$OUT/xev.log" || { echo "no MotionNotify"; fail=1; }
-          grep -q ButtonPress "$OUT/xev.log" || { echo "no ButtonPress"; fail=1; }
-          grep -q ButtonRelease "$OUT/xev.log" || { echo "no ButtonRelease"; fail=1; }
-          grep -q KeyPress "$OUT/xev.log" || { echo "no KeyPress"; fail=1; }
-          grep -q FocusIn "$OUT/xev.log" || { echo "no FocusIn"; fail=1; }
-          grep -A2 KeyPress "$OUT/xev.log" | head -20
+          grep -A2 "^ButtonPress" "$OUT/xev.log" | grep -q "button 1," || { echo "no ButtonPress of button 1"; fail=1; }
+          grep -q "^ButtonRelease" "$OUT/xev.log" || { echo "no ButtonRelease"; fail=1; }
+          grep -q "^FocusIn" "$OUT/xev.log" || { echo "no FocusIn"; fail=1; }
+          grep -A2 "^KeyPress" "$OUT/xev.log" | grep "keysym" | tee "$OUT/keys.txt"
+          for k in "keycode 24 (keysym 0x61, a)" "keycode 38 (keysym 0x71, q)" "keycode 25 (keysym 0x7a, z)" "keycode 24 (keysym 0x41, A)"; do
+            grep -qF "$k" "$OUT/keys.txt" || { echo "missing KeyPress: $k"; fail=1; }
+          done
+          grep -A2 "^ButtonPress" "$OUT/xev.log" | head -3
           grim "$OUT/sway.png" || fail=1
           kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
           kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
@@ -296,4 +318,5 @@ jobs:
         if: always()
         run: |
           [ -n "$X11ANYWHERE_PID" ] && kill "$X11ANYWHERE_PID" 2>/dev/null || true
+          [ -n "$VINPUT_PID" ] && kill "$VINPUT_PID" 2>/dev/null || true
           [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null || true

@@ -49,6 +49,8 @@ use wayland_protocols::xdg::shell::client::{
 
 #[path = "wayland_clipboard.rs"]
 mod clipboard;
+#[path = "wayland_keymap.rs"]
+mod keymap;
 
 /// Visual ID reported for the (single) TrueColor visual.
 const VISUAL_ID: u32 = 0x21;
@@ -295,6 +297,10 @@ pub struct WlState {
     repeat_delay: i32,
     repeat: Option<KeyRepeat>,
     last_time: u32,
+    /// X layout built from the compositor's keymap (wl_keyboard.keymap)
+    layout: Option<KeyboardLayout>,
+    /// Layout handed to the server (`keyboard_layout`, read once at startup)
+    layout_reported: Option<KeyboardLayout>,
 
     // Cursors
     cursors: HashMap<usize, CursorImage>,
@@ -355,6 +361,8 @@ impl WlState {
             repeat_delay: 600,
             repeat: None,
             last_time: 0,
+            layout: None,
+            layout_reported: None,
             cursors: HashMap::new(),
             freed_cursors: HashSet::new(),
             next_cursor: 1,
@@ -2237,6 +2245,45 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
                 // Mod1..Mod5).
                 state.mods = ((mods_depressed | mods_latched | mods_locked) & 0xff) as u16;
             }
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => {
+                let file = File::from(fd);
+                let mut buf = vec![0u8; size as usize];
+                let mut read = 0;
+                // pread: the descriptor may share its offset with other clients
+                while read < buf.len() {
+                    match file.read_at(&mut buf[read..], read as u64) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(e) => {
+                            log::warn!("Wayland: cannot read the keymap: {}", e);
+                            return;
+                        }
+                    }
+                }
+                buf.truncate(read);
+                let text = String::from_utf8_lossy(&buf);
+                let text = text.trim_end_matches('\0');
+                match keymap::layout_from_xkb(text) {
+                    Some(layout) => {
+                        if state
+                            .layout_reported
+                            .as_ref()
+                            .is_some_and(|reported| *reported != layout)
+                        {
+                            log::warn!(
+                                "Wayland: the compositor keymap changed after startup; \
+                                 X clients keep the startup keyboard mapping"
+                            );
+                        }
+                        state.layout = Some(layout);
+                    }
+                    None => log::warn!("Wayland: unsupported keymap ({} bytes)", read),
+                }
+            }
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat_rate = rate;
                 state.repeat_delay = delay;
@@ -2377,6 +2424,13 @@ impl Backend for WaylandBackend {
             self.state.keyboard.is_some()
         );
         Ok(())
+    }
+
+    /// The compositor's keymap (group 1, two levels), when it sent one
+    /// during `init`; else the default evdev US layout
+    fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {
+        self.state.layout_reported = Some(self.state.layout.clone().unwrap_or_default());
+        self.state.layout.clone()
     }
 
     fn get_screen_info(&self) -> BackendResult<ScreenInfo> {

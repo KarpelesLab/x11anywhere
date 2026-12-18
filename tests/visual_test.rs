@@ -911,7 +911,7 @@ fn get_window_image(
                     .into());
                 }
                 let mut rgba = Vec::with_capacity(w * h * 4);
-                for px in data[..w * h * 4].chunks_exact(4) {
+                for px in data[..w * h * 4].as_chunks::<4>().0 {
                     rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
                 }
                 return Ok(screenshot::Screenshot {
