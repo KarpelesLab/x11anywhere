@@ -73,7 +73,7 @@ jobs:
           echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
           port=$((6000 + X11A_DISPLAY))
           for i in $(seq 1 30); do
-            ss -tln | grep -q ":$port " && break
+            ss -tln | grep -q ":$port " && grep -q "Wayland backend initialized" "$OUT/server.log" && break
             sleep 0.5
           done
           cat "$OUT/server.log"
@@ -233,11 +233,12 @@ jobs:
           echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
           port=$((6000 + X11A_DISPLAY))
           for i in $(seq 1 30); do
-            ss -tln | grep -q ":$port " && break
+            ss -tln | grep -q ":$port " && grep -q "Wayland backend initialized" "$OUT/server.log" && break
             sleep 0.5
           done
           ss -tln | grep -q ":$port " || { cat "$OUT/server.log"; echo "server is not listening"; exit 1; }
-          grep "Wayland backend initialized" "$OUT/server.log"
+          cat "$OUT/server.log"
+          grep -q "Wayland backend initialized" "$OUT/server.log" || { echo "Wayland backend did not initialize"; exit 1; }
 
       - name: Input and resize through xev
         run: |
