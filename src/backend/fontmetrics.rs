@@ -406,6 +406,31 @@ pub fn native_unicode_font(
     )
 }
 
+/// Makes a native font whose printable ASCII is monospaced a character
+/// cell font, as X monospaced fonts are: characters wider than the ASCII
+/// cell (from fallback fonts: CJK, multi-em dashes, ...) become
+/// nonexistent. X terminals size their cells from the font's max_bounds
+/// width, so a single wide fallback glyph would otherwise make e.g. an
+/// 80-column xterm several times too wide. Such characters are measured
+/// with the default character by clients; the backends still draw them.
+/// `infos` are the characters from U+0000 (at least through U+007E).
+/// Returns whether the font is monospaced.
+pub fn monospace_cells(infos: &mut [CharInfo]) -> bool {
+    let Some(ascii) = infos.get(0x20..0x7f) else {
+        return false;
+    };
+    let cell = ascii[0].character_width;
+    if cell <= 0 || ascii.iter().any(|c| c.character_width != cell) {
+        return false;
+    }
+    for c in infos.iter_mut() {
+        if c.character_width > cell {
+            *c = CharInfo::default();
+        }
+    }
+    true
+}
+
 /// Metrics of native fonts measured by a backend, by what they were
 /// measured for (`K`, e.g. the font request X11 names map to: many names
 /// map to the same native font) and the last row measured. Measuring a
@@ -549,6 +574,23 @@ fn capitalized(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monospace_cells_drops_glyphs_wider_than_the_cell() {
+        let mut infos = vec![CharInfo::new(0, 6, 6, 10, 3); 0x200];
+        infos[0x100] = CharInfo::new(0, 30, 30, 10, 3); // wide fallback glyph
+        infos[0x101] = CharInfo::new(-6, 0, 0, 10, 3); // combining mark
+        assert!(monospace_cells(&mut infos));
+        assert!(!infos[0x100].exists());
+        assert!(infos[0x101].exists());
+        assert!(infos[0x41].exists());
+
+        let mut proportional = vec![CharInfo::new(0, 6, 6, 10, 3); 0x100];
+        proportional[0x69] = CharInfo::new(0, 3, 3, 10, 3);
+        proportional[0xff] = CharInfo::new(0, 30, 30, 10, 3);
+        assert!(!monospace_cells(&mut proportional));
+        assert!(proportional[0xff].exists());
+    }
 
     fn proportional() -> FontMetrics {
         // Characters 0x20..=0x22: ' ' (no ink), '!' (narrow), '"' (wide)

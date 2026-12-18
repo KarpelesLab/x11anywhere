@@ -1909,7 +1909,9 @@ impl WindowsBackend {
                 return Ok(None);
             }
             let (ascent, descent) = (tm.tmAscent as i16, tm.tmDescent as i16);
-            let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0;
+            // (TMPF_FIXED_PITCH set means variable pitch)
+            let monospace = tm.tmPitchAndFamily & TMPF_FIXED_PITCH == 0
+                && crate::backend::fontmetrics::monospace_cells(&mut infos);
             let props = crate::backend::fontmetrics::FontDescription {
                 foundry: "microsoft",
                 family: &face,

@@ -2643,7 +2643,7 @@ impl MacOSBackend {
             return Ok(None);
         }
         let clamp = |v: i32| v.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-        let infos: Vec<CharInfo> = raw
+        let mut infos: Vec<CharInfo> = raw
             .chunks(5)
             .map(|c| {
                 CharInfo::new(
@@ -2655,10 +2655,8 @@ impl MacOSBackend {
                 )
             })
             .collect();
+        let monospace = crate::backend::fontmetrics::monospace_cells(&mut infos);
         let ascii = &infos[0x20..0x7f];
-        let monospace = ascii
-            .iter()
-            .all(|c| c.character_width == infos[0x20].character_width);
         let average_width = (ascii
             .iter()
             .map(|c| c.character_width.max(0) as u32)
