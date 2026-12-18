@@ -50,8 +50,17 @@ jobs:
         run: |
           mkdir -p "$OUT" "$XDG_RUNTIME_DIR"
           chmod 0700 "$XDG_RUNTIME_DIR"
+          # No fade/zoom animations: a screenshot taken during the startup
+          # fade or a window's fade-in shows dimmed colours
+          cat > /tmp/weston.ini <<'EOF'
+          [shell]
+          startup-animation=none
+          animation=none
+          close-animation=none
+          focus-animation=none
+          EOF
           # --debug exposes the screenshooter (weston_capture) to clients
-          nohup weston --backend=headless --renderer=pixman --socket="$WAYLAND_DISPLAY" \
+          nohup weston --config=/tmp/weston.ini --backend=headless --renderer=pixman --socket="$WAYLAND_DISPLAY" \
             --width=1280 --height=1024 --idle-time=0 --debug \
             > "$OUT/weston.log" 2>&1 &
           echo "WESTON_PID=$!" >> "$GITHUB_ENV"
@@ -404,7 +413,6 @@ jobs:
 
           # Auto-repeat: hold A (keycode 38) for 1.5 s; sway's repeat_info
           # is 25/s after 600 ms
-          echo "--- repeat ---" >> "$OUT/xev_keys.log"
           vin key 30 1
           sleep 1.5
           vin key 30 0
@@ -423,7 +431,7 @@ jobs:
           assert 0 <= euro < mapping < z, ("event order", euro, mapping, z)
           # X autorepeat: KeyPress, then (KeyRelease, KeyPress) pairs with
           # equal timestamps, then the final KeyRelease
-          rep = text[text.index("--- repeat ---"):]
+          rep = text[text.index("(keysym 0x40, at)"):]
           events = re.findall(r"^(KeyPress|KeyRelease) event.*?time (\d+),.*?keycode (\d+) ", rep, re.M | re.S)
           seq = [(kind, int(t)) for kind, t, kc in events if kc == "38"]
           kinds = [k for k, _ in seq]
