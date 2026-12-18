@@ -321,7 +321,12 @@ jobs:
           got=$(timeout 10 xclip -o -selection clipboard || true)
           echo "X read: '$got'"
           [ "$got" = "from-wayland" ] || { echo "Wayland -> X clipboard failed"; fail=1; }
-          # X -> Wayland
+          # X -> Wayland. Wayland only lets a client set the selection with
+          # the serial of an input event newer than the current selection
+          # (as when the user presses Ctrl+C): click into our window first
+          vin() { echo "$*" > "$VINPUT"; sleep 0.3; }
+          vin button 272 1
+          vin button 272 0
           printf from-x | xclip -i -selection clipboard
           sleep 1
           got=$(timeout 10 wl-paste -n || true)
