@@ -43,6 +43,11 @@ pub struct FontRequest {
     pub italic: bool,
     /// Em size in pixels
     pub pixel_size: u16,
+    /// Character cell width in pixels for character cell / monospace
+    /// fonts naming one (XLFD average width / 10, the `W` of `WxH`
+    /// aliases): the native face is scaled horizontally so every cell is
+    /// this wide. `None`: the face's natural width.
+    pub char_width: Option<u16>,
 }
 
 impl FontRequest {
@@ -54,6 +59,9 @@ impl FontRequest {
 
 /// Pixel size used when a name does not specify one (that of `fixed`, 6x13)
 pub const DEFAULT_PIXEL_SIZE: u16 = 13;
+
+/// Cell width of `fixed` (6x13)
+pub const FIXED_CHAR_WIDTH: u16 = 6;
 
 /// Largest pixel size honoured (guards against absurd requests)
 const MAX_PIXEL_SIZE: u16 = 512;
@@ -70,6 +78,17 @@ impl Default for FontRequest {
             weight: 400,
             italic: false,
             pixel_size: DEFAULT_PIXEL_SIZE,
+            char_width: None,
+        }
+    }
+}
+
+impl FontRequest {
+    /// The `fixed` font: 6x13 character cells
+    pub fn fixed() -> Self {
+        FontRequest {
+            char_width: Some(FIXED_CHAR_WIDTH),
+            ..FontRequest::default()
         }
     }
 }
@@ -174,12 +193,18 @@ fn clamp_size(px: u32) -> u16 {
     px.clamp(1, MAX_PIXEL_SIZE as u32) as u16
 }
 
+/// Cell width in pixels for an XLFD average width in decipixels
+fn cell_width(average_width: u32) -> u16 {
+    clamp_size((average_width + 5) / 10)
+}
+
 /// Parse `WxH[suffix]` aliases such as `6x13`, `9x15bold`, `7x13B`, `6x13O`
 fn parse_cell_alias(name: &str) -> Option<FontRequest> {
     let (w, rest) = name.split_once('x')?;
     if w.is_empty() || !w.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let width: u32 = w.parse().ok()?;
     let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits == 0 {
         return None;
@@ -199,6 +224,7 @@ fn parse_cell_alias(name: &str) -> Option<FontRequest> {
         weight,
         italic,
         pixel_size: clamp_size(height),
+        char_width: Some(clamp_size(width)),
     })
 }
 
@@ -208,7 +234,8 @@ pub fn parse_font_name(name: &str) -> FontRequest {
     let lower = name.trim().to_ascii_lowercase();
 
     match lower.as_str() {
-        "" | "fixed" | "*" => return FontRequest::default(),
+        "" | "*" => return FontRequest::default(),
+        "fixed" => return FontRequest::fixed(),
         "variable" => {
             return FontRequest {
                 generic: GenericFamily::SansSerif,
@@ -273,6 +300,12 @@ pub fn parse_font_name(name: &str) -> FontRequest {
         None if foundry == Some("misc") => (None, GenericFamily::Monospace),
         None => (None, guess_generic("", spacing)),
     };
+    // The spacing field picks the class of face whatever the family says
+    let generic = match spacing {
+        Some("m" | "c") => GenericFamily::Monospace,
+        Some("p") if generic == GenericFamily::Monospace => GenericFamily::SansSerif,
+        _ => generic,
+    };
 
     let weight = field(2).and_then(weight_value).unwrap_or(400);
     let italic = field(3).is_some_and(is_slanted);
@@ -287,12 +320,21 @@ pub fn parse_font_name(name: &str) -> FontRequest {
         },
     };
 
+    // Character cells as wide as the average width says (monospace and
+    // character cell fonts only: proportional ones keep their widths)
+    let char_width = if generic == GenericFamily::Monospace {
+        number(field(11)).map(cell_width)
+    } else {
+        None
+    };
+
     FontRequest {
         family,
         generic,
         weight,
         italic,
         pixel_size,
+        char_width,
     }
 }
 
@@ -368,13 +410,15 @@ const CORE_SIZES: &[(u16, u32, u32)] = &[
     (240, 24, 34),
 ];
 
-/// Average width (decipixels) written in a listed name: an estimate from
-/// the pixel size; the real value is in the QueryFont reply
+/// Average width (decipixels) written in a listed name. Proportional
+/// fonts: an estimate from the pixel size (the real value is in the
+/// QueryFont reply). Monospace fonts: whole pixels of 0.6 em, the cell
+/// width opening the name gives (see [`parse_font_name`]).
 fn estimated_average_width(pixel_size: u32, spacing: char) -> u32 {
     if spacing == 'p' {
         pixel_size * 55 / 10
     } else {
-        pixel_size * 6
+        ((pixel_size * 6 + 5) / 10).max(1) * 10
     }
 }
 
@@ -672,8 +716,10 @@ mod tests {
 
     #[test]
     fn fixed_and_aliases() {
-        assert_eq!(parse_font_name("fixed"), FontRequest::default());
-        assert_eq!(parse_font_name("FIXED"), FontRequest::default());
+        assert_eq!(parse_font_name("fixed"), FontRequest::fixed());
+        assert_eq!(parse_font_name("FIXED"), FontRequest::fixed());
+        assert_eq!(parse_font_name("fixed").char_width, Some(6));
+        assert_eq!(parse_font_name("fixed").pixel_size, 13);
         let v = parse_font_name("variable");
         assert_eq!(v.generic, GenericFamily::SansSerif);
         assert!(v.is_bold());
@@ -698,7 +744,13 @@ mod tests {
     #[test]
     fn full_xlfd() {
         let r = parse_font_name("-misc-fixed-medium-r-normal--13-120-75-75-c-80-iso8859-1");
-        assert_eq!(r, FontRequest::default());
+        assert_eq!(
+            r,
+            FontRequest {
+                char_width: Some(8),
+                ..FontRequest::default()
+            }
+        );
 
         let r = parse_font_name("-adobe-helvetica-bold-o-normal--17-120-100-100-p-92-iso8859-1");
         assert_eq!(r.family, None);
@@ -761,6 +813,54 @@ mod tests {
             parse_font_name("-*-fixed-*-*-*-*-99999-*-*-*-*-*-*-*").pixel_size,
             512
         );
+    }
+
+    #[test]
+    fn average_width_and_spacing() {
+        // Character cell fonts: the cell is average width / 10 pixels
+        let r = parse_font_name("-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1");
+        assert_eq!((r.pixel_size, r.char_width), (13, Some(6)));
+        let r = parse_font_name("-misc-fixed-bold-r-normal--15-140-75-75-c-90-iso10646-1");
+        assert_eq!((r.pixel_size, r.char_width), (15, Some(9)));
+        assert!(r.is_bold());
+        // Rounded to whole pixels
+        let r = parse_font_name("-adobe-courier-medium-o-normal--14-140-75-75-m-84-iso8859-1");
+        assert_eq!(r.char_width, Some(8));
+        assert!(r.italic);
+        // Wildcard or 0 (scalable) average width: natural width
+        let r = parse_font_name("-misc-fixed-medium-r-normal--20-*-*-*-c-*-iso8859-1");
+        assert_eq!((r.pixel_size, r.char_width), (20, None));
+        let r = parse_font_name("-misc-dejavu sans mono-medium-r-normal--20-0-0-0-m-0-iso10646-1");
+        assert_eq!(r.char_width, None);
+        // Proportional fonts keep their widths
+        let r = parse_font_name("-adobe-helvetica-medium-r-normal--12-120-75-75-p-66-iso8859-1");
+        assert_eq!(r.char_width, None);
+        // The spacing field picks the class of face
+        let r = parse_font_name("-*-helvetica-medium-r-normal--12-*-*-*-m-70-iso8859-1");
+        assert_eq!(r.generic, GenericFamily::Monospace);
+        assert_eq!(r.char_width, Some(7));
+        let r = parse_font_name("-misc-fixed-medium-r-normal--13-*-*-*-p-*-iso8859-1");
+        assert_eq!(r.generic, GenericFamily::SansSerif);
+        assert_eq!(r.char_width, None);
+        // Cell aliases
+        assert_eq!(parse_font_name("8x13").char_width, Some(8));
+        assert_eq!(parse_font_name("10x20").char_width, Some(10));
+        assert_eq!(parse_font_name("9x15bold").char_width, Some(9));
+        // Listed monospace names carry whole-pixel average widths, which
+        // open at that cell width
+        let names = builtin_font_names();
+        let m = match_font_catalogue("-*-courier-bold-r-*-*-14-*-*-*-*-*-*-*", &names, 1);
+        assert_eq!(
+            m,
+            vec!["-adobe-courier-bold-r-normal--14-140-75-75-m-80-iso8859-1"]
+        );
+        assert_eq!(parse_font_name(&m[0]).char_width, Some(8));
+        let m = match_font_catalogue("-misc-fixed-medium-r-normal--20-*-iso8859-1", &names, 1);
+        assert_eq!(
+            m,
+            vec!["-misc-fixed-medium-r-normal--20-200-75-75-c-100-iso8859-1"]
+        );
+        assert_eq!(parse_font_name(&m[0]).char_width, Some(10));
     }
 
     #[test]
