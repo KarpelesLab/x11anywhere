@@ -194,7 +194,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway grim libxkbcommon-tools wl-clipboard xclip python3-xlib x11-apps x11-utils imagemagick
+          sudo apt-get install -y sway grim libxkbcommon-tools wl-clipboard xclip python3-xlib x11-apps x11-utils x11-xserver-utils imagemagick dmz-cursor-theme
           sway --version
 
       - name: Setup Rust
@@ -244,7 +244,8 @@ jobs:
       - name: Start x11anywhere (Wayland backend)
         run: |
           unset DISPLAY
-          nohup env RUST_LOG=debug ./target/release/x11anywhere -display "$X11A_DISPLAY" \
+          # Theme cursors (CreateGlyphCursor) come from an Xcursor theme
+          nohup env RUST_LOG=debug XCURSOR_THEME=DMZ-White ./target/release/x11anywhere -display "$X11A_DISPLAY" \
             -backend wayland -tcp -security permissive > "$OUT/server.log" 2>&1 &
           echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
           port=$((6000 + X11A_DISPLAY))
@@ -355,6 +356,163 @@ jobs:
           fi
           echo "xlogo closed by the compositor"
           kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; exit 1; }
+
+      - name: AltGr levels, runtime keymap change and key auto-repeat through xev
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          vin() { echo "$*" > "$VINPUT"; sleep 0.3; }
+          fail=0
+          xev -geometry 300x200+0+0 > "$OUT/xev_keys.log" 2>&1 &
+          XEV_PID=$!
+          sleep 3
+          vin abs 600 500
+          # Core mapping of the French keymap: 4 keysyms per keycode, AltGr
+          # levels in columns 3/4; ISO_Level3_Shift in mod5
+          xmodmap -pke > "$OUT/pke_fr.txt"
+          xmodmap -pm | tee "$OUT/pm_fr.txt"
+          grep -E "^keycode +26 = e E EuroSign cent" "$OUT/pke_fr.txt" || { echo "no AltGr levels in the core mapping"; fail=1; }
+          grep -E "^mod5 .*ISO_Level3_Shift" "$OUT/pm_fr.txt" || { echo "ISO_Level3_Shift not in mod5"; fail=1; }
+          # AltGr (evdev RALT 100, xkb Mod5 = modifier index 7) + E = EuroSign
+          vin key 100 1; vin mods 128 0 0 0
+          vin key 18 1; vin key 18 0
+          # AltGr + Shift + E = cent
+          vin key 42 1; vin mods 129 0 0 0
+          vin key 18 1; vin key 18 0
+          vin key 42 0; vin mods 128 0 0 0
+          vin key 100 0; vin mods 0 0 0 0
+          sleep 0.5
+          if grep -q "^MappingNotify" "$OUT/xev_keys.log"; then echo "MappingNotify before the keymap change"; fail=1; fi
+
+          # Runtime keymap change: the virtual keyboard switches to German;
+          # sway sends the new keymap to its clients
+          xkbcli compile-keymap --layout de > "$OUT/de.xkb"
+          vin keymap "$OUT/de.xkb"
+          sleep 1.5
+          grep -A2 "^MappingNotify" "$OUT/xev_keys.log" | tee "$OUT/mapping_notify.txt" || true
+          grep -q "request MappingKeyboard" "$OUT/mapping_notify.txt" || { echo "no MappingNotify (MappingKeyboard)"; fail=1; }
+          grep "Keyboard layout changed" "$OUT/server.log" || { echo "server did not replace the layout"; fail=1; }
+          xmodmap -pke > "$OUT/pke_de.txt"
+          # QWERTZ: evdev Y (keycode 29) is z; AltGr+Q is at
+          grep -E "^keycode +29 = z Z" "$OUT/pke_de.txt" || { echo "core mapping is not German"; fail=1; }
+          grep -E "^keycode +24 = q Q at" "$OUT/pke_de.txt" || { echo "no AltGr+q = at in the core mapping"; fail=1; }
+          # Typed keys use the new layout
+          vin key 21 1; vin key 21 0
+          vin key 100 1; vin mods 128 0 0 0
+          vin key 16 1; vin key 16 0
+          vin key 100 0; vin mods 0 0 0 0
+          sleep 0.5
+
+          # Auto-repeat: hold A (keycode 38) for 1.5 s; sway's repeat_info
+          # is 25/s after 600 ms
+          echo "--- repeat ---" >> "$OUT/xev_keys.log"
+          vin key 30 1
+          sleep 1.5
+          vin key 30 0
+          sleep 0.5
+          grep -A2 "^KeyPress" "$OUT/xev_keys.log" | grep "keysym" | tee "$OUT/keys2.txt" || true
+          for k in "keycode 26 (keysym 0x20ac, EuroSign)" "keycode 26 (keysym 0xa2, cent)" "keycode 29 (keysym 0x7a, z)" "keycode 24 (keysym 0x40, at)"; do
+            grep -qF "$k" "$OUT/keys2.txt" || { echo "missing KeyPress: $k"; fail=1; }
+          done
+          # The AltGr symbols were typed before the change, z after it
+          python3 - "$OUT/xev_keys.log" <<'PY' || fail=1
+          import re, sys
+          text = open(sys.argv[1]).read()
+          mapping = text.find("MappingNotify")
+          euro = text.find("EuroSign)")
+          z = text.find("(keysym 0x7a, z)")
+          assert 0 <= euro < mapping < z, ("event order", euro, mapping, z)
+          # X autorepeat: KeyPress, then (KeyRelease, KeyPress) pairs with
+          # equal timestamps, then the final KeyRelease
+          rep = text[text.index("--- repeat ---"):]
+          events = re.findall(r"^(KeyPress|KeyRelease) event.*?time (\d+),.*?keycode (\d+) ", rep, re.M | re.S)
+          seq = [(kind, int(t)) for kind, t, kc in events if kc == "38"]
+          kinds = [k for k, _ in seq]
+          presses = kinds.count("KeyPress")
+          print(f"keycode 38: {presses} KeyPress, {kinds.count('KeyRelease')} KeyRelease")
+          assert presses >= 6, "too few repeated KeyPress events"
+          assert kinds == ["KeyPress", "KeyRelease"] * presses, kinds
+          for i in range(1, len(seq) - 1, 2):
+              assert seq[i][1] == seq[i + 1][1], ("repeat pair times differ", seq[i], seq[i + 1])
+          delay = seq[2][1] - seq[0][1]
+          interval = seq[4][1] - seq[2][1]
+          print(f"first repeat after {delay} ms, then every {interval} ms")
+          assert 450 <= delay <= 900, delay
+          assert 20 <= interval <= 80, interval
+          PY
+          kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          kill "$XEV_PID" 2>/dev/null || true
+          exit $fail
+
+      - name: Custom cursors, WarpPointer/QueryPointer and the PRIMARY selection
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          vin() { echo "$*" > "$VINPUT"; sleep 0.3; }
+          fail=0
+          mkfifo /tmp/xcursor.fifo
+          python3 .github/scripts/x_cursor.py < /tmp/xcursor.fifo > "$OUT/cursor.log" 2>&1 &
+          CURSOR_PID=$!
+          exec 7> /tmp/xcursor.fifo
+          cmd() {
+            echo "$*" >&7
+            for i in $(seq 1 40); do grep -q "^ok $1" "$OUT/cursor.log" && break; sleep 0.25; done
+            sed -i "s/^ok $1/done $1/" "$OUT/cursor.log"
+          }
+          for i in $(seq 1 20); do grep -q mapped "$OUT/cursor.log" && break; sleep 0.5; done
+          sleep 1.5
+          # The only window: sway tiles it to the whole output; put the
+          # pointer on it (the cursor image is set for the window under it)
+          vin abs 640 500
+          vin abs 650 510
+          start=$(wc -l < "$OUT/server.log")
+          cmd bitmap
+          sleep 1
+          tail -n +"$start" "$OUT/server.log" | grep "cursor surface attached" | tee "$OUT/cursor_bitmap.txt" || true
+          grep -q "16x16 bitmap, hotspot (1, 1)" "$OUT/cursor_bitmap.txt" || { echo "bitmap cursor not attached"; fail=1; }
+          start=$(wc -l < "$OUT/server.log")
+          cmd glyph
+          sleep 1
+          tail -n +"$start" "$OUT/server.log" | grep "cursor surface attached" | tee "$OUT/cursor_glyph.txt" || true
+          grep -q "theme cursor 'hand2'" "$OUT/cursor_glyph.txt" || { echo "glyph (theme) cursor not attached"; fail=1; }
+
+          # WarpPointer: QueryPointer reports the new position at once and
+          # after the compositor's pointer lock / position hint round trip
+          start=$(wc -l < "$OUT/server.log")
+          cmd warp 120 90
+          sleep 1
+          cmd query
+          cat "$OUT/cursor.log"
+          grep "^pointer" "$OUT/cursor.log" | tail -2 > "$OUT/pointer.txt" || true
+          [ "$(awk '{print $4, $5}' "$OUT/pointer.txt" | sort -u)" = "120 90" ] || { echo "QueryPointer does not report the warp"; fail=1; }
+          tail -n +"$start" "$OUT/server.log" | grep -i "warp" | tee "$OUT/warp.txt" || true
+          grep -q "pointer locked, warp hint (120, 90)" "$OUT/warp.txt" || { echo "compositor did not lock the pointer for the warp"; fail=1; }
+
+          # PRIMARY, Wayland -> X
+          wl-copy --primary "primary-from-wayland"
+          sleep 1
+          got=$(timeout 10 xclip -o -selection primary || true)
+          echo "X read PRIMARY: '$got'"
+          [ "$got" = "primary-from-wayland" ] || { echo "Wayland -> X PRIMARY failed"; fail=1; }
+          # PRIMARY, X -> Wayland (after an input event: fresh serial)
+          vin button 272 1
+          vin button 272 0
+          printf primary-from-x | xclip -i -selection primary
+          sleep 1
+          got=$(timeout 10 wl-paste --primary -n || true)
+          echo "Wayland read PRIMARY: '$got'"
+          [ "$got" = "primary-from-x" ] || { echo "X -> Wayland PRIMARY failed"; fail=1; }
+
+          echo quit >&7
+          exec 7>&-
+          for i in $(seq 1 20); do kill -0 "$CURSOR_PID" 2>/dev/null || break; sleep 0.25; done
+          if kill -0 "$CURSOR_PID" 2>/dev/null; then
+            echo "cursor client did not exit"; kill "$CURSOR_PID"; fail=1
+          else
+            wait "$CURSOR_PID" || { echo "cursor client reported X errors"; fail=1; }
+          fi
+          cat "$OUT/cursor.log"
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          exit $fail
 
       - name: Logs
         if: always()

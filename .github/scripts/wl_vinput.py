@@ -11,6 +11,8 @@ pointer/keyboard. Commands are read line by line from a FIFO:
     button CODE 1|0      pointer button (evdev code, 272 = BTN_LEFT)
     key CODE 1|0         keyboard key (evdev code)
     mods DEP LAT LOCK G  keyboard modifier state
+    keymap PATH          upload a new XKB keymap (the compositor sends it
+                         to the clients: a runtime layout change)
     quit
 
 Usage: wl_vinput.py FIFO KEYMAP_FILE
@@ -111,11 +113,14 @@ def main():
     wl.send(pmgr, 0, struct.pack("<II", seat, pointer))
     keyboard = wl.new_id()
     wl.send(kmgr, 0, struct.pack("<II", seat, keyboard))
-    keymap = open(keymap_path, "rb").read() + b"\0"
-    fd = os.memfd_create("keymap")
-    os.write(fd, keymap)
-    wl.send(keyboard, 0, struct.pack("<II", 1, len(keymap)), fds=[fd])  # xkb_v1
-    os.close(fd)
+    def upload_keymap(path):
+        keymap = open(path, "rb").read() + b"\0"
+        fd = os.memfd_create("keymap")
+        os.write(fd, keymap)
+        wl.send(keyboard, 0, struct.pack("<II", 1, len(keymap)), fds=[fd])  # xkb_v1
+        os.close(fd)
+
+    upload_keymap(keymap_path)
     wl.roundtrip()
     print("wl_vinput: virtual pointer and keyboard ready", flush=True)
 
@@ -141,6 +146,8 @@ def main():
                     wl.send(keyboard, 1, struct.pack("<III", now(), int(cmd[1]), int(cmd[2])))
                 elif cmd[0] == "mods":
                     wl.send(keyboard, 2, struct.pack("<IIII", *(int(v) for v in cmd[1:5])))
+                elif cmd[0] == "keymap":
+                    upload_keymap(cmd[1])
                 else:
                     print(f"wl_vinput: unknown command {line.strip()}", flush=True)
                     continue
