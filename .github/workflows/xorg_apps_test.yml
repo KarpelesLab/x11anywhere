@@ -87,6 +87,10 @@ jobs:
           fi
 
       - name: Start x11anywhere server
+        env:
+          # info normally; debug when the run is re-run with debug logging
+          # (the failure replay step below always uses debug)
+          RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           # Run server with debug logging using nohup
           nohup env DISPLAY=:99 RUST_LOG=debug ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
@@ -247,9 +251,6 @@ jobs:
     env:
       OUT_DIR: xorg_apps_output/macos
       DISPLAY: localhost:50
-      # info normally; debug when the run is re-run with debug logging
-      # (the failure replay step below always uses debug)
-      RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
       RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@v4
@@ -271,6 +272,10 @@ jobs:
         run: cargo build --release --features backend-macos
 
       - name: Start x11anywhere server
+        env:
+          # info normally; debug when the run is re-run with debug logging
+          # (the failure replay step below always uses debug)
+          RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           mkdir -p "$OUT_DIR" /tmp/x11anywhere_logs
           ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
@@ -364,7 +369,6 @@ jobs:
     env:
       OUT_DIR: xorg_apps_output/windows
       DISPLAY: 127.0.0.1:50
-      RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
       RUST_BACKTRACE: '1'
       # Keep Cygwin login shells in the workspace instead of $HOME
       CHERE_INVOKING: '1'
@@ -404,6 +408,8 @@ jobs:
 
       - name: Start x11anywhere server
         shell: pwsh
+        env:
+          RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           New-Item -ItemType Directory -Force -Path C:\temp\x11anywhere_logs | Out-Null
           # Started directly (not through cmd.exe) so the pid is the
