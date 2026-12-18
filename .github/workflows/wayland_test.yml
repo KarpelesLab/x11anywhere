@@ -192,7 +192,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway grim libxkbcommon-tools x11-apps x11-utils imagemagick
+          sudo apt-get install -y sway grim libxkbcommon-tools wl-clipboard xclip python3-xlib x11-apps x11-utils imagemagick
           sway --version
 
       - name: Setup Rust
@@ -297,6 +297,39 @@ jobs:
           kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
           kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
           kill "$XEV_PID" 2>/dev/null || true
+          exit $fail
+
+      - name: Popup (override-redirect) window and clipboard
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          fail=0
+          python3 .github/scripts/x_popup.py > "$OUT/popup.log" 2>&1 &
+          POPUP_PID=$!
+          for i in $(seq 1 20); do grep -q mapped "$OUT/popup.log" && break; sleep 0.5; done
+          sleep 1.5
+          cat "$OUT/popup.log"
+          grim "$OUT/popup.png"
+          # The 160x120 magenta popup is on the compositor's screen
+          magenta=$(convert "$OUT/popup.png" -alpha off -fill black +opaque "#ff00ff" \
+            -fill white -opaque "#ff00ff" -format "%[fx:round(mean*w*h)]" info:)
+          echo "magenta pixels: $magenta"
+          [ "$magenta" -ge 15000 ] || { echo "popup not visible"; fail=1; }
+          grep -i "popup\|xdg_popup" "$OUT/server.log" | tail -5 || true
+          # Wayland -> X: a Wayland client's selection is readable by X clients
+          wl-copy "from-wayland"
+          sleep 1
+          got=$(timeout 10 xclip -o -selection clipboard || true)
+          echo "X read: '$got'"
+          [ "$got" = "from-wayland" ] || { echo "Wayland -> X clipboard failed"; fail=1; }
+          # X -> Wayland
+          printf from-x | xclip -i -selection clipboard
+          sleep 1
+          got=$(timeout 10 wl-paste -n || true)
+          echo "Wayland read: '$got'"
+          [ "$got" = "from-x" ] || { echo "X -> Wayland clipboard failed"; fail=1; }
+          kill -0 "$POPUP_PID" || { echo "popup client died"; fail=1; }
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          kill "$POPUP_PID" 2>/dev/null || true
           exit $fail
 
       - name: Logs
