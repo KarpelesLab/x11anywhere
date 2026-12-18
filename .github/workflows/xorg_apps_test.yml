@@ -235,19 +235,30 @@ jobs:
           path: xorg_apps_output/linux/*.png
           if-no-files-found: warn
 
+  # macOS / Windows: XQuartz or Cygwin X clients over TCP to x11anywhere on
+  # :50 with the native backend. .github/scripts/x11_app_check.sh asserts,
+  # for each app, that it stays up without X errors, that the server
+  # survives it, and (read back through the x11anywhere display with
+  # xwininfo / xprop / xwd) that its top-level window is viewable, sized
+  # as requested and not blank. The readback PNGs are the screenshots.
   xorg-apps-macos:
     name: X11 Apps Test (macOS)
     runs-on: macos-latest
+    env:
+      OUT_DIR: xorg_apps_output/macos
+      DISPLAY: localhost:50
+      # info normally; debug when the run is re-run with debug logging
+      # (the failure replay step below always uses debug)
+      RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
+      RUST_BACKTRACE: '1'
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install XQuartz and X11 apps
+      - name: Install XQuartz
         run: |
-          # Install XQuartz which provides X11 libraries
           brew install --cask xquartz
-          # Install X11 apps via Homebrew
-          brew install xorg-apps || true
-          # The libs are in /opt/X11 after XQuartz install
+          echo "=== XQuartz clients ==="
+          ls /opt/X11/bin
 
       - name: Setup Rust
         uses: actions-rs/toolchain@v1
@@ -256,147 +267,127 @@ jobs:
           profile: minimal
           override: true
 
-      - name: Setup Swift
-        run: swift --version
-
-      - name: Build Swift backend
-        run: |
-          cd swift
-          swift build -c release
-
       - name: Build x11anywhere
         run: cargo build --release --features backend-macos
 
-      - name: Create output directories
-        run: |
-          mkdir -p xorg_apps_output/macos
-          mkdir -p /tmp/x11anywhere_logs
-
       - name: Start x11anywhere server
         run: |
-          RUST_LOG=debug ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
-          echo "X11ANYWHERE_PID=$!" >> $GITHUB_ENV
+          mkdir -p "$OUT_DIR" /tmp/x11anywhere_logs
+          ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
+          echo "SERVER_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            nc -z localhost 6050 2>/dev/null && break
+            sleep 1
+          done
+          if ! nc -z localhost 6050; then
+            cat /tmp/x11anywhere_logs/server.log
+            echo "::error::x11anywhere is not listening on port 6050"
+            exit 1
+          fi
+          export PATH=/opt/X11/bin:$PATH
+          xdpyinfo | head -30
+
+      - name: Test X11 apps one at a time
+        run: |
+          export PATH=/opt/X11/bin:$PATH
+          .github/scripts/x11_app_check.sh suite .github/scripts/apps-macos.txt
+
+      - name: Test multiple apps together
+        run: |
+          export PATH=/opt/X11/bin:$PATH
+          check=.github/scripts/x11_app_check.sh
+          $check start multi-xclock /opt/X11/bin/xclock -geometry 150x150+50+50 -update 1
+          $check start multi-xeyes /opt/X11/bin/xeyes -geometry 150x100+250+50
+          $check start multi-xlogo /opt/X11/bin/xlogo -geometry 150x150+450+50
           sleep 5
-          echo "x11anywhere server started"
+          status=0
+          $check check multi-xclock xclock 150x150 || status=1
+          $check check multi-xeyes xeyes 150x100 || status=1
+          $check check multi-xlogo xlogo 150x150 || status=1
+          # Native screenshot, for humans comparing with the readback;
+          # informational only, the assertions above use server readback
+          screencapture -x "$OUT_DIR/multiple_apps_native.png" ||
+            echo "::warning::screencapture failed"
+          $check stop multi-xclock || status=1
+          $check stop multi-xeyes || status=1
+          $check stop multi-xlogo || status=1
+          exit $status
 
-      - name: Test with X11 apps (if available)
-        run: |
-          # Check if XQuartz X11 apps are available
-          if [ -x /opt/X11/bin/xclock ]; then
-            echo "Starting xclock..."
-            # Use localhost:50 to force TCP connection (Unix socket not implemented)
-            DISPLAY=localhost:50 /opt/X11/bin/xclock -geometry 200x200+50+50 &
-            XCLOCK_PID=$!
-            sleep 3
-            # Use macOS screencapture
-            screencapture -x xorg_apps_output/macos/xclock.png
-            kill $XCLOCK_PID 2>/dev/null || true
-          else
-            echo "XQuartz apps not found, skipping X11 app tests"
-            # Create placeholder
-            echo "XQuartz not available" > xorg_apps_output/macos/not_available.txt
-          fi
-
-      - name: Test xeyes (if available)
-        run: |
-          if [ -x /opt/X11/bin/xeyes ]; then
-            echo "Starting xeyes..."
-            DISPLAY=localhost:50 /opt/X11/bin/xeyes -geometry 200x150+300+50 &
-            XEYES_PID=$!
-            sleep 2
-            screencapture -x xorg_apps_output/macos/xeyes.png
-            kill $XEYES_PID 2>/dev/null || true
-          fi
-        continue-on-error: true
-
-      - name: Test xlogo (if available)
-        run: |
-          if [ -x /opt/X11/bin/xlogo ]; then
-            echo "Starting xlogo..."
-            DISPLAY=localhost:50 /opt/X11/bin/xlogo -geometry 200x200+550+50 &
-            XLOGO_PID=$!
-            sleep 2
-            screencapture -x xorg_apps_output/macos/xlogo.png
-            kill $XLOGO_PID 2>/dev/null || true
-          fi
-        continue-on-error: true
-
-      - name: Test xcalc (if available)
-        run: |
-          if [ -x /opt/X11/bin/xcalc ]; then
-            echo "Starting xcalc..."
-            DISPLAY=localhost:50 /opt/X11/bin/xcalc -geometry 250x300+50+300 &
-            XCALC_PID=$!
-            sleep 2
-            screencapture -x xorg_apps_output/macos/xcalc.png
-            kill $XCALC_PID 2>/dev/null || true
-          fi
-        continue-on-error: true
-
-      - name: Test xterm (if available)
-        run: |
-          if [ -x /opt/X11/bin/xterm ]; then
-            echo "Starting xterm..."
-            DISPLAY=localhost:50 /opt/X11/bin/xterm -geometry 80x24+350+300 -e "echo 'Hello from xterm!'; sleep 5" &
-            XTERM_PID=$!
-            sleep 2
-            screencapture -x xorg_apps_output/macos/xterm.png
-            kill $XTERM_PID 2>/dev/null || true
-          fi
-        continue-on-error: true
-
-      - name: Test multiple apps together (if available)
-        run: |
-          if [ -x /opt/X11/bin/xclock ] && [ -x /opt/X11/bin/xeyes ] && [ -x /opt/X11/bin/xlogo ]; then
-            echo "Starting multiple apps..."
-            DISPLAY=localhost:50 /opt/X11/bin/xclock -geometry 150x150+50+50 &
-            PID1=$!
-            DISPLAY=localhost:50 /opt/X11/bin/xeyes -geometry 150x100+250+50 &
-            PID2=$!
-            DISPLAY=localhost:50 /opt/X11/bin/xlogo -geometry 150x150+450+50 &
-            PID3=$!
-            sleep 3
-            screencapture -x xorg_apps_output/macos/multiple_apps.png
-            kill $PID1 $PID2 $PID3 2>/dev/null || true
-          fi
-        continue-on-error: true
-
-      - name: Show server logs
+      - name: Check server log
         if: always()
         run: |
           echo "=== x11anywhere server log ==="
           cat /tmp/x11anywhere_logs/server.log || true
+          .github/scripts/x11_app_check.sh logs /tmp/x11anywhere_logs/server.log
+
+      - name: Replay with debug logging (on failure)
+        if: failure()
+        env:
+          RUST_LOG: debug
+          OUT_DIR: xorg_apps_output/macos-debug
+          SETTLE: '3'
+        run: |
+          kill $SERVER_PID 2>/dev/null || true
+          sleep 1
+          ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server-debug.log 2>&1 &
+          SERVER_PID=$!
+          sleep 3
+          export PATH=/opt/X11/bin:$PATH
+          .github/scripts/x11_app_check.sh suite .github/scripts/apps-macos.txt || true
+          kill $SERVER_PID 2>/dev/null || true
 
       - name: Cleanup
         if: always()
-        run: kill $X11ANYWHERE_PID 2>/dev/null || true
+        run: |
+          kill $SERVER_PID 2>/dev/null || true
+          cp /tmp/x11anywhere_logs/*.log xorg_apps_output/ 2>/dev/null || true
 
       - name: Upload screenshots
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: xorg-apps-macos-screenshots
-          path: xorg_apps_output/macos/*
+          path: xorg_apps_output/macos/*.png
+          if-no-files-found: warn
+
+      - name: Upload diagnostics
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xorg-apps-macos-diagnostics
+          path: xorg_apps_output/
           if-no-files-found: warn
 
   xorg-apps-windows:
     name: X11 Apps Test (Windows)
     runs-on: windows-latest
+    env:
+      OUT_DIR: xorg_apps_output/windows
+      DISPLAY: 127.0.0.1:50
+      RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
+      RUST_BACKTRACE: '1'
+      # Keep Cygwin login shells in the workspace instead of $HOME
+      CHERE_INVOKING: '1'
+    defaults:
+      run:
+        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Cygwin with X11 packages
+      - name: Install Cygwin with X11 clients
         uses: cygwin/cygwin-install-action@master
         with:
           packages: >-
-            xorg-server
-            xinit
             xeyes
             xlogo
             xclock
             xcalc
             xterm
-            libX11-devel
+            xwininfo
+            xprop
+            xwd
+            xdpyinfo
+            python3
 
       - name: Setup Rust
         shell: pwsh
@@ -406,246 +397,119 @@ jobs:
         shell: pwsh
         run: cargo build --release --features backend-windows
 
-      - name: Create output directories
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path xorg_apps_output/windows
-          New-Item -ItemType Directory -Force -Path C:\temp\x11anywhere_logs
-
       - name: Add firewall rule for x11anywhere
         shell: pwsh
         run: |
-          Write-Host "Adding firewall rule for x11anywhere on port 6050..."
           New-NetFirewallRule -DisplayName "x11anywhere" -Direction Inbound -Protocol TCP -LocalPort 6050 -Action Allow -ErrorAction SilentlyContinue
-          Write-Host "Firewall rule added"
 
       - name: Start x11anywhere server
         shell: pwsh
         run: |
-          $env:RUST_LOG = "debug"
-
-          # Start process with cmd.exe to redirect output to file
-          $process = Start-Process -FilePath "cmd.exe" `
-            -ArgumentList "/c", "set RUST_LOG=debug && $pwd\target\release\x11anywhere.exe -display 50 -tcp > C:\temp\x11anywhere_logs\stdout.log 2>&1" `
-            -PassThru `
-            -WindowStyle Hidden
-
-          Write-Host "Started x11anywhere with PID: $($process.Id)"
-          echo "X11ANYWHERE_PID=$($process.Id)" >> $env:GITHUB_ENV
-
-          # Wait for server to start
-          Start-Sleep -Seconds 5
-
-          # Show initial log output
-          Write-Host "=== Initial server output ==="
-          if (Test-Path "C:\temp\x11anywhere_logs\stdout.log") {
-            Get-Content "C:\temp\x11anywhere_logs\stdout.log"
-          } else {
-            Write-Host "No log file yet"
-          }
-
-          # Check if process is still running
-          $proc = Get-Process -Name x11anywhere -ErrorAction SilentlyContinue
-          if (-not $proc) {
-            Write-Host "WARNING: x11anywhere process may have exited"
-          } else {
-            Write-Host "Process is running with PID: $($proc.Id)"
-          }
-
-          # Check if port is listening
-          for ($i = 1; $i -le 10; $i++) {
-            $listening = netstat -an | Select-String "6050" | Select-String "LISTENING"
-            if ($listening) {
-              Write-Host "Server is listening on port 6050"
-              break
-            }
-            Write-Host "Waiting for server to start (attempt $i)..."
+          New-Item -ItemType Directory -Force -Path C:\temp\x11anywhere_logs | Out-Null
+          # Started directly (not through cmd.exe) so the pid is the
+          # server's own and the job can check it is still alive
+          $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
+            -ArgumentList "-display", "50", "-tcp" `
+            -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout.log `
+            -RedirectStandardError C:\temp\x11anywhere_logs\server.log `
+            -PassThru
+          echo "SERVER_WINPID=$($process.Id)" >> $env:GITHUB_ENV
+          for ($i = 1; $i -le 30; $i++) {
+            if (netstat -an | Select-String ":6050 " | Select-String "LISTENING") { break }
             Start-Sleep -Seconds 1
           }
-
-      - name: Check x11anywhere process status
-        shell: pwsh
-        run: |
-          Write-Host "=== Checking x11anywhere process status ==="
-          $proc = Get-Process -Name x11anywhere -ErrorAction SilentlyContinue
-          if ($proc) {
-            Write-Host "x11anywhere process is running with PID: $($proc.Id)"
-          } else {
-            Write-Host "WARNING: x11anywhere process is NOT running!"
-            Write-Host "=== Server log output ==="
-            if (Test-Path "C:\temp\x11anywhere_logs\stdout.log") {
-              Get-Content "C:\temp\x11anywhere_logs\stdout.log"
-            } else {
-              Write-Host "No log file found"
-            }
-            Write-Host "=== netstat for port 6050 ==="
-            netstat -an | Select-String "6050"
+          if (-not (netstat -an | Select-String ":6050 " | Select-String "LISTENING")) {
+            Get-Content C:\temp\x11anywhere_logs\server.log -ErrorAction SilentlyContinue
+            Write-Host "::error::x11anywhere is not listening on port 6050"
+            exit 1
           }
 
-      - name: Test TCP connectivity from PowerShell
+      - name: Check connectivity from Cygwin
+        run: |
+          mkdir -p "$OUT_DIR"
+          xdpyinfo | head -30
+
+      - name: Test X11 apps one at a time
+        run: .github/scripts/x11_app_check.sh suite .github/scripts/apps-windows.txt
+
+      - name: Test multiple apps together
+        run: |
+          check=.github/scripts/x11_app_check.sh
+          $check start multi-xclock /usr/bin/xclock -geometry 150x150+50+50 -update 1
+          $check start multi-xeyes /usr/bin/xeyes -geometry 150x100+250+50
+          $check start multi-xlogo /usr/bin/xlogo -geometry 150x150+450+50
+          sleep 5
+          status=0
+          $check check multi-xclock xclock 150x150 || status=1
+          $check check multi-xeyes xeyes 150x100 || status=1
+          $check check multi-xlogo xlogo 150x150 || status=1
+          # Native screenshot, for humans comparing with the readback;
+          # informational only, the assertions above use server readback
+          powershell.exe -NoProfile -Command "
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing;
+            \$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;
+            \$bmp = New-Object System.Drawing.Bitmap(\$b.Width, \$b.Height);
+            \$g = [System.Drawing.Graphics]::FromImage(\$bmp);
+            \$g.CopyFromScreen(\$b.Location, [System.Drawing.Point]::Empty, \$b.Size);
+            \$bmp.Save('$(cygpath -w "$PWD/$OUT_DIR/multiple_apps_native.png")')" ||
+            echo "::warning::native screenshot failed"
+          $check stop multi-xclock || status=1
+          $check stop multi-xeyes || status=1
+          $check stop multi-xlogo || status=1
+          exit $status
+
+      - name: Check server log
+        if: always()
+        run: |
+          echo "=== x11anywhere server log ==="
+          cat /cygdrive/c/temp/x11anywhere_logs/server.log || true
+          .github/scripts/x11_app_check.sh logs /cygdrive/c/temp/x11anywhere_logs/server.log
+
+      - name: Replay with debug logging (on failure)
+        if: failure()
         shell: pwsh
+        env:
+          RUST_LOG: debug
         run: |
-          Write-Host "=== Testing TCP connectivity from PowerShell (native) ==="
-          try {
-            $client = New-Object System.Net.Sockets.TcpClient
-            $client.Connect("127.0.0.1", 6050)
-            Write-Host "SUCCESS: PowerShell can connect to 127.0.0.1:6050"
-            $client.Close()
-          } catch {
-            Write-Host "FAILED: PowerShell cannot connect to 127.0.0.1:6050 - $_"
-          }
-        continue-on-error: true
-
-      - name: Test TCP connectivity from Cygwin
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          echo "=== Testing TCP connectivity from Cygwin ==="
-          echo "Checking if port 6050 is reachable..."
-
-          # Test with bash TCP
-          if timeout 2 bash -c "echo > /dev/tcp/127.0.0.1/6050" 2>/dev/null; then
-            echo "SUCCESS: Can connect to 127.0.0.1:6050 via bash /dev/tcp"
-          else
-            echo "FAILED: Cannot connect to 127.0.0.1:6050 via bash /dev/tcp"
-          fi
-
-          # Try calling Windows native netstat from Cygwin
-          echo "=== Windows netstat from Cygwin ==="
-          /cygdrive/c/Windows/System32/netstat.exe -an | grep 6050 || echo "Port 6050 not visible"
-
-          # Try connecting with PowerShell from Cygwin
-          echo "=== Testing with PowerShell from Cygwin ==="
-          powershell.exe -Command "Test-NetConnection -ComputerName 127.0.0.1 -Port 6050" 2>&1 || echo "PowerShell test failed"
-        continue-on-error: true
-
-      - name: Define screenshot function
-        shell: pwsh
-        run: |
-          # Create a helper script for screenshots
-          @'
-          param([string]$OutputPath)
-          Add-Type -AssemblyName System.Windows.Forms
-          Add-Type -AssemblyName System.Drawing
-          $screen = [System.Windows.Forms.Screen]::PrimaryScreen
-          $bitmap = New-Object System.Drawing.Bitmap($screen.Bounds.Width, $screen.Bounds.Height)
-          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-          $graphics.CopyFromScreen($screen.Bounds.Location, [System.Drawing.Point]::Empty, $screen.Bounds.Size)
-          $bitmap.Save($OutputPath)
-          $graphics.Dispose()
-          $bitmap.Dispose()
-          '@ | Out-File -FilePath "C:\temp\take_screenshot.ps1" -Encoding UTF8
-
-      - name: Test xclock with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting xclock..."
-          /usr/bin/xclock -geometry 200x200+50+50 &
-          XCLOCK_PID=$!
-          sleep 3
-          echo "xclock running with PID $XCLOCK_PID"
-          # Take screenshot via PowerShell
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/xclock.png"
-          kill $XCLOCK_PID 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Test xeyes with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting xeyes..."
-          /usr/bin/xeyes -geometry 200x150+300+50 &
-          XEYES_PID=$!
-          sleep 3
-          echo "xeyes running with PID $XEYES_PID"
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/xeyes.png"
-          kill $XEYES_PID 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Test xlogo with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting xlogo..."
-          /usr/bin/xlogo -geometry 200x200+550+50 &
-          XLOGO_PID=$!
-          sleep 3
-          echo "xlogo running with PID $XLOGO_PID"
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/xlogo.png"
-          kill $XLOGO_PID 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Test xcalc with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting xcalc..."
-          /usr/bin/xcalc -geometry 250x300+50+300 &
-          XCALC_PID=$!
-          sleep 3
-          echo "xcalc running with PID $XCALC_PID"
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/xcalc.png"
-          kill $XCALC_PID 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Test xterm with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting xterm..."
-          /usr/bin/xterm -geometry 80x24+350+300 -e "echo 'Hello from xterm!'; sleep 5" &
-          XTERM_PID=$!
-          sleep 3
-          echo "xterm running with PID $XTERM_PID"
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/xterm.png"
-          kill $XTERM_PID 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Test multiple apps with screenshot
-        shell: C:\cygwin\bin\bash.exe --login -eo pipefail -o igncr '{0}'
-        run: |
-          export DISPLAY=127.0.0.1:50
-          echo "Starting multiple apps..."
-          /usr/bin/xclock -geometry 150x150+50+50 &
-          PID1=$!
-          /usr/bin/xeyes -geometry 150x100+250+50 &
-          PID2=$!
-          /usr/bin/xlogo -geometry 150x150+450+50 &
-          PID3=$!
-          sleep 3
-          powershell.exe -File "C:\\temp\\take_screenshot.ps1" -OutputPath "$(cygpath -w $(pwd))/xorg_apps_output/windows/multiple_apps.png"
-          kill $PID1 $PID2 $PID3 2>/dev/null || true
-        continue-on-error: true
-
-      - name: Copy server logs
-        shell: pwsh
-        run: |
-          Write-Host "=== Server log output ==="
-          if (Test-Path "C:\temp\x11anywhere_logs\stdout.log") {
-            Get-Content "C:\temp\x11anywhere_logs\stdout.log"
-            Copy-Item "C:\temp\x11anywhere_logs\stdout.log" "xorg_apps_output\windows\server.log"
-          } else {
-            Write-Host "No server log found"
-          }
-        continue-on-error: true
+          Stop-Process -Id $env:SERVER_WINPID -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
+            -ArgumentList "-display", "50", "-tcp" `
+            -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout-debug.log `
+            -RedirectStandardError C:\temp\x11anywhere_logs\server-debug.log `
+            -PassThru
+          Start-Sleep -Seconds 3
+          $env:OUT_DIR = "xorg_apps_output/windows-debug"
+          $env:SETTLE = "3"
+          $env:SERVER_WINPID = "$($process.Id)"
+          C:\cygwin\bin\bash.exe --login -c ".github/scripts/x11_app_check.sh suite .github/scripts/apps-windows.txt"
+          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          exit 0
 
       - name: Cleanup
         if: always()
         shell: pwsh
         run: |
-          Get-Process x11anywhere -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process xclock -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process xeyes -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process xlogo -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process xcalc -ErrorAction SilentlyContinue | Stop-Process -Force
-          Get-Process xterm -ErrorAction SilentlyContinue | Stop-Process -Force
+          Stop-Process -Id $env:SERVER_WINPID -Force -ErrorAction SilentlyContinue
+          foreach ($app in "xclock", "xeyes", "xlogo", "xcalc", "xterm") {
+            Get-Process $app -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
+          Copy-Item C:\temp\x11anywhere_logs\*.log xorg_apps_output\ -ErrorAction SilentlyContinue
 
-      - name: Upload artifacts
+      - name: Upload screenshots
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: xorg-apps-windows-screenshots
-          path: xorg_apps_output/windows/*
+          path: xorg_apps_output/windows/*.png
+          if-no-files-found: warn
+
+      - name: Upload diagnostics
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xorg-apps-windows-diagnostics
+          path: xorg_apps_output/
           if-no-files-found: warn
 
   # Commit screenshots to repository

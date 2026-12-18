@@ -1,0 +1,7 @@
+# X11 apps run against x11anywhere on Windows (Cygwin clients over TCP).
+# Format: TAG INSTANCE WxH|- COMMAND ARGS... (see x11_app_check.sh suite)
+xclock      xclock      200x200 /usr/bin/xclock -geometry 200x200+50+50 -update 1
+xeyes       xeyes       200x150 /usr/bin/xeyes -geometry 200x150+300+50
+xlogo       xlogo       200x200 /usr/bin/xlogo -geometry 200x200+550+50
+xcalc       xcalc       250x300 /usr/bin/xcalc -geometry 250x300+50+300
+xterm       xterm       -       /usr/bin/xterm -geometry 80x24+350+300 -e /bin/sh -c "echo 'Hello from xterm on x11anywhere'; sleep 600"

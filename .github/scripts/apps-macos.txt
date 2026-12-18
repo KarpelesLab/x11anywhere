@@ -1,0 +1,28 @@
+# X11 apps run against x11anywhere on macOS (XQuartz clients over TCP).
+# Format: TAG INSTANCE WxH|- COMMAND ARGS... (see x11_app_check.sh suite)
+# The core five are required; "?" apps are run when XQuartz ships them.
+# Not run: xmag and xkill (they grab the pointer and wait for a click
+# before showing anything), glxgears/glxinfo (no GLX extension), twm and
+# quartz-wm (window managers, not apps).
+xclock      xclock      200x200 /opt/X11/bin/xclock -geometry 200x200+50+50 -update 1
+xeyes       xeyes       200x150 /opt/X11/bin/xeyes -geometry 200x150+300+50
+xlogo       xlogo       200x200 /opt/X11/bin/xlogo -geometry 200x200+550+50
+xcalc       xcalc       250x300 /opt/X11/bin/xcalc -geometry 250x300+50+300
+xterm       xterm       -       /opt/X11/bin/xterm -geometry 80x24+350+300 -e /bin/sh -c "echo 'Hello from xterm on x11anywhere'; sleep 600"
+?oclock     oclock      150x150 /opt/X11/bin/oclock -geometry 150x150+800+50
+?xmessage   xmessage    -       /opt/X11/bin/xmessage -geometry +100+100 "Hello from xmessage on x11anywhere"
+?xedit      xedit       -       /opt/X11/bin/xedit -geometry 500x400+100+100
+?xman       xman        -       /opt/X11/bin/xman -geometry +100+100
+?xload      xload       200x100 /opt/X11/bin/xload -geometry 200x100+100+100
+?xfontsel   xfontsel    -       /opt/X11/bin/xfontsel -geometry +100+100
+?xfd        xfd         -       /opt/X11/bin/xfd -geometry +100+100 -fn fixed
+?xgc        xgc         -       /opt/X11/bin/xgc -geometry +100+100
+?xclipboard xclipboard  -       /opt/X11/bin/xclipboard -geometry 300x200+100+100
+?xconsole   xconsole    -       /opt/X11/bin/xconsole -geometry 400x200+100+100 -file /dev/null
+?bitmap     bitmap      -       /opt/X11/bin/bitmap -geometry +100+100
+?editres    editres     -       /opt/X11/bin/editres -geometry +100+100
+?viewres    viewres     -       /opt/X11/bin/viewres -geometry +100+100
+?xditview   xditview    -       /opt/X11/bin/xditview -geometry 300x300+100+100
+?xbiff      xbiff       -       /opt/X11/bin/xbiff -geometry +100+100 -file /dev/null
+?ico        ico         -       /opt/X11/bin/ico -geometry 300x300+100+100
+?xev        xev         -       /opt/X11/bin/xev -geometry 200x200+100+100
