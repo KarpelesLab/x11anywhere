@@ -421,14 +421,16 @@ jobs:
           RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           New-Item -ItemType Directory -Force -Path C:\temp\x11anywhere_logs | Out-Null
-          # Started directly (not through cmd.exe) so the pid is the
-          # server's own and the job can check it is still alive
-          $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
-            -ArgumentList "-display", "50", "-tcp", "-security", "permissive" `
-            -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout.log `
-            -RedirectStandardError C:\temp\x11anywhere_logs\server.log `
-            -PassThru
-          echo "SERVER_WINPID=$($process.Id)" >> $env:GITHUB_ENV
+          # Through a hidden cmd.exe that redirects the output: started
+          # directly by Start-Process, the server did not outlive this step
+          # (Cygwin clients could not connect). cmd.exe's exit code is the
+          # server's; SERVER_WINPID is the server's own pid.
+          $process = Start-Process -FilePath "cmd.exe" `
+            -ArgumentList "/c", "$pwd\target\release\x11anywhere.exe -display 50 -tcp -security permissive > C:\temp\x11anywhere_logs\server.log 2>&1" `
+            -WindowStyle Hidden -PassThru
+          Start-Sleep -Seconds 2
+          $server = Get-Process -Name x11anywhere -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($server) { echo "SERVER_WINPID=$($server.Id)" >> $env:GITHUB_ENV }
           for ($i = 1; $i -le 30; $i++) {
             if (netstat -an | Select-String ":6050 " | Select-String "LISTENING") { break }
             Start-Sleep -Seconds 1
@@ -436,7 +438,7 @@ jobs:
           Start-Sleep -Seconds 5
           $listening = netstat -an | Select-String ":6050 " | Select-String "LISTENING"
           if ($process.HasExited -or -not $listening) {
-            Get-Content C:\temp\x11anywhere_logs\server.log, C:\temp\x11anywhere_logs\stdout.log -ErrorAction SilentlyContinue
+            Get-Content C:\temp\x11anywhere_logs\server.log -ErrorAction SilentlyContinue
             if ($process.HasExited) {
               Write-Host ("::error::x11anywhere exited with code 0x{0:X8}" -f $process.ExitCode)
             } else {
@@ -455,6 +457,7 @@ jobs:
           cat "$OUT_DIR/xdpyinfo.txt"
           echo "=== server log ==="
           cat /cygdrive/c/temp/x11anywhere_logs/server.log
+          "$(cygpath -S)/tasklist.exe" /FI "IMAGENAME eq x11anywhere.exe"
           xdpyinfo > /dev/null
           echo "X connection succeeded after $i attempt(s)"
 
@@ -502,17 +505,15 @@ jobs:
         run: |
           Stop-Process -Id $env:SERVER_WINPID -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 1
-          $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
-            -ArgumentList "-display", "50", "-tcp", "-security", "permissive" `
-            -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout-debug.log `
-            -RedirectStandardError C:\temp\x11anywhere_logs\server-debug.log `
-            -PassThru
+          $process = Start-Process -FilePath "cmd.exe" `
+            -ArgumentList "/c", "$pwd\target\release\x11anywhere.exe -display 50 -tcp -security permissive > C:\temp\x11anywhere_logs\server-debug.log 2>&1" `
+            -WindowStyle Hidden -PassThru
           Start-Sleep -Seconds 3
           $env:OUT_DIR = "xorg_apps_output/windows-debug"
           $env:SETTLE = "3"
-          $env:SERVER_WINPID = "$($process.Id)"
+          $env:SERVER_WINPID = "$((Get-Process -Name x11anywhere | Select-Object -First 1).Id)"
           C:\cygwin\bin\bash.exe --login -c ".github/scripts/x11_app_check.sh suite .github/scripts/apps-windows.txt"
-          Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          Get-Process x11anywhere -ErrorAction SilentlyContinue | Stop-Process -Force
           exit 0
 
       - name: Cleanup
