@@ -324,9 +324,17 @@ pub(crate) fn selection_owner_changed(server: &mut Server, selection: Atom) {
 }
 
 /// A window is being destroyed (before the selections it owns are
-/// released): XFIXES SelectionWindowDestroyNotify, per-window XFIXES state
+/// released): XFIXES SelectionWindowDestroyNotify, per-window XFIXES state.
+/// Per-window SHAPE, XI, RANDR and cursor state is dropped too: windows
+/// destroyed with their client (not by DestroyWindow) would otherwise
+/// leave it to a later window reusing the XID.
 pub(crate) fn window_destroyed(server: &mut Server, window: Window) {
-    xfixes::window_destroyed(server, window.id().get());
+    let id = window.id().get();
+    xfixes::window_destroyed(server, id);
+    server.ext.shape.retain_windows(|w| w != id);
+    server.ext.xi.retain_windows(|w| w != id);
+    server.ext.randr.retain_windows(|w| w != id);
+    server.ext.window_cursors.remove(&id);
 }
 
 /// A client's selections are about to be released on disconnect (XFIXES

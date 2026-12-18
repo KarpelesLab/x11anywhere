@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-apps imagemagick libxcb1-dev libxcb-shm0-dev
+          sudo apt-get install -y xvfb x11-apps imagemagick libxcb1-dev libxcb-shm0-dev xclip xdotool
 
       - name: Setup Rust
         uses: actions-rs/toolchain@v1
@@ -62,6 +62,16 @@ jobs:
           DISPLAY: :99
           X11ANYWHERE_DISPLAY: :98
           VISUAL_TEST_OUTPUT: ${{ github.workspace }}/visual_output
+
+      # Asserting checks of backend features (clipboard bridge, pointer
+      # warp, fonts, SHAPE, GetImage); the native side is the upstream
+      # Xvfb (:99)
+      - name: Run backend feature tests
+        if: success() || failure()
+        run: cargo test --test backend_features -- --nocapture --test-threads=1
+        env:
+          DISPLAY: :99
+          X11ANYWHERE_DISPLAY: :98
 
       - name: Upload screenshots
         uses: actions/upload-artifact@v4
@@ -118,6 +128,12 @@ jobs:
         run: cargo test --test visual_test -- --nocapture
         env:
           VISUAL_TEST_OUTPUT: ${{ github.workspace }}/visual_output
+          DISPLAY: :1
+
+      - name: Run backend feature tests
+        if: success() || failure()
+        run: cargo test --test backend_features -- --nocapture --test-threads=1
+        env:
           DISPLAY: :1
 
       - name: Copy debug images
@@ -201,6 +217,13 @@ jobs:
           Write-Host "Running visual test..."
           cargo test --test visual_test -- --nocapture
           $testExitCode = $LASTEXITCODE
+
+          # Asserting checks of backend features (clipboard bridge,
+          # pointer warp, fonts, SHAPE click-through, GetImage)
+          Write-Host "Running backend feature tests..."
+          cargo test --test backend_features -- --nocapture --test-threads=1
+          $featureExitCode = $LASTEXITCODE
+          if ($testExitCode -eq 0) { $testExitCode = $featureExitCode }
 
           # Show server output
           Write-Host "Server output:"

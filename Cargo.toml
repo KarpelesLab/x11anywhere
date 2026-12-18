@@ -68,6 +68,10 @@ name = "visual_test"
 path = "tests/visual_test.rs"
 harness = false  # Disable default test harness, use custom main()
 
+[[test]]
+name = "backend_features"
+path = "tests/backend_features.rs"
+
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
 
@@ -76,6 +80,7 @@ windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 [profile.release]
