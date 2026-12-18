@@ -432,7 +432,15 @@ jobs:
       - name: Check connectivity from Cygwin
         run: |
           mkdir -p "$OUT_DIR"
-          xdpyinfo | head -30
+          for i in $(seq 1 60); do
+            xdpyinfo > "$OUT_DIR/xdpyinfo.txt" 2>&1 && break
+            sleep 1
+          done
+          cat "$OUT_DIR/xdpyinfo.txt"
+          echo "=== server log ==="
+          cat /cygdrive/c/temp/x11anywhere_logs/server.log
+          xdpyinfo > /dev/null
+          echo "X connection succeeded after $i attempt(s)"
 
       - name: Test X11 apps one at a time
         run: .github/scripts/x11_app_check.sh suite .github/scripts/apps-windows.txt

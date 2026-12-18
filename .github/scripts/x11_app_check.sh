@@ -19,7 +19,8 @@
 #       start, wait $SETTLE seconds, check, stop.
 #   x11_app_check.sh suite LIST_FILE
 #       `run` every line of LIST_FILE: "TAG INSTANCE WxH|- COMMAND ARGS..."
-#       (COMMAND ARGS are shell-quoted). A TAG starting with "?" marks an
+#       (COMMAND ARGS are shell-quoted; INSTANCE is an extended regex, so a
+#       name with spaces is written with "."). A TAG starting with "?" marks an
 #       optional app, skipped when its binary is not installed; a missing
 #       required app is a failure. Blank lines and # comments are ignored.
 #   x11_app_check.sh logs SERVER_LOG...

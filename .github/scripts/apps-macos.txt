@@ -3,7 +3,8 @@
 # The core five are required; "?" apps are run when XQuartz ships them.
 # Not run: xmag and xkill (they grab the pointer and wait for a click
 # before showing anything), glxgears/glxinfo (no GLX extension), twm and
-# quartz-wm (window managers, not apps).
+# quartz-wm (window managers, not apps). ico redraws once a second: at full
+# speed a readback can land between its ClearArea and its redraw.
 xclock      xclock      200x200 /opt/X11/bin/xclock -geometry 200x200+50+50 -update 1
 xeyes       xeyes       200x150 /opt/X11/bin/xeyes -geometry 200x150+300+50
 xlogo       xlogo       200x200 /opt/X11/bin/xlogo -geometry 200x200+550+50
@@ -24,5 +25,5 @@ xterm       xterm       -       /opt/X11/bin/xterm -geometry 80x24+350+300 -e /b
 ?viewres    viewres     -       /opt/X11/bin/viewres -geometry +100+100
 ?xditview   xditview    -       /opt/X11/bin/xditview -geometry 300x300+100+100
 ?xbiff      xbiff       -       /opt/X11/bin/xbiff -geometry +100+100 -file /dev/null
-?ico        ico         -       /opt/X11/bin/ico -geometry 300x300+100+100
-?xev        xev         -       /opt/X11/bin/xev -geometry 200x200+100+100
+?ico        Ico:.thread.1 -     /opt/X11/bin/ico -sleep 1 -geometry 300x300+100+100
+?xev        Event.Tester -     /opt/X11/bin/xev -geometry 200x200+100+100

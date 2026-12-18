@@ -1,0 +1,2 @@
+# CI scripts run by Cygwin bash on Windows: keep LF line endings
+.github/scripts/* text eol=lf
