@@ -87,13 +87,9 @@ jobs:
           fi
 
       - name: Start x11anywhere server
-        env:
-          # info normally; debug when the run is re-run with debug logging
-          # (the failure replay step below always uses debug)
-          RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           # Run server with debug logging using nohup
-          nohup env DISPLAY=:99 RUST_LOG=debug ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
+          nohup env DISPLAY=:99 RUST_LOG=debug ./target/release/x11anywhere -display 50 -tcp -security permissive > /tmp/x11anywhere_logs/server.log 2>&1 &
           X11ANYWHERE_PID=$!
           echo "X11ANYWHERE_PID=$X11ANYWHERE_PID" >> $GITHUB_ENV
           echo "Started x11anywhere with PID $X11ANYWHERE_PID"
@@ -245,6 +241,9 @@ jobs:
   # survives it, and (read back through the x11anywhere display with
   # xwininfo / xprop / xwd) that its top-level window is viewable, sized
   # as requested and not blank. The readback PNGs are the screenshots.
+  # The server runs with -security permissive: the default policy's window
+  # isolation hides each client's windows from every other client, which
+  # would make the apps invisible to xwininfo / xprop / xwd.
   xorg-apps-macos:
     name: X11 Apps Test (macOS)
     runs-on: macos-latest
@@ -278,7 +277,7 @@ jobs:
           RUST_LOG: ${{ runner.debug == '1' && 'debug' || 'info' }}
         run: |
           mkdir -p "$OUT_DIR" /tmp/x11anywhere_logs
-          ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server.log 2>&1 &
+          ./target/release/x11anywhere -display 50 -tcp -security permissive > /tmp/x11anywhere_logs/server.log 2>&1 &
           echo "SERVER_PID=$!" >> "$GITHUB_ENV"
           for i in $(seq 1 30); do
             nc -z localhost 6050 2>/dev/null && break
@@ -334,7 +333,7 @@ jobs:
         run: |
           kill $SERVER_PID 2>/dev/null || true
           sleep 1
-          ./target/release/x11anywhere -display 50 -tcp > /tmp/x11anywhere_logs/server-debug.log 2>&1 &
+          ./target/release/x11anywhere -display 50 -tcp -security permissive > /tmp/x11anywhere_logs/server-debug.log 2>&1 &
           SERVER_PID=$!
           sleep 3
           export PATH=/opt/X11/bin:$PATH
@@ -415,7 +414,7 @@ jobs:
           # Started directly (not through cmd.exe) so the pid is the
           # server's own and the job can check it is still alive
           $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
-            -ArgumentList "-display", "50", "-tcp" `
+            -ArgumentList "-display", "50", "-tcp", "-security", "permissive" `
             -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout.log `
             -RedirectStandardError C:\temp\x11anywhere_logs\server.log `
             -PassThru
@@ -480,7 +479,7 @@ jobs:
           Stop-Process -Id $env:SERVER_WINPID -Force -ErrorAction SilentlyContinue
           Start-Sleep -Seconds 1
           $process = Start-Process -FilePath "$pwd\target\release\x11anywhere.exe" `
-            -ArgumentList "-display", "50", "-tcp" `
+            -ArgumentList "-display", "50", "-tcp", "-security", "permissive" `
             -RedirectStandardOutput C:\temp\x11anywhere_logs\stdout-debug.log `
             -RedirectStandardError C:\temp\x11anywhere_logs\server-debug.log `
             -PassThru
