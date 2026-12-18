@@ -173,3 +173,126 @@ jobs:
         run: |
           [ -n "$X11ANYWHERE_PID" ] && kill "$X11ANYWHERE_PID" 2>/dev/null || true
           [ -n "$WESTON_PID" ] && kill "$WESTON_PID" 2>/dev/null || true
+
+  # Input (virtual pointer/keyboard) and compositor-driven resizes on a
+  # wlroots compositor: headless sway tiles the window and lets wlrctl /
+  # wtype inject input through its virtual-pointer/keyboard protocols
+  wayland-sway-input:
+    name: Wayland backend input on headless sway
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      XDG_RUNTIME_DIR: /tmp/xdg-runtime
+      X11A_DISPLAY: "43"
+      OUT: ${{ github.workspace }}/wayland_output
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sway grim wlrctl wtype x11-apps x11-utils imagemagick
+          sway --version
+
+      - name: Setup Rust
+        uses: actions-rs/toolchain@v1
+        with:
+          toolchain: stable
+          profile: minimal
+          override: true
+
+      - name: Build x11anywhere (Wayland backend only)
+        run: cargo build --release --no-default-features --features backend-wayland
+
+      - name: Start sway (headless)
+        run: |
+          mkdir -p "$OUT" "$XDG_RUNTIME_DIR"
+          chmod 0700 "$XDG_RUNTIME_DIR"
+          cat > /tmp/sway.cfg <<'EOF'
+          output HEADLESS-1 resolution 1280x1024
+          xwayland disable
+          default_border none
+          EOF
+          WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+            nohup sway -c /tmp/sway.cfg -d > "$OUT/sway.log" 2>&1 &
+          echo "SWAY_PID=$!" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            sock=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' | head -1)
+            [ -n "$sock" ] && break
+            sleep 0.5
+          done
+          [ -n "$sock" ] || { echo "sway did not create a socket"; tail -50 "$OUT/sway.log"; exit 1; }
+          echo "WAYLAND_DISPLAY=$sock" >> "$GITHUB_ENV"
+          sleep 1
+
+      - name: Start x11anywhere (Wayland backend)
+        run: |
+          unset DISPLAY
+          nohup env RUST_LOG=debug ./target/release/x11anywhere -display "$X11A_DISPLAY" \
+            -backend wayland -tcp -security permissive > "$OUT/server.log" 2>&1 &
+          echo "X11ANYWHERE_PID=$!" >> "$GITHUB_ENV"
+          port=$((6000 + X11A_DISPLAY))
+          for i in $(seq 1 30); do
+            ss -tln | grep -q ":$port " && break
+            sleep 0.5
+          done
+          ss -tln | grep -q ":$port " || { cat "$OUT/server.log"; echo "server is not listening"; exit 1; }
+          grep "Wayland backend initialized" "$OUT/server.log"
+
+      - name: Input and resize through xev
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          xev -geometry 300x200+0+0 > "$OUT/xev.log" 2>&1 &
+          XEV_PID=$!
+          sleep 3
+          fail=0
+          # sway tiles the window to the output: the X window gets the size
+          xwininfo -root -tree | tee "$OUT/xwininfo.txt"
+          id=$(grep -i '"Event Tester"' "$OUT/xwininfo.txt" | head -1 | awk '{print $1}')
+          [ -n "$id" ] || { echo "no xev window"; fail=1; }
+          width=$(xwininfo -id "$id" | awk -F': *' '/Width/ {print $2}')
+          echo "xev window width after tiling: $width"
+          [ "$width" -gt 300 ] || { echo "compositor size was not applied"; fail=1; }
+          grep -q ConfigureNotify "$OUT/xev.log" || { echo "no ConfigureNotify"; fail=1; }
+          # Pointer: virtual pointer motion and a click
+          wlrctl pointer move 200 150
+          sleep 0.5
+          wlrctl pointer move 20 20
+          sleep 0.5
+          wlrctl pointer click left
+          sleep 0.5
+          # Keyboard: virtual keyboard typing
+          wtype hello
+          sleep 1
+          grep -q MotionNotify "$OUT/xev.log" || { echo "no MotionNotify"; fail=1; }
+          grep -q ButtonPress "$OUT/xev.log" || { echo "no ButtonPress"; fail=1; }
+          grep -q ButtonRelease "$OUT/xev.log" || { echo "no ButtonRelease"; fail=1; }
+          grep -q KeyPress "$OUT/xev.log" || { echo "no KeyPress"; fail=1; }
+          grep -q FocusIn "$OUT/xev.log" || { echo "no FocusIn"; fail=1; }
+          grep -A2 KeyPress "$OUT/xev.log" | head -20
+          grim "$OUT/sway.png" || fail=1
+          kill -0 "$XEV_PID" || { echo "xev died"; fail=1; }
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; fail=1; }
+          kill "$XEV_PID" 2>/dev/null || true
+          exit $fail
+
+      - name: Logs
+        if: always()
+        run: |
+          echo "=== xev.log (tail) ==="; tail -80 "$OUT/xev.log" || true
+          echo "=== server.log (tail) ==="; tail -150 "$OUT/server.log" || true
+          echo "=== sway.log (tail) ==="; tail -60 "$OUT/sway.log" || true
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wayland-sway-output
+          path: wayland_output/
+          if-no-files-found: warn
+
+      - name: Cleanup
+        if: always()
+        run: |
+          [ -n "$X11ANYWHERE_PID" ] && kill "$X11ANYWHERE_PID" 2>/dev/null || true
+          [ -n "$SWAY_PID" ] && kill "$SWAY_PID" 2>/dev/null || true
