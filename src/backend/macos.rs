@@ -1541,7 +1541,7 @@ impl Backend for MacOSBackend {
             if let Some(data) = self.windows.get(&window.0) {
                 // Only set title for top-level windows
                 if data.parent_backend_id.is_none() {
-                    let c_title = CString::new(title).unwrap();
+                    let c_title = CString::new(title.replace('\0', "")).unwrap_or_default();
                     macos_backend_set_window_title(self.handle, data.swift_id, c_title.as_ptr());
                 }
             }
