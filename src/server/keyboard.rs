@@ -243,6 +243,7 @@ mod tests {
                 keysyms_per_keycode: 3,
                 keysyms: vec![0x61, 0x41, 0, 0xffe1, 0, 0, 0xffe3, 0, 0],
                 four_level: false,
+                groups: None,
             },
             modifiers: ModifierMapping {
                 keycodes_per_modifier: 1,

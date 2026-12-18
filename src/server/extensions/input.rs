@@ -131,9 +131,12 @@ pub fn window_at(server: &Server, x: i32, y: i32) -> u32 {
         .get()
 }
 
-/// Core state: modifiers from XKB, buttons from the dispatch pointer state.
+/// Core state: modifiers and group from XKB, buttons from the dispatch
+/// pointer state.
 pub fn core_state(server: &Server) -> u16 {
-    (server.pointer_state() & 0x1f00) | server.ext.xkb.effective_mods() as u16
+    (server.pointer_state() & 0x1f00)
+        | server.ext.xkb.effective_mods() as u16
+        | server.ext.xkb.group_state()
 }
 
 /// Move the pointer through the core input path (crossing events, core

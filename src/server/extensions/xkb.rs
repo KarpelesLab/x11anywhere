@@ -1,13 +1,16 @@
 //! XKEYBOARD extension (version 1.0).
 //!
-//! The XKB description is derived from the server's core keyboard mapping
-//! (GetKeyboardMapping), so XKB clients (libxkbcommon-x11, Xlib) and core
-//! clients see the same keysyms. Key types, modifier map, virtual modifiers,
-//! actions and names are synthesized from the keysyms in a way that matches
-//! what a standard `pc+us` Xorg keymap reports.
+//! The XKB description is derived from the server's keyboard layout: the
+//! backend's XKB groups when it has them (Wayland: the compositor's keymap,
+//! whose X.Org core conversion is the core mapping), otherwise the core
+//! keyboard mapping (GetKeyboardMapping), so XKB clients (libxkbcommon-x11,
+//! Xlib) and core clients see the same keysyms. Key types, modifier map,
+//! virtual modifiers, actions and names are synthesized from the keysyms in
+//! a way that matches what a standard `pc+us` Xorg keymap reports.
 
 use super::wire::{err, error, r16, r32, r8, Buf};
 use super::{atom, queue_to, XKB_ERROR_BASE, XKB_EVENT_BASE, XKB_MAJOR};
+use crate::backend::keymap::{classify_group, KeyType, XkbGroups};
 use crate::server::Server;
 use std::collections::HashMap;
 
@@ -38,6 +41,8 @@ pub const STATE_MODIFIER_STATE: u16 = 1 << 0;
 pub const STATE_MODIFIER_BASE: u16 = 1 << 1;
 pub const STATE_MODIFIER_LATCH: u16 = 1 << 2;
 pub const STATE_MODIFIER_LOCK: u16 = 1 << 3;
+const STATE_GROUP_STATE: u16 = 1 << 4;
+const STATE_GROUP_LOCK: u16 = 1 << 7;
 const STATE_COMPAT_STATE: u16 = 1 << 8;
 const STATE_GRAB_MODS: u16 = 1 << 9;
 const STATE_COMPAT_GRAB_MODS: u16 = 1 << 10;
@@ -68,14 +73,14 @@ const SA_LOCK_MODS: u8 = 3;
 const SA_CLEAR_LOCKS: u8 = 1;
 const SA_USE_MOD_MAP_MODS: u8 = 4;
 
-// Key type indexes
-const TYPE_ONE_LEVEL: u8 = 0;
-const TYPE_TWO_LEVEL: u8 = 1;
-const TYPE_ALPHABETIC: u8 = 2;
-const TYPE_KEYPAD: u8 = 3;
-const TYPE_FOUR_LEVEL: u8 = 4;
-const TYPE_FOUR_LEVEL_ALPHABETIC: u8 = 5;
-const TYPE_FOUR_LEVEL_SEMIALPHABETIC: u8 = 6;
+// Key type indexes (`keymap::KeyType`)
+const TYPE_ONE_LEVEL: u8 = KeyType::OneLevel as u8;
+const TYPE_TWO_LEVEL: u8 = KeyType::TwoLevel as u8;
+const TYPE_ALPHABETIC: u8 = KeyType::Alphabetic as u8;
+const TYPE_KEYPAD: u8 = KeyType::Keypad as u8;
+const TYPE_FOUR_LEVEL: u8 = KeyType::FourLevel as u8;
+const TYPE_FOUR_LEVEL_ALPHABETIC: u8 = KeyType::FourLevelAlphabetic as u8;
+const TYPE_FOUR_LEVEL_SEMIALPHABETIC: u8 = KeyType::FourLevelSemialphabetic as u8;
 const NUM_TYPES: u8 = 7;
 
 /// Supported per-client flags.
@@ -95,17 +100,37 @@ pub struct Keymap {
     /// (`KeyboardMapping::four_level`); otherwise only the first two are
     /// used.
     pub four_level: bool,
+    /// The layout's XKB groups (`KeyboardMapping::groups`); None: one group
+    /// derived from `syms`
+    pub groups: Option<XkbGroups>,
 }
 
 /// Per-key XKB data derived from the keysyms.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyDesc {
+    /// Key type of group 1
     pub kt: u8,
+    /// Keysyms of group 1
     pub syms: Vec<u32>,
+    /// (key type, level keysyms) of every group; empty for a key without
+    /// keysyms
+    pub groups: Vec<(u8, Vec<u32>)>,
     pub mods: u8,
     pub vmods: u16,
     /// (action type, mods) when the key is a modifier key.
     pub action: Option<(u8, u8)>,
+}
+
+impl KeyDesc {
+    /// Levels of the key's widest group (XKB's per-key group width)
+    pub fn width(&self) -> usize {
+        self.groups.iter().map(|g| g.1.len()).max().unwrap_or(0)
+    }
+
+    /// Keysyms the key has in XKB: groups x width
+    pub fn n_syms(&self) -> usize {
+        self.groups.len() * self.width()
+    }
 }
 
 impl Keymap {
@@ -142,6 +167,7 @@ impl Keymap {
             syms,
             mods,
             four_level: false,
+            groups: None,
         })
     }
 
@@ -167,7 +193,13 @@ impl Keymap {
             syms,
             mods,
             four_level: layout.mapping.four_level,
+            groups: layout.mapping.groups.clone(),
         }
+    }
+
+    /// Number of groups of the keyboard (1..=4)
+    pub fn num_groups(&self) -> u8 {
+        self.groups.as_ref().map(|g| g.count() as u8).unwrap_or(1)
     }
 
     pub fn keysyms(&self, keycode: u8) -> &[u32] {
@@ -181,42 +213,37 @@ impl Keymap {
     }
 
     pub fn key(&self, keycode: u8) -> KeyDesc {
-        let core = self.keysyms(keycode);
-        let s0 = core.first().copied().unwrap_or(0);
-        let s1 = core.get(1).copied().unwrap_or(0);
-        let (s2, s3) = if self.four_level {
-            (
-                core.get(2).copied().unwrap_or(0),
-                core.get(3).copied().unwrap_or(0),
-            )
-        } else {
-            (0, 0)
+        let groups: Vec<(u8, Vec<u32>)> = match &self.groups {
+            Some(g) => g
+                .keys
+                .get(keycode.wrapping_sub(self.min) as usize)
+                .filter(|_| keycode >= self.min)
+                .map(|key| {
+                    key.iter()
+                        .take(4)
+                        .map(|levels| {
+                            let (kt, syms) = classify_group(levels);
+                            (kt as u8, syms)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => {
+                let core = self.keysyms(keycode);
+                let n = if self.four_level { 4 } else { 2 };
+                let (kt, syms) = classify_group(&core[..core.len().min(n)]);
+                if syms.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![(kt as u8, syms)]
+                }
+            }
         };
-        let keypad = is_keypad(s0) || is_keypad(s1);
-        let (kt, syms) = if (s2 != 0 || s3 != 0) && !keypad {
-            // Shift levels 3/4 (LevelThree = Mod5)
-            let kt = match (is_lower_upper(s0, s1), is_lower_upper(s2, s3)) {
-                (true, true) => TYPE_FOUR_LEVEL_ALPHABETIC,
-                (true, false) => TYPE_FOUR_LEVEL_SEMIALPHABETIC,
-                _ => TYPE_FOUR_LEVEL,
-            };
-            (kt, vec![s0, s1, s2, s3])
-        } else {
-            let syms: Vec<u32> = if s0 == 0 && s1 == 0 {
-                Vec::new()
-            } else if s1 == 0 || s1 == s0 {
-                vec![s0]
-            } else {
-                vec![s0, s1]
-            };
-            let kt = match syms.len() {
-                0 | 1 => TYPE_ONE_LEVEL,
-                _ if keypad => TYPE_KEYPAD,
-                _ if is_lower_upper(s0, s1) => TYPE_ALPHABETIC,
-                _ => TYPE_TWO_LEVEL,
-            };
-            (kt, syms)
-        };
+        let (kt, syms) = groups
+            .first()
+            .cloned()
+            .unwrap_or((TYPE_ONE_LEVEL, Vec::new()));
+        let s0 = syms.first().copied().unwrap_or(0);
         let (_, vmods, action) = modifier_for_keysym(s0);
         let mods = self.modmap(keycode);
         // A modifier key acts on the modifiers it is bound to
@@ -224,6 +251,7 @@ impl Keymap {
         KeyDesc {
             kt,
             syms,
+            groups,
             mods,
             vmods,
             action,
@@ -244,14 +272,6 @@ impl Keymap {
     fn nkeys(&self) -> usize {
         self.max as usize - self.min as usize + 1
     }
-}
-
-fn is_keypad(s: u32) -> bool {
-    (0xff80..=0xffbd).contains(&s)
-}
-
-fn is_lower_upper(lo: u32, up: u32) -> bool {
-    ((0x61..=0x7a).contains(&lo) || (0xe0..=0xfe).contains(&lo) && lo != 0xf7) && up + 0x20 == lo
 }
 
 /// (real mods, vmods, action) for a modifier keysym.
@@ -285,6 +305,9 @@ pub struct XkbState {
     pub base_mods: u8,
     pub latched_mods: u8,
     pub locked_mods: u8,
+    /// Effective group (0..=3), held as the locked group: the backend
+    /// reports only the effective one (Wayland's `modifiers.group`)
+    pub group: u8,
     /// Core button mask (Button1Mask = 0x100 ...)
     pub ptr_buttons: u16,
     pub clients: HashMap<u32, XkbClient>,
@@ -298,6 +321,11 @@ pub struct XkbState {
 impl XkbState {
     pub fn effective_mods(&self) -> u8 {
         self.base_mods | self.latched_mods | self.locked_mods
+    }
+
+    /// Group bits of a core event state (bits 13-14)
+    pub fn group_state(&self) -> u16 {
+        ((self.group & 3) as u16) << 13
     }
 
     pub fn client_gone(&mut self, client: u32) {
@@ -362,7 +390,9 @@ pub fn key_transition(server: &mut Server, keycode: u8, press: bool, event_type:
     if server.ext.xkb.indicator_state() != before.2 {
         send_indicator_state_notify(server, before.2);
     }
-    server.ext.xkb.effective_mods() as u16 | server.ext.xkb.ptr_buttons
+    server.ext.xkb.effective_mods() as u16
+        | server.ext.xkb.ptr_buttons
+        | server.ext.xkb.group_state()
 }
 
 /// Synchronize XKB state with a core state mask reported by the backend
@@ -372,9 +402,13 @@ pub fn sync_core_state(server: &mut Server, state: u16) {
     let locked = mods & (LOCK | MOD2);
     let base = mods & !(LOCK | MOD2) & !server.ext.xkb.latched_mods;
     let buttons = state & 0x1f00;
+    let group = ((state >> 13) & 3) as u8;
     let st = &mut server.ext.xkb;
     let old_ind = st.indicator_state();
     let mut changed = 0;
+    if st.group != group {
+        changed |= STATE_GROUP_STATE | STATE_GROUP_LOCK;
+    }
     if st.base_mods != base {
         changed |= STATE_MODIFIER_BASE;
     }
@@ -390,6 +424,7 @@ pub fn sync_core_state(server: &mut Server, state: u16) {
     st.base_mods = base;
     st.locked_mods = locked;
     st.ptr_buttons = buttons;
+    st.group = group;
     if changed & (STATE_MODIFIER_BASE | STATE_MODIFIER_LOCK) != 0 {
         changed |= STATE_MODIFIER_STATE | STATE_COMPAT_STATE | STATE_LOOKUP_MODS;
     }
@@ -542,10 +577,10 @@ pub fn encode_state_notify(
         .u8(st.base_mods)
         .u8(st.latched_mods)
         .u8(st.locked_mods)
-        .u8(0) // group
+        .u8(st.group) // group
         .i16(0) // baseGroup
         .i16(0) // latchedGroup
-        .u8(0) // lockedGroup
+        .u8(st.group) // lockedGroup
         .u8(mods) // compatState
         .u8(mods) // grabMods
         .u8(mods) // compatGrabMods
@@ -743,12 +778,12 @@ pub fn encode_get_map(km: &Keymap, req: &GetMapReq, seq: u16) -> Option<Vec<u8>>
     };
     let keys = |r: (u8, u8)| (0..r.1 as u16).map(move |i| (r.0 as u16 + i) as u8);
 
-    let total_syms: usize = keys(syms).map(|k| km.key(k).syms.len()).sum();
+    let total_syms: usize = keys(syms).map(|k| km.key(k).n_syms()).sum();
     let act_counts: Vec<u8> = keys(acts)
         .map(|k| {
             let d = km.key(k);
             if d.action.is_some() {
-                d.syms.len() as u8
+                d.n_syms() as u8
             } else {
                 0
             }
@@ -811,13 +846,19 @@ pub fn encode_get_map(km: &Keymap, req: &GetMapReq, seq: u16) -> Option<Vec<u8>>
     // Key symbol maps
     for k in keys(syms) {
         let d = km.key(k);
-        let groups = if d.syms.is_empty() { 0 } else { 1 };
-        b.u8(d.kt).u8(0).u8(0).u8(0);
-        b.u8(groups)
-            .u8(d.syms.len().max(1) as u8)
-            .u16(d.syms.len() as u16);
-        for s in &d.syms {
-            b.u32(*s);
+        // ktIndex[4], groupInfo (number of groups, out-of-range groups
+        // wrap), width, then width keysyms per group
+        for g in 0..4 {
+            b.u8(d.groups.get(g).map(|g| g.0).unwrap_or(0));
+        }
+        let width = d.width();
+        b.u8(d.groups.len() as u8)
+            .u8(width.max(1) as u8)
+            .u16(d.n_syms() as u16);
+        for (_, levels) in &d.groups {
+            for l in 0..width {
+                b.u32(levels.get(l).copied().unwrap_or(0));
+            }
         }
     }
     // Key actions
@@ -869,8 +910,8 @@ pub fn encode_get_state(st: &XkbState, seq: u16) -> Vec<u8> {
         .u8(st.base_mods)
         .u8(st.latched_mods)
         .u8(st.locked_mods)
-        .u8(0) // group
-        .u8(0) // lockedGroup
+        .u8(st.group) // group
+        .u8(st.group) // lockedGroup
         .i16(0) // baseGroup
         .i16(0) // latchedGroup
         .u8(mods) // compatState
@@ -886,7 +927,7 @@ pub fn encode_get_state(st: &XkbState, seq: u16) -> Vec<u8> {
 pub fn encode_get_controls(km: &Keymap, seq: u16) -> Vec<u8> {
     let mut b = Buf::reply(KBD_DEVICE_ID, seq);
     b.u8(1) // mouseKeysDfltBtn
-        .u8(1) // numGroups
+        .u8(km.num_groups()) // numGroups
         .u8(0) // groupsWrap
         .u8(0) // internalMods
         .u8(0) // ignoreLockMods
@@ -935,7 +976,7 @@ pub fn encode_get_names(
     let which = which & SUPPORTED;
     let indicators: u32 = 0x7;
     let vmods: u16 = (1 << VMODS.len()) - 1;
-    let groups: u8 = 0x1;
+    let groups: u8 = (1u8 << km.num_groups()) - 1;
     let n_kt_levels: u16 = (0..NUM_TYPES).map(|t| type_levels(t) as u16).sum();
     let mut b = Buf::reply(KBD_DEVICE_ID, seq);
     b.u32(which)
@@ -991,7 +1032,18 @@ pub fn encode_get_names(
         }
     }
     if which & (1 << 12) != 0 {
-        b.u32(atoms("English (US)"));
+        let names = km
+            .groups
+            .as_ref()
+            .map(|g| g.names.as_slice())
+            .unwrap_or(&[]);
+        for g in 0..km.num_groups() as usize {
+            match names.get(g).filter(|n| !n.is_empty()) {
+                Some(n) => b.u32(atoms(n)),
+                None if g == 0 => b.u32(atoms("English (US)")),
+                None => b.u32(0),
+            };
+        }
     }
     if which & (1 << 9) != 0 {
         for kc in km.min..=km.max {
@@ -1354,6 +1406,7 @@ mod tests {
             syms,
             mods,
             four_level: false,
+            groups: None,
         }
     }
 
@@ -1614,5 +1667,101 @@ mod tests {
         assert_eq!(e[12], LOCK);
         assert_eq!(r16(&e, 26), STATE_MODIFIER_LOCK);
         assert_eq!(e[28], 66);
+    }
+
+    #[test]
+    fn multi_group_keys() {
+        let mut km = test_keymap();
+        let mut keys = vec![Vec::new(); 248];
+        keys[38 - 8] = vec![vec![0x61, 0x41], vec![0x6c6, 0x6e6]]; // a A / ef EF
+        keys[94 - 8] = vec![vec![0x3c, 0x3e, 0x7c, 0xa6], vec![0x2f, 0x7c]];
+        keys[9 - 8] = vec![vec![0xff1b]];
+        keys[50 - 8] = vec![vec![0xffe1]];
+        km.groups = Some(XkbGroups {
+            keys,
+            names: vec!["English (US)".into(), "Russian".into()],
+        });
+        assert_eq!(km.num_groups(), 2);
+        let d = km.key(38);
+        assert_eq!(
+            d.groups,
+            vec![
+                (TYPE_ALPHABETIC, vec![0x61, 0x41]),
+                (TYPE_ALPHABETIC, vec![0x6c6, 0x6e6])
+            ]
+        );
+        assert_eq!((d.width(), d.n_syms()), (2, 4));
+        let d = km.key(94);
+        assert_eq!(
+            (d.groups[0].0, d.groups[1].0),
+            (TYPE_FOUR_LEVEL, TYPE_TWO_LEVEL)
+        );
+        assert_eq!((d.width(), d.n_syms()), (4, 8));
+        // GetMap: types per group, groupInfo, width, keysyms padded to the
+        // width in every group
+        let req = GetMapReq {
+            partial: KEY_SYMS,
+            first_key_sym: 94,
+            n_key_syms: 1,
+            ..Default::default()
+        };
+        let r = encode_get_map(&km, &req, 1).unwrap();
+        assert_eq!(r16(&r, 18), 8); // totalSyms
+        assert_eq!(&r[40..44], &[TYPE_FOUR_LEVEL, TYPE_TWO_LEVEL, 0, 0]);
+        assert_eq!((r[44], r[45], r16(&r, 46)), (2, 4, 8));
+        let syms: Vec<u32> = (0..8).map(|i| r32(&r, 48 + 4 * i)).collect();
+        assert_eq!(syms, vec![0x3c, 0x3e, 0x7c, 0xa6, 0x2f, 0x7c, 0, 0]);
+        assert_eq!(r.len(), 40 + 8 + 32);
+        // The whole map stays consistent (Shift_L: one group, one action)
+        let full = GetMapReq {
+            full: ALL_MAP_PARTS,
+            ..Default::default()
+        };
+        let r = encode_get_map(&km, &full, 1).unwrap();
+        assert_eq!(r32(&r, 4) as usize, (r.len() - 32) / 4);
+        assert_eq!(r16(&r, 18), 4 + 8 + 1 + 1); // totalSyms
+        assert_eq!(r16(&r, 22), 1); // totalActions
+                                    // Controls and names report two groups
+        assert_eq!(encode_get_controls(&km, 1)[9], 2);
+        let mut atoms = Vec::new();
+        let n = encode_get_names(&km, 1 << 12, 1, &mut |a| {
+            atoms.push(a.to_string());
+            atoms.len() as u32
+        });
+        assert_eq!(n[15], 0x3); // groupNames
+        assert_eq!(atoms, vec!["English (US)", "Russian"]);
+        assert_eq!((r32(&n, 32), r32(&n, 36)), (1, 2));
+    }
+
+    #[test]
+    fn group_state() {
+        use crate::backend::null::NullBackend;
+        let mut s = Server::new(Box::new(NullBackend::new())).unwrap();
+        let c = s.register_client();
+        let mut sel = vec![0u8; 16];
+        sel[0..2].copy_from_slice(&USE_CORE_KBD.to_le_bytes());
+        sel[2..4].copy_from_slice(&SEL_STATE_NOTIFY.to_le_bytes());
+        sel[12..14].copy_from_slice(&0xffffu16.to_le_bytes());
+        sel[14..16].copy_from_slice(&0xffffu16.to_le_bytes());
+        select_events(&mut s, c, &sel);
+        s.take_client_events(c);
+        // A backend state with group 2 (bits 13-14 = 1) and Shift
+        sync_core_state(&mut s, 0x2000 | SHIFT as u16);
+        assert_eq!(s.ext.xkb.group, 1);
+        let ev = s.take_client_events(c);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0][13], 1); // group
+        assert_eq!(ev[0][18], 1); // lockedGroup
+        assert_ne!(r16(&ev[0], 26) & (STATE_GROUP_STATE | STATE_GROUP_LOCK), 0);
+        let r = encode_get_state(&s.ext.xkb, 1);
+        assert_eq!((r[12], r[13]), (1, 1)); // group, lockedGroup
+        assert_eq!(
+            crate::server::extensions::xtest_input_state(&s) & 0x6000,
+            0x2000
+        );
+        // Back to group 1
+        sync_core_state(&mut s, 0);
+        assert_eq!(s.ext.xkb.group, 0);
+        assert_eq!(s.take_client_events(c)[0][13], 0);
     }
 }

@@ -302,6 +302,7 @@ pub struct WlState {
     scroll_acc: [f64; 2],
 
     // Keyboard state
+    /// Core modifiers and group (bits 13-14) of the keyboard
     mods: u16,
     kbd_focus: Option<usize>,
     repeat_rate: i32,
@@ -2319,12 +2320,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WlState {
                 mods_depressed,
                 mods_latched,
                 mods_locked,
+                group,
                 ..
             } => {
                 // With the standard xkb keymap the first 8 xkb modifier bits
                 // line up with the X11 core modifiers (Shift, Lock, Control,
-                // Mod1..Mod5).
-                state.mods = ((mods_depressed | mods_latched | mods_locked) & 0xff) as u16;
+                // Mod1..Mod5). The effective group (layout) goes to bits
+                // 13-14 of the core state, as X.Org reports it.
+                state.mods = ((mods_depressed | mods_latched | mods_locked) & 0xff) as u16
+                    | ((group.min(3) as u16) << 13);
             }
             wl_keyboard::Event::Keymap {
                 format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
@@ -2515,7 +2519,7 @@ impl Backend for WaylandBackend {
         Ok(())
     }
 
-    /// The compositor's keymap (group 1, four levels), when it sent one
+    /// The compositor's keymap (all groups, four levels), when it sent one
     /// during `init`; else the default evdev US layout. Later keymaps are
     /// reported as `BackendEvent::KeyboardLayoutChanged`.
     fn keyboard_layout(&mut self) -> Option<KeyboardLayout> {

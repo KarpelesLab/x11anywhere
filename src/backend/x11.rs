@@ -3377,6 +3377,7 @@ impl Backend for X11Backend {
                 keysyms_per_keycode: per,
                 keysyms,
                 four_level: false,
+                groups: None,
             },
             modifiers: ModifierMapping {
                 keycodes_per_modifier: kpm,

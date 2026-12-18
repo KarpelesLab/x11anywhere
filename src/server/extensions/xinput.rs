@@ -220,6 +220,13 @@ fn xi_buttons(state: u16) -> u32 {
     ((state as u32 >> 8) & 0x1f) << 1
 }
 
+/// XI2 group info (base, latched, locked, effective) of a core state:
+/// the group is held as locked (see `XkbState::group`)
+fn group_info(b: &mut Buf, state: u16) {
+    let group = ((state >> 13) & 3) as u8;
+    b.u8(0).u8(0).u8(group).u8(group);
+}
+
 fn mods_info(server: &Server, state: u16) -> (u32, u32, u32, u32) {
     let st = &server.ext.xkb;
     let eff = state as u32 & 0xff;
@@ -272,11 +279,8 @@ pub fn encode_device_event(
         .u32(mods.0)
         .u32(mods.1)
         .u32(mods.2)
-        .u32(mods.3)
-        .u8(0)
-        .u8(0)
-        .u8(0)
-        .u8(0); // group
+        .u32(mods.3);
+    group_info(&mut b, state);
     b.u32(xi_buttons(state));
     if valuators {
         b.u32(0x3); // valuators 0 (x) and 1 (y)
@@ -323,9 +327,9 @@ pub fn encode_enter_event(
         .u32(mods.0)
         .u32(mods.1)
         .u32(mods.2)
-        .u32(mods.3)
-        .u32(0) // group
-        .u32(xi_buttons(state));
+        .u32(mods.3);
+    group_info(&mut b, state);
+    b.u32(xi_buttons(state));
     b.finish_generic_event()
 }
 

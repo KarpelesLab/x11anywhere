@@ -39,6 +39,8 @@ pub const ANY_MODIFIER: u16 = 0x8000;
 
 const BUTTON_STATE_MASK: u16 = 0x1F00;
 const MODIFIER_STATE_MASK: u16 = 0x00FF;
+/// XKB group in a core state (bits 13-14)
+const GROUP_STATE_MASK: u16 = 0x6000;
 
 /// Core event masks (SETofEVENT)
 pub mod event_mask {
@@ -3398,8 +3400,8 @@ impl Server {
             input.root_y = self.last_pointer_y;
         }
         super::extensions::before_device_event(self, &input, origin);
-        self.pointer_state =
-            (self.pointer_state & BUTTON_STATE_MASK) | (input.state & MODIFIER_STATE_MASK);
+        self.pointer_state = (self.pointer_state & BUTTON_STATE_MASK)
+            | (input.state & (MODIFIER_STATE_MASK | GROUP_STATE_MASK));
         self.motion_hint_window = Window::NONE;
         self.note_key(input.detail, input.code == event_code::KEY_PRESS);
         self.deliver_key_event(&input, None);
