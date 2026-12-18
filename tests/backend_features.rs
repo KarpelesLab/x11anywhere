@@ -39,6 +39,7 @@ const WARP_POINTER: u8 = 41;
 const GET_INPUT_FOCUS: u8 = 43;
 const OPEN_FONT: u8 = 45;
 const QUERY_FONT: u8 = 47;
+const LIST_FONTS: u8 = 49;
 const CREATE_PIXMAP: u8 = 53;
 const CREATE_GC: u8 = 55;
 const CHANGE_GC: u8 = 56;
@@ -1193,8 +1194,9 @@ fn query_font(c: &mut Conn, font: u32, name: &str) -> FontInfo {
 }
 
 /// Draw `text` with ImageText8 at (10, 10 + ascent) of `drawable` (cleared
-/// to green) in blue on yellow, and check the text box
-fn check_image_text(c: &mut Conn, drawable: u32, font: u32, info: &FontInfo, what: &str) {
+/// to green) in blue on yellow, and check the text box; returns the
+/// number of glyph (ink) pixels in it
+fn check_image_text(c: &mut Conn, drawable: u32, font: u32, info: &FontInfo, what: &str) -> usize {
     const GREEN: u32 = 0x00FF00;
     const YELLOW: u32 = 0xFFFF00;
     const BLUE: u32 = 0x0000FF;
@@ -1243,6 +1245,7 @@ fn check_image_text(c: &mut Conn, drawable: u32, font: u32, info: &FontInfo, wha
         what,
         ink
     );
+    ink
 }
 
 #[test]
@@ -1278,11 +1281,183 @@ fn fonts_and_text() {
     let window = c.create_window(60, 60, 400, 80, 0x00FF00, EXPOSURE_MASK);
     c.map_and_wait(window);
     for (id, name, info) in &infos {
-        check_image_text(&mut c, pixmap, *id, info, &format!("pixmap, {:?}", name));
-        check_image_text(&mut c, window, *id, info, &format!("window, {:?}", name));
+        let _ = check_image_text(&mut c, pixmap, *id, info, &format!("pixmap, {:?}", name));
+        let _ = check_image_text(&mut c, window, *id, info, &format!("window, {:?}", name));
     }
     println!("PASS: fonts open, have metrics and draw text");
     c.assert_no_errors("fonts and text");
+}
+
+/// ListFonts: at most `max` names matching `pattern`
+fn list_fonts(c: &mut Conn, pattern: &str, max: u16) -> Vec<String> {
+    let body = Body::new()
+        .u16(max)
+        .u16(pattern.len() as u16)
+        .bytes(pattern.as_bytes());
+    let r = c.call(LIST_FONTS, 0, body, "ListFonts");
+    let count = u16_at(&r, 8) as usize;
+    let mut names = Vec::with_capacity(count);
+    let mut at = 32;
+    for _ in 0..count {
+        let Some(&len) = r.get(at) else { break };
+        let end = (at + 1 + len as usize).min(r.len());
+        names.push(String::from_utf8_lossy(&r[at + 1..end]).into_owned());
+        at = end;
+    }
+    names
+}
+
+/// Width of the background box ImageText8 draws for `n` spaces at
+/// (10, 10 + ascent) of `drawable` (cleared to green): the run of
+/// background pixels from x = 10 along the middle row of the box
+fn drawn_box_width(c: &mut Conn, drawable: u32, font: u32, info: &FontInfo, n: usize) -> usize {
+    const GREEN: u32 = 0x00FF00;
+    const YELLOW: u32 = 0xFFFF00;
+    let gc = c.create_gc(drawable);
+    c.fill_rect(drawable, gc, GREEN, (0, 0, 400, 80));
+    c.change_gc(gc, &[(0x4, 0x0000FF), (0x8, YELLOW), (0x4000, font)]);
+    let text = vec![b' '; n];
+    let (x, y) = (10i16, 10 + info.ascent);
+    let body = Body::new().u32(drawable).u32(gc).i16(x).i16(y).bytes(&text);
+    c.checked(IMAGE_TEXT8, text.len() as u8, body, "ImageText8");
+    c.sync();
+    let row_y = 10 + (info.ascent + info.descent) / 2;
+    let row = c.get_image(drawable, 0, row_y, 400, 1);
+    row[x as usize..]
+        .iter()
+        .take_while(|&&p| {
+            let d = |s: u32| ((p >> s) & 0xFF).abs_diff((YELLOW >> s) & 0xFF);
+            d(16) + d(8) + d(0) < 60
+        })
+        .count()
+}
+
+/// Fields of an XLFD name (foundry first), if it is a full one
+fn xlfd_fields(name: &str) -> Option<Vec<&str>> {
+    let fields: Vec<&str> = name.strip_prefix('-')?.split('-').collect();
+    (fields.len() == 14).then_some(fields)
+}
+
+/// Fonts are served as their XLFD names say: character cells as wide as
+/// the average width field, the pixel size (ascent + descent) asked for,
+/// bold heavier than medium; the name ListFonts gives for a pattern
+/// describes the font the pattern opens; QueryFont widths are those drawn.
+#[test]
+fn font_name_fields() {
+    let mut c = Conn::connect();
+    let pixmap = c.create_pixmap(400, 80);
+    // (name, cell width the font must have)
+    let cases: [(&str, Option<i16>); 6] = [
+        ("fixed", Some(6)),
+        (
+            "-misc-fixed-medium-r-normal--13-120-75-75-c-80-iso8859-1",
+            Some(8),
+        ),
+        (
+            "-misc-fixed-bold-r-normal--13-120-75-75-c-80-iso8859-1",
+            Some(8),
+        ),
+        (
+            "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
+            Some(6),
+        ),
+        ("-misc-fixed-medium-r-normal--20-*-*-*-*-*-iso8859-1", None),
+        ("-*-courier-bold-r-*-*-14-*-*-*-*-*-*-*", None),
+    ];
+    let mut ink: HashMap<&str, usize> = HashMap::new();
+    for (name, cell) in cases {
+        let id =
+            open_font(&mut c, name).unwrap_or_else(|e| panic!("OpenFont {:?} failed: {}", name, e));
+        let info = query_font(&mut c, id, name);
+        // The name a pattern opens is its first ListFonts match: its
+        // fields must describe the font served
+        let listed = list_fonts(&mut c, name, 1);
+        println!("  {:?}: listed as {:?}", name, listed);
+        let mut want_cell = cell;
+        let mut want_pixels = None;
+        if let Some(fields) = listed.first().and_then(|n| xlfd_fields(n)) {
+            let spacing = fields[10].to_ascii_lowercase();
+            let average: i16 = fields[11].parse().unwrap_or(0);
+            if (spacing == "c" || spacing == "m") && average > 0 {
+                let from_name = (average + 5) / 10;
+                if let Some(cell) = cell {
+                    assert_eq!(
+                        cell, from_name,
+                        "{:?}: listed as {:?}, average width {} for a {}-pixel cell",
+                        name, listed[0], average, cell
+                    );
+                }
+                want_cell = Some(from_name);
+            }
+            want_pixels = fields[6].parse::<i16>().ok().filter(|&p| p > 0);
+        }
+        if let Some(cell) = want_cell {
+            for ch in 0x20u8..0x7f {
+                assert_eq!(
+                    info.width_of(ch),
+                    cell,
+                    "{:?}: QueryFont width of {:?} is {}, the cells are {} pixels",
+                    name,
+                    ch as char,
+                    info.width_of(ch),
+                    cell
+                );
+            }
+            let n = 14;
+            let drawn = drawn_box_width(&mut c, pixmap, id, &info, n);
+            println!(
+                "  {:?}: {} cells drawn {} pixels wide (cell {})",
+                name, n, drawn, cell
+            );
+            assert_eq!(
+                drawn,
+                n * cell as usize,
+                "{:?}: ImageText8 of {} characters drew a {}-pixel box, not {} cells of {} pixels",
+                name,
+                n,
+                drawn,
+                n,
+                cell
+            );
+        }
+        if let Some(pixels) = want_pixels {
+            let height = info.ascent + info.descent;
+            assert!(
+                (height - pixels).abs() * 4 <= pixels,
+                "{:?}: ascent + descent {} for a {}-pixel font",
+                name,
+                height,
+                pixels
+            );
+        }
+        ink.insert(
+            name,
+            check_image_text(&mut c, pixmap, id, &info, &format!("{:?}", name)),
+        );
+    }
+    // The 20-pixel font: ascent + descent within 25% of 20
+    let name = "-misc-fixed-medium-r-normal--20-*-*-*-*-*-iso8859-1";
+    let id = open_font(&mut c, name).unwrap();
+    let info = query_font(&mut c, id, name);
+    let height = info.ascent + info.descent;
+    assert!(
+        (15..=25).contains(&height),
+        "{:?}: ascent + descent is {}",
+        name,
+        height
+    );
+    // Bold draws more ink than medium
+    let medium = ink["-misc-fixed-medium-r-normal--13-120-75-75-c-80-iso8859-1"];
+    let bold = ink["-misc-fixed-bold-r-normal--13-120-75-75-c-80-iso8859-1"];
+    println!("  ink pixels: medium {}, bold {}", medium, bold);
+    assert!(
+        bold > medium,
+        "bold font drew {} glyph pixels, medium {}",
+        bold,
+        medium
+    );
+    println!("PASS: fonts are served as their names say");
+    c.assert_no_errors("font name fields");
 }
 
 // ---------------------------------------------------------------------
