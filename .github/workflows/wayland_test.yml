@@ -108,6 +108,8 @@ jobs:
           # Pure white pixels on the compositor's screen: the clients'
           # (white) windows must add some
           white() { convert "$1" -fill black +opaque white -format "%[fx:round(mean*w*h)]" info:; }
+          # Let the compositor drop the visual test's window first
+          sleep 1
           cp "$(/tmp/weston-shot.sh)" "$OUT/apps_before.png"
           white_before=$(white "$OUT/apps_before.png")
           pids=""
@@ -212,7 +214,8 @@ jobs:
           cat > /tmp/sway.cfg <<'EOF'
           output HEADLESS-1 resolution 1280x1024
           xwayland disable
-          default_border none
+          # Title bars: exercises the xdg-decoration (server-side) request
+          default_border normal
           EOF
           WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
             nohup sway -c /tmp/sway.cfg -d > "$OUT/sway.log" 2>&1 &

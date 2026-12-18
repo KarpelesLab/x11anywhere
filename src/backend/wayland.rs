@@ -43,6 +43,9 @@ use wayland_protocols::wp::pointer_constraints::zv1::client::{
 use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
 };
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
+};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
@@ -108,6 +111,8 @@ struct ShellSurface {
     pending_size: Option<(i32, i32)>,
     frame_pending: Option<Instant>,
     buffers: Vec<ShmBuffer>,
+    /// Server-side decoration request (xdg-decoration), toplevels only
+    decoration: Option<zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1>,
 }
 
 impl ShellSurface {
@@ -122,6 +127,10 @@ impl ShellSurface {
 impl Drop for ShellSurface {
     fn drop(&mut self) {
         self.buffers.clear();
+        // The decoration object must go before its toplevel
+        if let Some(d) = self.decoration.take() {
+            d.destroy();
+        }
         match &self.role {
             ShellRole::Toplevel(t) => t.destroy(),
             ShellRole::Popup { popup, .. } => popup.destroy(),
@@ -267,6 +276,8 @@ pub struct WlState {
     relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     warp: Option<PendingWarp>,
+    /// zxdg_decoration_manager_v1, for server-side frames (if offered)
+    decoration_manager: Option<zxdg_decoration_manager_v1::ZxdgDecorationManagerV1>,
 
     windows: HashMap<usize, Win>,
     pixmaps: HashMap<usize, Canvas>,
@@ -338,6 +349,7 @@ impl WlState {
             keyboard: None,
             constraints: None,
             relative_manager: None,
+            decoration_manager: None,
             relative_pointer: None,
             warp: None,
             windows: HashMap::new(),
@@ -1154,6 +1166,13 @@ impl WlState {
         if !win.title.is_empty() {
             xdg_toplevel.set_title(win.title.clone());
         }
+        // Ask for a compositor-drawn frame (title bar) where offered; X
+        // clients draw no decorations of their own
+        let decoration = self.decoration_manager.as_ref().map(|m| {
+            let d = m.get_toplevel_decoration(&xdg_toplevel, &qh, ());
+            d.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+            d
+        });
         surface.commit();
         win.shell = Some(ShellSurface {
             surface,
@@ -1163,6 +1182,7 @@ impl WlState {
             pending_size: None,
             frame_pending: None,
             buffers: Vec::new(),
+            decoration,
         });
         Ok(())
     }
@@ -1235,6 +1255,7 @@ impl WlState {
             pending_size: None,
             frame_pending: None,
             buffers: Vec::new(),
+            decoration: None,
         });
         Ok(())
     }
@@ -1879,6 +1900,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for WlState {
 }
 
 delegate_noop!(WlState: ignore xdg_positioner::XdgPositioner);
+delegate_noop!(WlState: zxdg_decoration_manager_v1::ZxdgDecorationManagerV1);
+// The mode the compositor picks needs no action: client-side means no frame
+delegate_noop!(WlState: ignore zxdg_toplevel_decoration_v1::ZxdgToplevelDecorationV1);
 
 impl Dispatch<xdg_popup::XdgPopup, usize> for WlState {
     fn event(
@@ -2392,6 +2416,7 @@ impl Backend for WaylandBackend {
         // before the seat reports its pointer, in the roundtrips below)
         self.state.constraints = globals.bind(&qh, 1..=1, ()).ok();
         self.state.relative_manager = globals.bind(&qh, 1..=1, ()).ok();
+        self.state.decoration_manager = globals.bind(&qh, 1..=1, ()).ok();
         for global in globals.contents().clone_list() {
             if global.interface == "wl_output" {
                 let _: wl_output::WlOutput =
