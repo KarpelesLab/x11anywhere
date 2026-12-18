@@ -337,6 +337,22 @@ jobs:
           kill "$POPUP_PID" 2>/dev/null || true
           exit $fail
 
+      - name: Compositor close request (xdg_toplevel.close -> WM_DELETE_WINDOW)
+        run: |
+          export DISPLAY=localhost:$X11A_DISPLAY
+          xlogo > "$OUT/xlogo.log" 2>&1 &
+          XLOGO_PID=$!
+          sleep 2
+          kill -0 "$XLOGO_PID" || { echo "xlogo exited early"; exit 1; }
+          # The new window has the focus; close it like the user would
+          swaymsg -s "$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock | head -1)" kill
+          for i in $(seq 1 20); do kill -0 "$XLOGO_PID" 2>/dev/null || break; sleep 0.25; done
+          if kill -0 "$XLOGO_PID" 2>/dev/null; then
+            echo "xlogo did not exit after the close request"; kill "$XLOGO_PID"; exit 1
+          fi
+          echo "xlogo closed by the compositor"
+          kill -0 "$X11ANYWHERE_PID" || { echo "x11anywhere died"; exit 1; }
+
       - name: Logs
         if: always()
         run: |
