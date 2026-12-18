@@ -461,10 +461,17 @@ jobs:
           python3 .github/scripts/x_cursor.py < /tmp/xcursor.fifo > "$OUT/cursor.log" 2>&1 &
           CURSOR_PID=$!
           exec 7> /tmp/xcursor.fifo
+          # Send a command and wait for its 'ok' line (the log is written
+          # by the client: count lines, do not rewrite the file)
           cmd() {
+            local n
+            n=$(grep -c "^ok $1" "$OUT/cursor.log" || true)
             echo "$*" >&7
-            for i in $(seq 1 40); do grep -q "^ok $1" "$OUT/cursor.log" && break; sleep 0.25; done
-            sed -i "s/^ok $1/done $1/" "$OUT/cursor.log"
+            for i in $(seq 1 40); do
+              [ "$(grep -c "^ok $1" "$OUT/cursor.log" || true)" -gt "$n" ] && return 0
+              sleep 0.25
+            done
+            echo "no answer to '$*'"; fail=1
           }
           for i in $(seq 1 20); do grep -q mapped "$OUT/cursor.log" && break; sleep 0.5; done
           sleep 1.5
