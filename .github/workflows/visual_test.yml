@@ -23,7 +23,7 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb x11-apps imagemagick libxcb1-dev libxcb-shm0-dev xclip xdotool
+          sudo apt-get install -y xvfb x11-apps imagemagick libxcb1-dev libxcb-shm0-dev xclip xdotool xfonts-base
 
       - name: Setup Rust
         uses: actions-rs/toolchain@v1
