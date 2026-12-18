@@ -1960,7 +1960,9 @@ impl WindowsBackend {
     /// is installed, else the first installed face of its generic class.
     ///
     /// The height is the cell height (ascent + descent), like the pixel
-    /// size of X bitmap fonts, and glyphs are not antialiased so the direct
+    /// size of X bitmap fonts; a request naming a cell width scales the
+    /// face horizontally to it (for a monospace face, every advance), and
+    /// glyphs are not antialiased so the direct
     /// and the raster-op (coverage compositing) text paths render alike.
     unsafe fn create_font(req: &FontRequest) -> HFONT {
         let pitch_family = match req.generic {
@@ -1980,7 +1982,9 @@ impl WindowsBackend {
             let wide = to_wide_string(face);
             let font = CreateFontW(
                 req.pixel_size as i32,
-                0,
+                // Average character width: the cell width of character
+                // cell fonts (0: the face's natural width)
+                req.char_width.map_or(0, i32::from),
                 0,
                 0,
                 req.weight as i32,
@@ -2211,7 +2215,7 @@ impl WindowsBackend {
             return font;
         }
         if self.default_font == 0 {
-            self.default_font = Self::create_font(&FontRequest::default());
+            self.default_font = Self::create_font(&FontRequest::fixed());
         }
         self.default_font
     }
