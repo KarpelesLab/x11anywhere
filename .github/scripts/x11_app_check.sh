@@ -12,7 +12,7 @@
 #       Assert the app is still running, printed no "X Error", the server
 #       is alive and answering, and a top-level window whose WM_CLASS
 #       instance is INSTANCE is viewable, has sane geometry (exactly WxH
-#       when given; cellsCOLSxROWS for a terminal of character cells) and
+#       when given; cellsCOLSxROWS for a terminal of COLSxROWS cells) and
 #       has non-blank content (xwd + xwd_colors.py).
 #   x11_app_check.sh stop TAG
 #       Kill the app, then assert the server survived its disconnect.
@@ -185,17 +185,14 @@ cmd_check() {
     case "$want_size" in
     -) ;;
     cells*)
-        # cellsCOLSxROWS: a terminal of COLSxROWS character cells and
-        # 2-pixel inner borders, whose cells are narrower than tall
-        local cols rows cw ch
+        # cellsCOLSxROWS: a terminal of COLSxROWS character cells, which
+        # are narrower than tall (borders and scrollbars vary by build)
+        local cols rows
         cols=${want_size#cells}
         rows=${cols#*x}
         cols=${cols%x*}
-        cw=$(((w - 4) / cols))
-        ch=$(((h - 4) / rows))
-        if [ $((cw * cols + 4)) != "$w" ] || [ $((ch * rows + 4)) != "$h" ] ||
-            [ "$cw" -lt 3 ] || [ "$cw" -gt "$ch" ]; then
-            fail "$tag window ${w}x${h} is not ${cols}x${rows} character cells (cell ${cw}x${ch})"
+        if [ $((w * rows)) -gt $((h * cols)) ] || [ "$w" -lt $((3 * cols)) ]; then
+            fail "$tag window ${w}x${h} is not ${cols}x${rows} character cells (about $((w / cols))x$((h / rows)) pixels each)"
         fi
         ;;
     *)
