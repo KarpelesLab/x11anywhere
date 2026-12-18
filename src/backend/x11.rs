@@ -1597,7 +1597,12 @@ impl Backend for X11Backend {
         // ChangeProperty (opcode 18) to set WM_NAME (atom 39)
         // Format: opcode(1), mode(1), length(2), window(4), property(4), type(4),
         //         format(1), pad(3), data_length(4), data(...)
-        let title_bytes = title.as_bytes();
+        // WM_NAME is typed STRING, which is Latin-1
+        let latin1: Vec<u8> = title
+            .chars()
+            .map(|c| if (c as u32) < 256 { c as u8 } else { b'?' })
+            .collect();
+        let title_bytes = latin1.as_slice();
         let padded_len = (title_bytes.len() + 3) & !3; // Pad to 4-byte boundary
         let total_len = (24 + padded_len) / 4;
 

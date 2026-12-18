@@ -673,7 +673,44 @@ impl Server {
         }
 
         self.send_property_notify(window, property, dispatch::PROPERTY_NEW_VALUE);
+        self.sync_window_title(window, property);
         Ok(())
+    }
+
+    /// Pass the window's title to the backend when WM_NAME or _NET_WM_NAME
+    /// changes. _NET_WM_NAME (UTF-8) takes precedence over WM_NAME, which is
+    /// Latin-1 unless typed UTF8_STRING.
+    fn sync_window_title(&mut self, window: Window, property: Atom) {
+        const WM_NAME: u32 = 39;
+        const STRING: u32 = 31;
+        let net_wm_name = self.intern_atom("_NET_WM_NAME", true).map(|a| a.0);
+        if property.0 != WM_NAME && Some(property.0) != net_wm_name {
+            return;
+        }
+        let Some(&backend_window) = self.windows.get(&window) else {
+            return;
+        };
+        let props = self.properties.get(&window);
+        let get = |id: u32| {
+            props
+                .and_then(|p| p.get(&Atom(id)))
+                .filter(|v| v.format == 8)
+        };
+        let title = if let Some(v) = net_wm_name.and_then(get) {
+            String::from_utf8_lossy(&v.data).into_owned()
+        } else if let Some(v) = get(WM_NAME) {
+            if v.type_.0 == STRING {
+                v.data.iter().map(|&b| b as char).collect()
+            } else {
+                String::from_utf8_lossy(&v.data).into_owned()
+            }
+        } else {
+            String::new()
+        };
+        let title: String = title.chars().filter(|&c| c != '\0').collect();
+        if let Err(e) = self.backend.set_window_title(backend_window, &title) {
+            log::debug!("set_window_title failed: {}", e);
+        }
     }
 
     /// Get a property from a window (no side effects)
@@ -702,6 +739,7 @@ impl Server {
             .unwrap_or(false);
         if existed {
             self.send_property_notify(window, property, dispatch::PROPERTY_DELETED);
+            self.sync_window_title(window, property);
         }
     }
 
